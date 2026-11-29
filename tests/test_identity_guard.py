@@ -52,6 +52,9 @@ def strip_ansi(text):
 
 
 REPEATED_STATUS_LINES = 3
+NATIVE = os.environ.get('BINIT_NATIVE') != '0'
+# Shell commands that need the native module; without it they fail on purpose.
+NEEDS_NATIVE = {'editor', 'completions'}
 
 
 def repeated_status(plain):
@@ -265,8 +268,11 @@ class IdentityGuardTests(unittest.TestCase):
                     capture_output=True, text=True, env=self.env, timeout=20,
                 )
                 combined = res.stdout + '\n' + res.stderr
-                self.assertEqual(res.returncode, 0, f'{label} failed\n{combined}')
-                self.assertTrue(res.stdout.strip(), f'{label} printed nothing to scan\n{combined}')
+                if NATIVE or label not in NEEDS_NATIVE:
+                    self.assertEqual(res.returncode, 0, f'{label} failed\n{combined}')
+                    self.assertTrue(res.stdout.strip(), f'{label} printed nothing to scan\n{combined}')
+                else:
+                    self.assertTrue(res.stderr.strip(), f'{label} printed no reason\n{combined}')
                 hits = find_banned(combined)
                 self.assertEqual(hits, [], f'{label} emitted banned pattern(s): {hits}\n{combined}')
 
@@ -281,6 +287,7 @@ class IdentityGuardTests(unittest.TestCase):
                 hits = find_banned(frame)
                 self.assertEqual(hits, [], f'{label} emitted banned pattern(s): {hits}\n{frame}')
 
+    @unittest.skipIf(not NATIVE, 'native module required')
     def test_native_panel_frames_contain_no_banned_patterns(self):
         extra = ("HISTCONTROL=ignorespace; HISTTIMEFORMAT='%s '; BINIT_HISTORY_CONTEXT=1\n"
                  "binit_complete editor history on\n")

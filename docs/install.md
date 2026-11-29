@@ -7,12 +7,9 @@ run `./bin/binit install`. It installs the executable in `~/.local/bin` and
 prints the startup line. Pass `--rc-file ~/.bashrc` to add that line in a
 managed block.
 
-In a terminal, slower installs, removals, and plugin source fetches
-(`binit sync`, `binit update`, and `binit update --check`) show live
-progress with a braille spinner; source fetches display one row per
-repository with a progress bar, percentage, received size, and resolved
-pin. Set `BINIT_PROGRESS=0` to disable the animation or `NO_COLOR=1` for
-uncolored output. Output to pipes, files, or `TERM=dumb` stays plain.
+In a terminal, slower installs, removals and plugin fetches show progress.
+Set `BINIT_PROGRESS=0` to disable the animation or `NO_COLOR=1` for
+uncolored output. Output to pipes, files or `TERM=dumb` stays plain.
 
 ## Install the published 0.1.1 release
 

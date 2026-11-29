@@ -25,13 +25,11 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
   and richer Bash syntax highlighting in grammar-enabled builds.
 - Added an opt-in wait policy that lets Readline process queued input between
   deferred plugin loads.
+- Added live fetch progress to `binit sync` and `binit update`. Each Git
+  source gets a row with a progress bar, the received size and its pin.
 
 ### Changed
 
-- Showed per-plugin fetch progress with a braille spinner, block bar,
-  percentage, transfer size and resolved pin during `binit sync`,
-  `binit update` and `binit update --check`, and switched installer
-  progress to the same braille spinner.
 - Grouped the command guide by workflow and added terminal progress to
   install and uninstall.
 - Made bare `binit update` refresh declared local plugins along with Git pins.

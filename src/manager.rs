@@ -183,7 +183,13 @@ impl Drop for Stage {
     }
 }
 
-fn hook(argv: &[String], directory: &Path, event: Option<&str>) -> Result<()> {
+fn hook(
+    argv: &[String],
+    directory: &Path,
+    event: Option<&'static str>,
+    progress: Option<&progress::FetchProgress>,
+    reporter: Option<&progress::RowReporter>,
+) -> Result<()> {
     if let Some(event) = event {
         let keys = package::line_keys(argv)?;
         if let Some(script) = keys.get(event).filter(|script| !script.is_empty()) {
@@ -202,7 +208,19 @@ fn hook(argv: &[String], directory: &Path, event: Option<&str>) -> Result<()> {
                     .unwrap_or("plugin")
                     .to_owned()
             };
-            hooks::run(script, directory, &id, event)?;
+            if let Some(row) = reporter {
+                row.running_hook(event);
+            }
+            let _pause = progress.map(progress::FetchProgress::pause);
+            let output = hooks::run(script, directory, &id, event)?;
+            if progress.is_some() && !output.is_empty() {
+                let mut stderr = std::io::stderr().lock();
+                let _ = stderr.write_all(&output);
+                if !output.ends_with(b"\n") {
+                    let _ = stderr.write_all(b"\n");
+                }
+                let _ = stderr.flush();
+            }
         }
     }
     Ok(())
@@ -211,7 +229,9 @@ fn hook(argv: &[String], directory: &Path, event: Option<&str>) -> Result<()> {
 fn line_package(
     state: &Path,
     argv: &[String],
-    event: Option<&str>,
+    event: Option<&'static str>,
+    progress: Option<&progress::FetchProgress>,
+    reporter: Option<&progress::RowReporter>,
 ) -> Result<(Installed, BTreeMap<String, Vec<u8>>)> {
     let keys = package::line_keys(argv)?;
     let staging =
@@ -239,7 +259,7 @@ fn line_package(
             None
         };
     let (plugin, files) = if let Some(stage) = &staging {
-        hook(argv, &stage.0, event)?;
+        hook(argv, &stage.0, event, progress, reporter)?;
         package::git_line(
             argv,
             &stage.0,
@@ -256,13 +276,16 @@ fn line_package(
 }
 
 /// Pins a Git line to `commit` and builds its package from a checkout.
+#[allow(clippy::too_many_arguments)]
 fn git_package(
     state: &Path,
     argv: &[String],
     remote: &git::Remote,
     mirror: &Path,
     commit: &str,
-    event: Option<&str>,
+    event: Option<&'static str>,
+    progress: Option<&progress::FetchProgress>,
+    reporter: Option<&progress::RowReporter>,
 ) -> Result<(Installed, BTreeMap<String, Vec<u8>>)> {
     let ver = git::line_ver(argv)?;
     let listing = git::list(mirror, commit)?;
@@ -279,7 +302,7 @@ fn git_package(
             )?
         };
     let checkout = git::Checkout::create(state, mirror, &listing, paths.as_deref())?;
-    hook(argv, checkout.root(), event)?;
+    hook(argv, checkout.root(), event, progress, reporter)?;
     let (plugin, mut files) = package::git_line(argv, checkout.root(), &remote.name)?;
     if paths.is_some()
         && !checkout.root().join("plugin.toml").exists()
@@ -298,7 +321,9 @@ fn git_package(
 fn remote_package(
     state: &Path,
     argv: &[String],
-    event: Option<&str>,
+    event: Option<&'static str>,
+    progress: Option<&progress::FetchProgress>,
+    reporter: Option<&progress::RowReporter>,
 ) -> Result<(Installed, BTreeMap<String, Vec<u8>>)> {
     package::check_keys(argv)?;
     let origin = remote::origin(argv)?;
@@ -314,7 +339,7 @@ fn remote_package(
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
     }
-    hook(argv, &stage.0, event)?;
+    hook(argv, &stage.0, event, progress, reporter)?;
     let (plugin, files) = package::downloaded_line(argv, &stage.0)?;
     let (mut item, files) = installed(plugin, files, None, true, argv.to_vec(), None)?;
     item.asset = Some(origin);
@@ -389,30 +414,66 @@ pub(super) fn change(state: &Path, id: &str, action: &str) -> Result<()> {
 
 type Mirrors = BTreeMap<String, (PathBuf, bool)>;
 
+fn line_display_name(argv: &[String]) -> String {
+    if let Some(id) = argv[1..].iter().find_map(|arg| arg.strip_prefix("id="))
+        && !id.is_empty()
+    {
+        return id.to_owned();
+    }
+    if let Ok(Some(remote)) = git::parse_source(&argv[0]) {
+        return git::display_name(&argv[0], &remote);
+    }
+    let path = Path::new(&argv[0]);
+    if path.is_absolute()
+        && path.join("plugin.toml").is_file()
+        && let Ok(bytes) = read_regular(&path.join("plugin.toml"))
+        && let Ok((manifest, _)) = package::parse_manifest(&bytes)
+    {
+        return manifest.id;
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&argv[0])
+        .to_owned()
+}
+
 struct PrefetchRequest {
     source: String,
     refresh: bool,
     ver: Option<String>,
     kept_pin: Option<String>,
+    row_index: usize,
 }
 
 struct PrefetchTask {
     key: String,
     source: String,
-    display_name: String,
     refresh: bool,
     ver: Option<String>,
     kept_pin: Option<String>,
     /// False when lines sharing this remote ask for different revisions, so
     /// the row cannot name a single pin.
     single_pin: bool,
+    rows: Vec<usize>,
 }
 
-fn progress_sink(reporter: Option<&progress::RowReporter>) -> Option<git::ProgressSink> {
-    let reporter = reporter?.clone();
+fn progress_sink_many(reporters: &[progress::RowReporter]) -> Option<git::ProgressSink> {
+    if reporters.is_empty() {
+        return None;
+    }
+    let reporters = reporters.to_vec();
     Some(Box::new(move |update| match update {
-        git::FetchUpdate::Receiving { percent, bytes } => reporter.receiving(percent, bytes),
-        git::FetchUpdate::Resolving { percent } => reporter.resolving(percent),
+        git::FetchUpdate::Receiving { percent, bytes } => {
+            for reporter in &reporters {
+                reporter.receiving(percent, bytes);
+            }
+        }
+        git::FetchUpdate::Resolving { percent } => {
+            for reporter in &reporters {
+                reporter.resolving(percent);
+            }
+        }
     }))
 }
 
@@ -432,7 +493,12 @@ fn preview_pin(mirror: &Path, remote: &git::Remote, task: &PrefetchTask) -> Opti
 
 /// Network work is grouped by mirror. Threads finish before packages and hooks
 /// are prepared, and publishing still happens once after all preparations.
-fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -> Result<Mirrors> {
+fn prefetch_mirrors(
+    state: &Path,
+    requests: Vec<PrefetchRequest>,
+    jobs: usize,
+    progress: Option<&progress::FetchProgress>,
+) -> Result<Mirrors> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -450,17 +516,17 @@ fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -
             let task = &mut tasks[index];
             task.refresh |= request.refresh;
             task.single_pin &= task.ver == request.ver && task.kept_pin == request.kept_pin;
+            task.rows.push(request.row_index);
         } else {
-            let display_name = git::display_name(&request.source, &remote);
             indices.insert(key.clone(), tasks.len());
             tasks.push(PrefetchTask {
                 key,
                 source: request.source,
-                display_name,
                 refresh: request.refresh,
                 ver: request.ver,
                 kept_pin: request.kept_pin,
                 single_pin: true,
+                rows: vec![request.row_index],
             });
         }
     }
@@ -470,9 +536,6 @@ fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -
     // Creating the shared directory once avoids races in private_dir's
     // create-then-verify path; each worker owns a distinct mirror staging dir.
     private_dir(&state.join("sources"))?;
-    let progress = progress::FetchProgress::start(
-        tasks.iter().map(|task| task.display_name.clone()).collect(),
-    );
     let next = AtomicUsize::new(0);
     // Foreground SSH can prompt on the terminal, so allow only one such
     // acquisition at a time while other transports continue in parallel.
@@ -490,7 +553,9 @@ fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -
                     let Some(task) = tasks.get(index) else {
                         break;
                     };
-                    let reporter = progress.as_ref().map(|ui| ui.reporter(index));
+                    let reporters: Vec<progress::RowReporter> = progress
+                        .map(|ui| task.rows.iter().map(|&row| ui.reporter(row)).collect())
+                        .unwrap_or_default();
                     let result = (|| -> Result<(PathBuf, bool)> {
                         let remote =
                             git::parse_source(&task.source)?.ok_or("Git origin on a local line")?;
@@ -500,33 +565,35 @@ fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -
                             None
                         };
                         let _pause_guard = if _ssh_guard.is_some() {
-                            progress.as_ref().map(progress::FetchProgress::pause)
+                            progress.map(progress::FetchProgress::pause)
                         } else {
                             None
                         };
-                        if let Some(row) = &reporter {
+                        for row in &reporters {
                             row.start();
                         }
                         let (mirror, created) = git::ensure_with_progress(
                             state,
                             &remote,
-                            progress_sink(reporter.as_ref()),
+                            progress_sink_many(&reporters),
                         )?;
                         if task.refresh && !created {
                             git::refresh_with_progress(
                                 &mirror,
                                 &remote.url,
-                                progress_sink(reporter.as_ref()),
+                                progress_sink_many(&reporters),
                             )?;
                         }
-                        if let Some(row) = &reporter {
-                            row.finish(preview_pin(&mirror, &remote, task));
+                        let pin = preview_pin(&mirror, &remote, task);
+                        for row in &reporters {
+                            row.finish(pin.clone(), None, false);
                         }
                         Ok((mirror, created || task.refresh))
                     })()
                     .map_err(|error| {
-                        if let Some(row) = &reporter {
-                            row.fail(progress::short_reason(&error.to_string()));
+                        let reason = progress::short_reason(&error.to_string());
+                        for row in &reporters {
+                            row.fail(reason.clone());
                         }
                         git::line_error(&task.source, error).to_string()
                     });
@@ -535,9 +602,6 @@ fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -
             });
         }
     });
-    if let Some(progress) = progress {
-        progress.finish();
-    }
     let results = results
         .into_inner()
         .map_err(|_| "mirror result lock poisoned")?;
@@ -631,7 +695,7 @@ fn update_lines(
         }
     }
     let mut requests = Vec::new();
-    for &position in &targets {
+    for (row_index, &position) in targets.iter().enumerate() {
         let entry = &plan.catalog[position];
         if let Some(origin) = &entry.origin
             && !origin.ver.as_deref().is_some_and(git::valid_commit)
@@ -642,178 +706,326 @@ fn update_lines(
                 refresh: true,
                 ver: origin.ver.clone(),
                 kept_pin: None,
+                row_index,
             });
         }
     }
-    let mirrors = prefetch_mirrors(state, requests, jobs)?;
-    let mut changes = Vec::new();
-    // Results print after the generation is prepared, so a failure shows no
-    // moves.
-    let mut report = Vec::new();
-    let mut say = |line: String| {
+    let row_names = targets
+        .iter()
+        .map(|&position| plan.catalog[position].plugin.id.clone())
+        .collect();
+    let progress = progress::FetchProgress::start(
         if check {
-            println!("{line}");
+            progress::FetchAction::Check
         } else {
-            report.push(line);
+            progress::FetchAction::Update
+        },
+        row_names,
+    );
+    let mirrors = match prefetch_mirrors(state, requests, jobs, progress.as_ref()) {
+        Ok(mirrors) => mirrors,
+        Err(error) => {
+            if let Some(progress) = progress {
+                progress.finish();
+            }
+            return Err(error);
         }
     };
-    for position in targets {
-        let entry = plan.catalog[position].clone();
-        let id = entry.plugin.id.clone();
-        if entry.asset.is_some() {
-            let color = terminal_ui::stdout_color();
-            say(format!(
-                "{} {:<20}  {}",
-                terminal_ui::dim(terminal_ui::DOT, color),
-                id,
-                terminal_ui::dim(
-                    "pinned by digest; edit the source line and run binit sync",
-                    color
-                )
-            ));
-            continue;
-        }
-        let wrap = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
-            git::line_error(&entry.declaration[0], error)
-        };
-        let unchanged_id = |item: &Installed| -> Result<()> {
-            if item.plugin.id == id {
-                return Ok(());
-            }
-            Err(wrap(
-                format!(
-                    "the plugin id would change from {id} to {}; edit the line (for example add id={id} and files=) and run binit sync",
-                    item.plugin.id
-                )
-                .into(),
-            ))
-        };
-        let Some(origin) = &entry.origin else {
-            if check || ids.is_empty() {
-                let keys = package::line_keys(&entry.declaration).map_err(wrap)?;
-                let has_hook = |event| keys.get(event).is_some_and(|script| !script.is_empty());
-                let color = terminal_ui::stdout_color();
-                if has_hook("atclone") && !has_hook("atpull") {
-                    say(format!(
+    let mut changes = Vec::new();
+    // Results print after the generation is prepared, so a failure shows no
+    // moves. In a terminal, per-plugin statuses live in the progress rows and
+    // only `--check` move details print below the finished rows.
+    let mut report = Vec::new();
+    let mut check_moves = Vec::new();
+    let tty_rows = progress.is_some();
+    let loop_result = (|| -> Result<()> {
+        for (row_index, position) in targets.into_iter().enumerate() {
+            let entry = plan.catalog[position].clone();
+            let id = entry.plugin.id.clone();
+            let reporter = progress.as_ref().map(|ui| ui.reporter(row_index));
+            let record_fail = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+                if let Some(row) = &reporter {
+                    row.fail(progress::short_reason(&error.to_string()));
+                }
+                error
+            };
+            if let Some(asset) = &entry.asset {
+                if let Some(row) = &reporter {
+                    row.finish(
+                        Some(terminal_ui::short_id(&asset.sha256).to_owned()),
+                        Some("pinned by digest".to_owned()),
+                        false,
+                    );
+                }
+                if !tty_rows {
+                    let color = terminal_ui::stdout_color();
+                    let line = format!(
                         "{} {:<20}  {}",
                         terminal_ui::dim(terminal_ui::DOT, color),
                         id,
-                        terminal_ui::dim("kept prepared snapshot (atclone without atpull)", color)
-                    ));
-                    continue;
+                        terminal_ui::dim(
+                            "pinned by digest; edit the source line and run binit sync",
+                            color
+                        )
+                    );
+                    if check {
+                        check_moves.push(line);
+                    } else {
+                        report.push(line);
+                    }
                 }
-                if check {
-                    say(format!(
+                continue;
+            }
+            let wrap = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+                record_fail(git::line_error(&entry.declaration[0], error))
+            };
+            let unchanged_id = |item: &Installed| -> Result<()> {
+                if item.plugin.id == id {
+                    return Ok(());
+                }
+                Err(wrap(
+                    format!(
+                        "the plugin id would change from {id} to {}; edit the line (for example add id={id} and files=) and run binit sync",
+                        item.plugin.id
+                    )
+                    .into(),
+                ))
+            };
+            let Some(origin) = &entry.origin else {
+                if check || ids.is_empty() {
+                    let keys = package::line_keys(&entry.declaration).map_err(&wrap)?;
+                    let has_hook = |event| keys.get(event).is_some_and(|script| !script.is_empty());
+                    if has_hook("atclone") && !has_hook("atpull") {
+                        if let Some(row) = &reporter {
+                            row.finish(
+                                Some("local".to_owned()),
+                                Some("kept snapshot (atclone without atpull)".to_owned()),
+                                false,
+                            );
+                        }
+                        if !tty_rows {
+                            let color = terminal_ui::stdout_color();
+                            let line = format!(
+                                "{} {:<20}  {}",
+                                terminal_ui::dim(terminal_ui::DOT, color),
+                                id,
+                                terminal_ui::dim(
+                                    "kept prepared snapshot (atclone without atpull)",
+                                    color
+                                )
+                            );
+                            if check {
+                                check_moves.push(line);
+                            } else {
+                                report.push(line);
+                            }
+                        }
+                        continue;
+                    }
+                    if check {
+                        if let Some(row) = &reporter {
+                            row.finish(
+                                Some("local".to_owned()),
+                                Some("local source (refreshed by binit update)".to_owned()),
+                                false,
+                            );
+                        }
+                        if !tty_rows {
+                            let color = terminal_ui::stdout_color();
+                            check_moves.push(format!(
+                                "{} {:<20}  {}",
+                                terminal_ui::dim(terminal_ui::DOT, color),
+                                id,
+                                terminal_ui::dim("local source (refreshed by binit update)", color)
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(row) = &reporter {
+                    row.snapshotting();
+                }
+                let (item, files) = line_package(
+                    state,
+                    &entry.declaration,
+                    Some("atpull"),
+                    progress.as_ref(),
+                    reporter.as_ref(),
+                )
+                .map_err(&wrap)?;
+                unchanged_id(&item)?;
+                let prefix = format!("plugins/{id}/");
+                let unchanged = item == entry
+                    && plan
+                        .packages
+                        .range(prefix.clone()..)
+                        .take_while(|(name, _)| name.starts_with(&prefix))
+                        .eq(&files);
+                if let Some(row) = &reporter {
+                    row.finish(
+                        Some("local".to_owned()),
+                        Some(if unchanged { "unchanged" } else { "refreshed" }.to_owned()),
+                        !unchanged,
+                    );
+                }
+                if !tty_rows {
+                    let color = terminal_ui::stdout_color();
+                    if unchanged {
+                        report.push(format!(
+                            "{} {:<20}  {}",
+                            terminal_ui::ok(terminal_ui::OK, color),
+                            id,
+                            terminal_ui::dim("unchanged", color)
+                        ));
+                    } else {
+                        report.push(format!(
+                            "{} {:<20}  {}",
+                            terminal_ui::highlight(terminal_ui::CHANGED, color),
+                            id,
+                            terminal_ui::highlight("refreshed", color)
+                        ));
+                    }
+                }
+                changes.push((position, item, files));
+                continue;
+            };
+            if origin.ver.as_deref().is_some_and(git::valid_commit) {
+                if let Some(row) = &reporter {
+                    row.finish(
+                        Some(terminal_ui::short_id(&origin.commit).to_owned()),
+                        Some("pinned to commit".to_owned()),
+                        false,
+                    );
+                }
+                if !tty_rows {
+                    let color = terminal_ui::stdout_color();
+                    let line = format!(
                         "{} {:<20}  {}",
                         terminal_ui::dim(terminal_ui::DOT, color),
                         id,
-                        terminal_ui::dim("local source (refreshed by binit update)", color)
-                    ));
-                    continue;
+                        terminal_ui::dim(
+                            "pinned to commit; set ver=BRANCH and run binit sync to track a branch",
+                            color
+                        )
+                    );
+                    if check {
+                        check_moves.push(line);
+                    } else {
+                        report.push(line);
+                    }
                 }
+                continue;
             }
-            let (item, files) =
-                line_package(state, &entry.declaration, Some("atpull")).map_err(wrap)?;
-            unchanged_id(&item)?;
-            let prefix = format!("plugins/{id}/");
-            let unchanged = item == entry
-                && plan
-                    .packages
-                    .range(prefix.clone()..)
-                    .take_while(|(name, _)| name.starts_with(&prefix))
-                    .eq(&files);
+            package::check_keys(&entry.declaration).map_err(&wrap)?;
+            let remote = git::parse_source(&entry.declaration[0])
+                .map_err(&wrap)?
+                .ok_or("Git origin on a local line")?;
+            let (mirror, _) = mirrors
+                .get(&git::normalize(&remote.url))
+                .ok_or("missing prepared mirror")?;
+            let commit =
+                git::pin(mirror, &remote.url, origin.ver.as_deref(), true).map_err(&wrap)?;
+            let short_new = terminal_ui::short_id(&commit);
+            let short_old = terminal_ui::short_id(&origin.commit);
             let color = terminal_ui::stdout_color();
-            if unchanged {
-                say(format!(
-                    "{} {:<20}  {}",
-                    terminal_ui::ok(terminal_ui::OK, color),
-                    id,
-                    terminal_ui::dim("unchanged", color)
-                ));
-            } else {
-                say(format!(
-                    "{} {:<20}  {}",
-                    terminal_ui::highlight(terminal_ui::CHANGED, color),
-                    id,
-                    terminal_ui::highlight("refreshed", color)
-                ));
+            if commit == origin.commit {
+                if let Some(row) = &reporter {
+                    row.finish(
+                        Some(short_new.to_owned()),
+                        Some("up to date".to_owned()),
+                        false,
+                    );
+                }
+                if !tty_rows {
+                    let line = format!(
+                        "{} {:<20}  {}  {}",
+                        terminal_ui::ok(terminal_ui::OK, color),
+                        id,
+                        terminal_ui::accent(short_new, color),
+                        terminal_ui::dim("up to date", color)
+                    );
+                    if check {
+                        check_moves.push(line);
+                    } else {
+                        report.push(line);
+                    }
+                }
+                continue;
             }
-            changes.push((position, item, files));
-            continue;
-        };
-        if origin.ver.as_deref().is_some_and(git::valid_commit) {
-            let color = terminal_ui::stdout_color();
-            say(format!(
-                "{} {:<20}  {}",
-                terminal_ui::dim(terminal_ui::DOT, color),
+            let moved = format!(
+                "{} {:<20}  {} -> {}",
+                terminal_ui::highlight(terminal_ui::CHANGED, color),
                 id,
-                terminal_ui::dim(
-                    "pinned to commit; set ver=BRANCH and run binit sync to track a branch",
-                    color
-                )
-            ));
-            continue;
-        }
-        package::check_keys(&entry.declaration).map_err(wrap)?;
-        let remote = git::parse_source(&entry.declaration[0])
-            .map_err(wrap)?
-            .ok_or("Git origin on a local line")?;
-        let (mirror, _) = mirrors
-            .get(&git::normalize(&remote.url))
-            .ok_or("missing prepared mirror")?;
-        let commit = git::pin(mirror, &remote.url, origin.ver.as_deref(), true).map_err(wrap)?;
-        let color = terminal_ui::stdout_color();
-        if commit == origin.commit {
-            say(format!(
-                "{} {:<20}  {}  {}",
-                terminal_ui::ok(terminal_ui::OK, color),
-                id,
-                terminal_ui::accent(terminal_ui::short_id(&commit), color),
-                terminal_ui::dim("up to date", color)
-            ));
-            continue;
-        }
-        let moved = format!(
-            "{} {:<20}  {} -> {}",
-            terminal_ui::highlight(terminal_ui::CHANGED, color),
-            id,
-            terminal_ui::dim(terminal_ui::short_id(&origin.commit), color),
-            terminal_ui::accent(terminal_ui::short_id(&commit), color)
-        );
-        if check {
-            let (count, log) = git::changes(mirror, &origin.commit, &commit);
-            match count {
-                Some(count) => println!(
-                    "{moved}  {}",
-                    terminal_ui::dim(
-                        &format!(
-                            "({})",
+                terminal_ui::dim(short_old, color),
+                terminal_ui::accent(short_new, color)
+            );
+            if check {
+                let (count, log) = git::changes(mirror, &origin.commit, &commit);
+                if let Some(row) = &reporter {
+                    let status = match count {
+                        Some(count) => format!(
+                            "from {short_old} ({})",
                             terminal_ui::plural(count as usize, "commit", "commits")
                         ),
-                        color
-                    )
-                ),
-                None => println!("{moved}"),
+                        None => format!("from {short_old}"),
+                    };
+                    row.finish(Some(short_new.to_owned()), Some(status), true);
+                }
+                match count {
+                    Some(count) => check_moves.push(format!(
+                        "{moved}  {}",
+                        terminal_ui::dim(
+                            &format!(
+                                "({})",
+                                terminal_ui::plural(count as usize, "commit", "commits")
+                            ),
+                            color
+                        )
+                    )),
+                    None => check_moves.push(moved),
+                }
+                for line in log {
+                    check_moves.push(format!("  {}", terminal_ui::dim(&line, color)));
+                }
+            } else {
+                if let Some(row) = &reporter {
+                    row.snapshotting();
+                }
+                let (item, files) = git_package(
+                    state,
+                    &entry.declaration,
+                    &remote,
+                    mirror,
+                    &commit,
+                    Some("atpull"),
+                    progress.as_ref(),
+                    reporter.as_ref(),
+                )
+                .map_err(&wrap)?;
+                unchanged_id(&item)?;
+                if let Some(row) = &reporter {
+                    row.finish(
+                        Some(short_new.to_owned()),
+                        Some(format!("from {short_old}")),
+                        true,
+                    );
+                }
+                if !tty_rows {
+                    report.push(moved);
+                }
+                changes.push((position, item, files));
             }
-            for line in log {
-                println!("  {}", terminal_ui::dim(&line, color));
-            }
-        } else {
-            let (item, files) = git_package(
-                state,
-                &entry.declaration,
-                &remote,
-                mirror,
-                &commit,
-                Some("atpull"),
-            )
-            .map_err(wrap)?;
-            unchanged_id(&item)?;
-            say(moved);
-            changes.push((position, item, files));
         }
+        Ok(())
+    })();
+    if let Some(progress) = progress {
+        progress.finish();
     }
+    loop_result?;
     if check {
+        for line in check_moves {
+            println!("{line}");
+        }
         return Ok(());
     }
     if changes.is_empty() {
@@ -1393,7 +1605,7 @@ pub(super) fn sync_with_jobs(
         .cloned()
         .collect();
     let mut requests = Vec::new();
-    for argv in &lines {
+    for (row_index, argv) in lines.iter().enumerate() {
         package::check_keys(argv)?;
         if remote::is_source(&argv[0])
             || old
@@ -1415,114 +1627,228 @@ pub(super) fn sync_with_jobs(
             refresh,
             ver,
             kept_pin: kept,
+            row_index,
         });
     }
-    let mirrors = prefetch_mirrors(state, requests, jobs)?;
+    let row_names = lines.iter().map(|argv| line_display_name(argv)).collect();
+    let progress = progress::FetchProgress::start(progress::FetchAction::Sync, row_names);
+    let mirrors = match prefetch_mirrors(state, requests, jobs, progress.as_ref()) {
+        Ok(mirrors) => mirrors,
+        Err(error) => {
+            if let Some(progress) = progress {
+                progress.finish();
+            }
+            return Err(error);
+        }
+    };
     for entry in &old {
         let prefix = format!("plugins/{}/", entry.plugin.id);
         plan.packages.retain(|name, _| !name.starts_with(&prefix));
     }
     plan.catalog.retain(|entry| entry.declaration.is_empty());
-    for argv in &lines {
-        package::check_keys(argv)?;
-        let keys = package::line_keys(argv)?;
-        let same_source = old.iter().any(|entry| {
-            entry.declaration.first() == argv.first()
-                && package::line_keys(&entry.declaration).is_ok_and(|previous| {
-                    ["id", "ver", "sha256", "asset", "format"]
-                        .iter()
-                        .all(|key| previous.get(key) == keys.get(key))
-                })
-        });
-        let event = if same_source { None } else { Some("atclone") };
-        if remote::is_source(&argv[0])
-            || (argv.iter().any(|arg| arg.starts_with("atclone="))
-                && old.iter().any(|entry| entry.declaration == *argv))
-        {
-            if let Some(entry) = old.iter().find(|entry| entry.declaration == *argv) {
-                if plan
-                    .catalog
-                    .iter()
-                    .any(|item| item.plugin.id == entry.plugin.id)
-                {
-                    return Err(format!("plugin id is already in use: {}", entry.plugin.id).into());
+    let loop_result = (|| -> Result<()> {
+        for (row_index, argv) in lines.iter().enumerate() {
+            let reporter = progress.as_ref().map(|ui| ui.reporter(row_index));
+            let record_fail = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+                if let Some(row) = &reporter {
+                    row.fail(progress::short_reason(&error.to_string()));
                 }
-                let prefix = format!("plugins/{}/", entry.plugin.id);
-                plan.packages.extend(
-                    previous
-                        .iter()
-                        .filter(|(name, _)| name.starts_with(&prefix))
-                        .map(|(name, bytes)| (name.clone(), bytes.clone())),
-                );
-                plan.catalog.push(entry.clone());
-            } else {
-                let (entry, files) = if remote::is_source(&argv[0]) {
-                    remote_package(state, argv, event)?
-                } else {
-                    line_package(state, argv, event)?
-                };
-                if plan
-                    .catalog
-                    .iter()
-                    .any(|item| item.plugin.id == entry.plugin.id)
-                {
-                    return Err(format!("plugin id is already in use: {}", entry.plugin.id).into());
-                }
-                plan.catalog.push(entry);
-                plan.packages.extend(files);
-            }
-            continue;
-        }
-        let wrap = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
-            git::line_error(&argv[0], error)
-        };
-        let (item, files) = match git::parse_source(&argv[0]).map_err(wrap)? {
-            None => line_package(state, argv, event).map_err(wrap)?,
-            // A line that is already synced keeps its pin and its snapshot.
-            Some(remote) => match old
-                .iter()
-                .find(|entry| entry.origin.is_some() && entry.declaration == *argv)
+                error
+            };
+            package::check_keys(argv).map_err(&record_fail)?;
+            let keys = package::line_keys(argv).map_err(&record_fail)?;
+            let same_source = old.iter().any(|entry| {
+                entry.declaration.first() == argv.first()
+                    && package::line_keys(&entry.declaration).is_ok_and(|previous| {
+                        ["id", "ver", "sha256", "asset", "format"]
+                            .iter()
+                            .all(|key| previous.get(key) == keys.get(key))
+                    })
+            });
+            let event = if same_source { None } else { Some("atclone") };
+            if remote::is_source(&argv[0])
+                || (argv.iter().any(|arg| arg.starts_with("atclone="))
+                    && old.iter().any(|entry| entry.declaration == *argv))
             {
-                Some(entry) => {
-                    let prefix = format!("plugins/{}/", entry.plugin.id);
-                    let files = previous
+                if let Some(entry) = old.iter().find(|entry| entry.declaration == *argv) {
+                    if plan
+                        .catalog
                         .iter()
-                        .filter(|(name, _)| name.starts_with(&prefix))
-                        .map(|(name, bytes)| (name.clone(), bytes.clone()))
-                        .collect();
-                    (entry.clone(), files)
-                }
-                None => {
-                    package::check_keys(argv).map_err(wrap)?;
-                    let ver = git::line_ver(argv).map_err(wrap)?;
-                    // A line keeps its commit while its id, source and ver stay
-                    // the same. Any other change is a new choice and resolves
-                    // the current commit.
-                    let kept = kept_git_pin(&old, argv, &remote, &ver);
-                    let (mirror, fresh) = mirrors
-                        .get(&git::normalize(&remote.url))
-                        .ok_or("missing prepared mirror")?;
-                    let commit = match kept {
-                        Some(commit) => commit,
-                        None => {
-                            git::pin(mirror, &remote.url, ver.as_deref(), *fresh).map_err(wrap)?
-                        }
+                        .any(|item| item.plugin.id == entry.plugin.id)
+                    {
+                        return Err(record_fail(
+                            format!("plugin id is already in use: {}", entry.plugin.id).into(),
+                        ));
+                    }
+                    let prefix = format!("plugins/{}/", entry.plugin.id);
+                    plan.packages.extend(
+                        previous
+                            .iter()
+                            .filter(|(name, _)| name.starts_with(&prefix))
+                            .map(|(name, bytes)| (name.clone(), bytes.clone())),
+                    );
+                    if let Some(row) = &reporter {
+                        let pin = entry
+                            .asset
+                            .as_ref()
+                            .map(|asset| terminal_ui::short_id(&asset.sha256).to_owned())
+                            .or_else(|| {
+                                entry
+                                    .origin
+                                    .as_ref()
+                                    .map(|origin| terminal_ui::short_id(&origin.commit).to_owned())
+                            })
+                            .or_else(|| Some("local".to_owned()));
+                        row.finish(pin, Some("unchanged".to_owned()), false);
+                    }
+                    plan.catalog.push(entry.clone());
+                } else {
+                    if let Some(row) = &reporter {
+                        row.snapshotting();
+                    }
+                    let (entry, files) = if remote::is_source(&argv[0]) {
+                        remote_package(state, argv, event, progress.as_ref(), reporter.as_ref())
+                            .map_err(&record_fail)?
+                    } else {
+                        line_package(state, argv, event, progress.as_ref(), reporter.as_ref())
+                            .map_err(&record_fail)?
                     };
-                    git_package(state, argv, &remote, mirror, &commit, event).map_err(wrap)?
+                    if plan
+                        .catalog
+                        .iter()
+                        .any(|item| item.plugin.id == entry.plugin.id)
+                    {
+                        return Err(record_fail(
+                            format!("plugin id is already in use: {}", entry.plugin.id).into(),
+                        ));
+                    }
+                    if let Some(row) = &reporter {
+                        let pin = entry
+                            .asset
+                            .as_ref()
+                            .map(|asset| terminal_ui::short_id(&asset.sha256).to_owned())
+                            .or_else(|| Some("local".to_owned()));
+                        row.finish(pin, Some("synced".to_owned()), true);
+                    }
+                    plan.catalog.push(entry);
+                    plan.packages.extend(files);
                 }
-            },
-        };
-        let id = &item.plugin.id;
-        if plan.catalog.iter().any(|entry| entry.plugin.id == *id) {
-            return Err(format!(
-                "plugin line {}: id {id} is already in use; add id=NAME",
-                git::redact(&argv[0])
-            )
-            .into());
+                continue;
+            }
+            let wrap = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
+                record_fail(git::line_error(&argv[0], error))
+            };
+            let (item, files, row_pin, row_status, row_changed) =
+                match git::parse_source(&argv[0]).map_err(&wrap)? {
+                    None => {
+                        if let Some(row) = &reporter {
+                            row.snapshotting();
+                        }
+                        let (item, files) =
+                            line_package(state, argv, event, progress.as_ref(), reporter.as_ref())
+                                .map_err(&wrap)?;
+                        let prefix = format!("plugins/{}/", item.plugin.id);
+                        let unchanged = old.iter().any(|entry| {
+                            *entry == item
+                                && previous
+                                    .range(prefix.clone()..)
+                                    .take_while(|(name, _)| name.starts_with(&prefix))
+                                    .eq(&files)
+                        });
+                        let status = if unchanged { "unchanged" } else { "synced" };
+                        (
+                            item,
+                            files,
+                            Some("local".to_owned()),
+                            Some(status.to_owned()),
+                            !unchanged,
+                        )
+                    }
+                    // A line that is already synced keeps its pin and its snapshot.
+                    Some(remote) => match old
+                        .iter()
+                        .find(|entry| entry.origin.is_some() && entry.declaration == *argv)
+                    {
+                        Some(entry) => {
+                            let prefix = format!("plugins/{}/", entry.plugin.id);
+                            let files = previous
+                                .iter()
+                                .filter(|(name, _)| name.starts_with(&prefix))
+                                .map(|(name, bytes)| (name.clone(), bytes.clone()))
+                                .collect();
+                            let pin = entry
+                                .origin
+                                .as_ref()
+                                .map(|origin| terminal_ui::short_id(&origin.commit).to_owned());
+                            (
+                                entry.clone(),
+                                files,
+                                pin,
+                                Some("unchanged".to_owned()),
+                                false,
+                            )
+                        }
+                        None => {
+                            package::check_keys(argv).map_err(&wrap)?;
+                            let ver = git::line_ver(argv).map_err(&wrap)?;
+                            // A line keeps its commit while its id, source and ver stay
+                            // the same. Any other change is a new choice and resolves
+                            // the current commit.
+                            let kept = kept_git_pin(&old, argv, &remote, &ver);
+                            let (mirror, fresh) = mirrors
+                                .get(&git::normalize(&remote.url))
+                                .ok_or("missing prepared mirror")?;
+                            let commit = match kept {
+                                Some(commit) => commit,
+                                None => git::pin(mirror, &remote.url, ver.as_deref(), *fresh)
+                                    .map_err(&wrap)?,
+                            };
+                            if let Some(row) = &reporter {
+                                row.snapshotting();
+                            }
+                            let (item, files) = git_package(
+                                state,
+                                argv,
+                                &remote,
+                                mirror,
+                                &commit,
+                                event,
+                                progress.as_ref(),
+                                reporter.as_ref(),
+                            )
+                            .map_err(&wrap)?;
+                            (
+                                item,
+                                files,
+                                Some(terminal_ui::short_id(&commit).to_owned()),
+                                None,
+                                false,
+                            )
+                        }
+                    },
+                };
+            let id = &item.plugin.id;
+            if plan.catalog.iter().any(|entry| entry.plugin.id == *id) {
+                return Err(record_fail(
+                    format!(
+                        "plugin line {}: id {id} is already in use; add id=NAME",
+                        git::redact(&argv[0])
+                    )
+                    .into(),
+                ));
+            }
+            if let Some(row) = &reporter {
+                row.finish(row_pin, row_status, row_changed);
+            }
+            plan.catalog.push(item);
+            plan.packages.extend(files);
         }
-        plan.catalog.push(item);
-        plan.packages.extend(files);
+        Ok(())
+    })();
+    if let Some(progress) = progress {
+        progress.finish();
     }
+    loop_result?;
     if stage {
         return stage_plan(state, plan, base);
     }

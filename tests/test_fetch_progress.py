@@ -165,6 +165,16 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.argv_log.unlink()
         return [line.split() for line in lines]
 
+    def make_local_plugin(self, name, body=':\n'):
+        plugin = self.root / 'local' / name
+        plugin.mkdir(parents=True, exist_ok=True)
+        plugin_id = re.sub(r'[^A-Za-z0-9_-]', '-', name)
+        (plugin / 'plugin.toml').write_text(
+            f"schema = 1\nid = '{plugin_id}'\nentry = 'plugin.bash'\nload = 'startup'\n"
+        )
+        (plugin / 'plugin.bash').write_text(body)
+        return str(plugin)
+
     def make_repo(self, name, body=':\n'):
         repo = self.repos / name
         repo.mkdir(parents=True)
@@ -298,8 +308,8 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         screen, lines = screen_lines(raw, 80, 24)
         joined = '\n'.join(lines)
         self.assertFalse(screen.cursor.hidden, 'cursor should be visible after sync')
-        self.assertNotIn('Fetching', joined, 'a live frame was left on screen')
-        self.assertEqual(joined.count('Fetched 3 plugins'), 1, joined)
+        self.assertNotIn('Syncing', joined, 'a live frame was left on screen')
+        self.assertEqual(joined.count('Synced 3 plugins'), 1, joined)
         for name, pin in (('alpha', pin_a[:7]), ('beta', pin_b[:7]), ('gamma', pin_c[:7])):
             self.assertRegex(joined, rf'✓ {name}\s+{pin}\b')
         self.assertIn('synced 3 plugins  snapshot ', joined)
@@ -315,7 +325,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         check_screen, check_lines = screen_lines(check_raw, 80, 24)
         check_text = '\n'.join(check_lines)
         self.assertFalse(check_screen.cursor.hidden)
-        self.assertIn('Fetched 3 plugins', check_text)
+        self.assertIn('Checked 3 plugins', check_text)
         self.assertRegex(check_text, rf'✓ alpha\s+{new_pin_a[:7]}\b')
         self.assertRegex(check_text, rf'alpha\s+{pin_a[:7]} -> {new_pin_a[:7]}')
 
@@ -324,7 +334,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         update_screen, update_lines = screen_lines(update_raw, 80, 24)
         update_text = '\n'.join(update_lines)
         self.assertFalse(update_screen.cursor.hidden)
-        self.assertIn('Fetched 3 plugins', update_text)
+        self.assertIn('Updated 3 plugins', update_text)
         self.assertRegex(update_text, rf'✓ alpha\s+{new_pin_a[:7]}\b')
 
     def test_failing_source_shows_cross_and_reason(self):
@@ -373,7 +383,8 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
 
     def test_disabled_progress_produces_byte_identical_output(self):
         url_a, _ = self.make_repo('plain-alpha')
-        self.declare([[url_a]])
+        local_a = self.make_local_plugin('plain-local')
+        self.declare([[url_a], [local_a]])
 
         env_pipe = dict(self.base_env)
         env_pipe['PATH'] = f"{self.bin_dir}:{env_pipe.get('PATH', '')}"
@@ -396,7 +407,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         ):
             with self.subTest(mode=label):
                 shutil.rmtree(self.state)
-                self.declare([[url_a]])
+                self.declare([[url_a], [local_a]])
                 code, pty_out, err_out = self.run_pty(
                     ['sync'],
                     delay=0.35,
@@ -407,7 +418,10 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
                 normalized_out = pty_out.replace(b'\r\n', b'\n')
                 self.assertEqual(normalized_out, baseline.stdout, label)
                 self.assertEqual(err_out, b'', label)
-                for forbidden in (b'\x1b', b'Fetching', b'Fetched', '█'.encode(), *BRAILLE_BYTES):
+                for forbidden in (
+                    b'\x1b', b'Syncing', b'Synced', b'Updating', b'Updated',
+                    '█'.encode(), *BRAILLE_BYTES,
+                ):
                     self.assertNotIn(forbidden, pty_out + err_out, label)
                 self.assert_quiet_fetches(label)
 
@@ -429,7 +443,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         screen, lines = screen_lines(raw, 80, 24)
         text = '\n'.join(lines)
         self.assertFalse(screen.cursor.hidden)
-        self.assertIn('Fetched 2 plugins', text)
+        self.assertIn('Synced 2 plugins', text)
         self.assertRegex(text, rf'✓ nocolor-one\s+{pin_a[:7]}\b')
         self.assertRegex(text, rf'✓ nocolor-two\s+{pin_b[:7]}\b')
 
@@ -511,8 +525,8 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         screen, lines = screen_lines(raw, 50, 24)
         text = '\n'.join(lines)
         self.assertFalse(screen.cursor.hidden)
-        self.assertNotIn('Fetching', text, 'a live frame was left on screen')
-        self.assertEqual(text.count('Fetched 2 plugins'), 1, text)
+        self.assertNotIn('Syncing', text, 'a live frame was left on screen')
+        self.assertEqual(text.count('Synced 2 plugins'), 1, text)
         self.assertIn(pin_long[:7], text)
         self.assertIn(pin_short[:7], text)
 
@@ -528,7 +542,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         short_text = '\n'.join(short_lines)
         self.assertFalse(short_screen.cursor.hidden)
         self.assertIn('✓', short_text)
-        self.assertNotIn('Fetching', short_text, 'a live frame was left on screen')
+        self.assertNotIn('Syncing', short_text, 'a live frame was left on screen')
         self.assertIn('synced 6 plugins  snapshot ', short_text)
 
     def test_ssh_lock_pauses_drawing_and_resumes(self):
@@ -561,6 +575,124 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertIn(pin_one[:7], text)
         self.assertIn(pin_two[:7], text)
         self.assertIn(pin_ssh[:7], text)
+
+    def test_all_local_update_shows_rows_without_repeating_status_lines(self):
+        one = self.make_local_plugin('local-one', 'one_fn() { :; }\n')
+        two = self.make_local_plugin('local-two', 'two_fn() { :; }\n')
+        self.declare([[one], [two]])
+
+        code, sync_raw, _ = self.run_pty(['sync'], delay=0)
+        self.assertEqual(code, 0, sync_raw.decode(errors='replace'))
+        _, sync_lines = screen_lines(sync_raw, 80, 24)
+        sync_text = '\n'.join(sync_lines)
+        self.assertIn('Synced 2 plugins', sync_text)
+        self.assertRegex(sync_text, r'✓ local-one\s+local\s+synced')
+        self.assertRegex(sync_text, r'✓ local-two\s+local\s+synced')
+
+        # Edit one local plugin so one refreshes and one stays unchanged.
+        (Path(one) / 'plugin.bash').write_text('one_fn() { echo v2; }\n')
+        code, upd_raw, _ = self.run_pty(['update'], delay=0)
+        self.assertEqual(code, 0, upd_raw.decode(errors='replace'))
+        screen, lines = screen_lines(upd_raw, 80, 24)
+        text = '\n'.join(lines)
+        self.assertFalse(screen.cursor.hidden)
+        self.assertIn('Updated 2 plugins', text)
+        self.assertRegex(text, r'✓ local-one\s+local\s+refreshed')
+        self.assertRegex(text, r'✓ local-two\s+local\s+unchanged')
+        # Per-plugin lines must appear only once (inside the rows), not repeated below.
+        self.assertEqual(text.count('local-one'), 1, text)
+        self.assertEqual(text.count('local-two'), 1, text)
+        self.assertIn('updated  snapshot ', text)
+
+    def test_mixed_local_and_git_keeps_declaration_order_and_shared_remote(self):
+        local_first = self.make_local_plugin('first-local')
+        shared_url, shared_pin = self.make_repo('shared-repo')
+        local_last = self.make_local_plugin('last-local')
+        self.declare([
+            [local_first],
+            [shared_url, 'id=shared-one', 'files=plugin.bash'],
+            [local_last],
+            [shared_url, 'id=shared-two', 'files=plugin.bash'],
+        ])
+
+        code, raw, _ = self.run_pty(['sync'], delay=0.45)
+        self.assertEqual(code, 0, raw.decode(errors='replace'))
+        screen, lines = screen_lines(raw, 80, 24)
+        text = '\n'.join(lines)
+        self.assertFalse(screen.cursor.hidden)
+        self.assertIn('Synced 4 plugins', text)
+        positions = [text.index(name) for name in ('first-local', 'shared-one', 'last-local', 'shared-two')]
+        self.assertEqual(positions, sorted(positions), text)
+        self.assertRegex(text, rf'✓ shared-one\s+{shared_pin[:7]}\b')
+        self.assertRegex(text, rf'✓ shared-two\s+{shared_pin[:7]}\b')
+        # Both rows sharing one remote should have shown progress bars during fetch.
+        decoded = raw.decode(errors='replace')
+        self.assertRegex(decoded, r'shared-one\s+.*█')
+        self.assertRegex(decoded, r'shared-two\s+.*█')
+
+    def test_local_atpull_hook_pauses_progress_and_resumes(self):
+        hooked = self.make_local_plugin('hooked-local')
+        other = self.make_local_plugin('other-local')
+        self.declare([
+            [hooked, 'atpull=sleep 0.15; printf "HOOK_OUTPUT_LINE\\n"'],
+            [other],
+        ])
+        code, sync_raw, _ = self.run_pty(['sync'], delay=0)
+        self.assertEqual(code, 0, sync_raw.decode(errors='replace'))
+
+        code, upd_raw, _ = self.run_pty(['update'], delay=0)
+        self.assertEqual(code, 0, upd_raw.decode(errors='replace'))
+        self.assertIn(b'HOOK_OUTPUT_LINE', upd_raw)
+        hook_at = upd_raw.index(b'HOOK_OUTPUT_LINE')
+        before_hook = upd_raw[:hook_at]
+        if b'\x1b[?25l' in before_hook:
+            self.assertGreater(
+                before_hook.rfind(b'\x1b[?25h'),
+                before_hook.rfind(b'\x1b[?25l'),
+                'cursor should be visible while atpull hook runs',
+            )
+            self.assertIn(b'\x1b[J', before_hook, 'drawn region should clear before hook output')
+        screen, lines = screen_lines(upd_raw, 80, 24)
+        text = '\n'.join(lines)
+        self.assertFalse(screen.cursor.hidden)
+        self.assertIn('HOOK_OUTPUT_LINE', text)
+        self.assertIn('Updated 2 plugins', text)
+        self.assertRegex(text, r'✓ hooked-local\s+local\s+')
+        self.assertRegex(text, r'✓ other-local\s+local\s+')
+
+    def test_noop_sync_draws_rows_in_tty_and_stays_silent_in_pipe(self):
+        local_one = self.make_local_plugin('steady-one')
+        local_two = self.make_local_plugin('steady-two')
+        self.declare([[local_one], [local_two]])
+
+        first = subprocess.run(
+            [str(BINARY), 'sync', '--state', str(self.state)],
+            capture_output=True,
+            env=self.base_env,
+            timeout=15,
+        )
+        self.assertEqual(first.returncode, 0, first.stderr.decode(errors='replace'))
+
+        # No-op sync in pipe stays completely silent.
+        piped = subprocess.run(
+            [str(BINARY), 'sync', '--state', str(self.state)],
+            capture_output=True,
+            env=self.base_env,
+            timeout=15,
+        )
+        self.assertEqual(piped.returncode, 0, piped.stderr.decode(errors='replace'))
+        self.assertEqual(piped.stdout, b'')
+        self.assertEqual(piped.stderr, b'')
+
+        # No-op sync in a TTY still renders the finished rows.
+        code, raw, _ = self.run_pty(['sync'], delay=0)
+        self.assertEqual(code, 0, raw.decode(errors='replace'))
+        screen, lines = screen_lines(raw, 80, 24)
+        text = '\n'.join(lines)
+        self.assertFalse(screen.cursor.hidden)
+        self.assertIn('Synced 2 plugins', text)
+        self.assertRegex(text, r'✓ steady-one\s+local\s+unchanged')
+        self.assertRegex(text, r'✓ steady-two\s+local\s+unchanged')
 
 
 if __name__ == '__main__':

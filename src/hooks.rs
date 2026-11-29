@@ -16,7 +16,7 @@ fn selected_bash(value: Option<std::ffi::OsString>) -> Result<std::ffi::OsString
     }
 }
 
-pub(super) fn run(script: &str, directory: &Path, id: &str, event: &str) -> Result<()> {
+pub(super) fn run(script: &str, directory: &Path, id: &str, event: &str) -> Result<Vec<u8>> {
     run_with_timeout(script, directory, id, event, Duration::from_secs(120))
 }
 
@@ -26,7 +26,7 @@ fn run_with_timeout(
     id: &str,
     event: &str,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let bash = selected_bash(std::env::var_os("BINIT_BASH"))?;
     let mut command = Command::new(bash);
     for (name, _) in
@@ -68,7 +68,14 @@ fn run_with_timeout(
         )
         .into());
     }
-    Ok(())
+    let mut output = result.stdout.bytes;
+    if !result.stderr.bytes.is_empty() {
+        if !output.is_empty() && !output.ends_with(b"\n") {
+            output.push(b'\n');
+        }
+        output.extend_from_slice(&result.stderr.bytes);
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

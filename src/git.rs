@@ -276,12 +276,21 @@ fn text_of(path: &Path) -> Result<&str> {
         .ok_or_else(|| "state path must be UTF-8".into())
 }
 
-fn tail(stderr: &str) -> String {
+/// Keeps the last stderr lines for an error message. A fetch run with
+/// `--progress` also reports meters and ref updates; those are dropped so the
+/// message matches the one a quiet fetch gives.
+fn tail(stderr: &str, progress: bool) -> String {
     let lines: Vec<&str> = stderr
         .lines()
-        .filter_map(|line| line.rsplit('\r').find(|part| !part.trim().is_empty()))
+        .filter_map(|line| {
+            if progress {
+                line.rsplit('\r').find(|part| !part.trim().is_empty())
+            } else {
+                Some(line)
+            }
+        })
         .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.is_empty() && !(progress && is_fetch_report(line)))
         .collect();
     let start = lines.len().saturating_sub(4);
     lines[start..]
@@ -289,6 +298,25 @@ fn tail(stderr: &str) -> String {
         .map(|line| line.chars().take(300).collect::<String>())
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// Progress meters and ref-update summaries that `git fetch --progress`
+/// writes to stderr alongside any error.
+fn is_fetch_report(line: &str) -> bool {
+    let meter = line.strip_prefix("remote: ").unwrap_or(line);
+    [
+        "Enumerating objects:",
+        "Counting objects:",
+        "Compressing objects:",
+        "Total ",
+        "Receiving objects:",
+        "Resolving deltas:",
+        "Unpacking objects:",
+    ]
+    .iter()
+    .any(|prefix| meter.starts_with(prefix))
+        || line.starts_with("From ")
+        || (line.contains(" -> ") && !line.starts_with('!'))
 }
 
 fn parse_percent(rest: &str) -> Option<u8> {
@@ -506,7 +534,8 @@ fn git_bytes_using_with_progress(
     ] {
         command.env_remove(name);
     }
-    if on_progress.is_some() {
+    let progress = on_progress.is_some();
+    if progress {
         command.env("LC_MESSAGES", "C").env("LANGUAGE", "C");
         if std::env::var_os("LC_ALL").is_some_and(|value| {
             let text = value.to_string_lossy();
@@ -592,7 +621,7 @@ fn git_bytes_using_with_progress(
     if !status.success() {
         return Err(format!(
             "git {step} failed ({status}): {}",
-            tail(&String::from_utf8_lossy(&stderr))
+            tail(&String::from_utf8_lossy(&stderr), progress)
         )
         .into());
     }
@@ -1379,5 +1408,25 @@ mod tests {
             let remote = parse_source(source).unwrap().unwrap();
             assert_eq!(display_name(source, &remote), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn progress_error_tail_matches_the_quiet_message() {
+        let quiet = "fatal: early EOF\nfatal: fetch-pack: invalid index-pack output\n";
+        let progress = concat!(
+            "remote: Enumerating objects: 52, done.\n",
+            "remote: Counting objects:  50% (26/52)\rremote: Counting objects: 100% (52/52), done.\n",
+            "From https://example.invalid/owner/repo\n",
+            " * [new branch]      main       -> refs/binit/heads/main\n",
+            "Receiving objects:  45% (23/52), 1.20 MiB | 2.00 MiB/s\r",
+            "fatal: early EOF\n",
+            "fatal: fetch-pack: invalid index-pack output\n",
+        );
+        assert_eq!(tail(progress, true), tail(quiet, false));
+        assert_eq!(
+            tail(" ! [rejected] main -> refs/binit/heads/main\n", true),
+            "! [rejected] main -> refs/binit/heads/main"
+        );
+        assert_eq!(tail("one\rtwo\n", false), "one\rtwo");
     }
 }

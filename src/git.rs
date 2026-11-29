@@ -13,6 +13,38 @@ pub(super) struct Remote {
     pub(super) name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FetchUpdate {
+    Receiving { percent: u8, bytes: Option<u64> },
+    Resolving { percent: u8 },
+}
+
+pub(super) type ProgressSink = Box<dyn FnMut(FetchUpdate) + Send>;
+
+pub(super) fn display_name(source: &str, remote: &Remote) -> String {
+    if !source.contains("://") && !source.contains('@') {
+        return source.strip_suffix(".git").unwrap_or(source).to_owned();
+    }
+    if source.starts_with("file://") {
+        return remote.name.clone();
+    }
+    let trimmed = source.trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let path = if let Some((_, rest)) = trimmed.split_once("://") {
+        rest.split_once('/').map_or("", |(_, path)| path)
+    } else if let Some((_, path)) = trimmed.split_once(':') {
+        path
+    } else {
+        trimmed
+    };
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        remote.name.clone()
+    }
+}
+
 pub(super) fn is_ssh_url(url: &str) -> bool {
     url.starts_with("ssh://")
         || (!url.contains("://")
@@ -247,6 +279,7 @@ fn text_of(path: &Path) -> Result<&str> {
 fn tail(stderr: &str) -> String {
     let lines: Vec<&str> = stderr
         .lines()
+        .filter_map(|line| line.rsplit('\r').find(|part| !part.trim().is_empty()))
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect();
@@ -258,6 +291,49 @@ fn tail(stderr: &str) -> String {
         .join("; ")
 }
 
+fn parse_percent(rest: &str) -> Option<u8> {
+    let trimmed = rest.trim_start();
+    let (digits, _) = trimmed.split_once('%')?;
+    let value = digits.trim().parse::<u8>().ok()?;
+    Some(value.min(100))
+}
+
+fn parse_received_bytes(rest: &str) -> Option<u64> {
+    let after_counts = rest.split_once(')')?.1;
+    let after_comma = after_counts.split_once(',')?.1;
+    let segment = after_comma.split(['|', ',']).next()?.trim();
+    let mut parts = segment.split_ascii_whitespace();
+    let amount = parts.next()?.parse::<f64>().ok()?;
+    let unit = parts.next()?;
+    if !amount.is_finite() || amount < 0.0 {
+        return None;
+    }
+    let scale = match unit {
+        "B" | "byte" | "bytes" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((amount * scale).round() as u64)
+}
+
+fn parse_fetch_progress(line: &str) -> Option<FetchUpdate> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("Receiving objects:") {
+        let percent = parse_percent(rest)?;
+        return Some(FetchUpdate::Receiving {
+            percent,
+            bytes: parse_received_bytes(rest),
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix("Resolving deltas:") {
+        let percent = parse_percent(rest)?;
+        return Some(FetchUpdate::Resolving { percent });
+    }
+    None
+}
+
 /// Reads bounded output without waiting indefinitely for detached helpers.
 fn drain(mut source: impl Read + Send + 'static, limit: u64) -> Receiver<(Vec<u8>, bool)> {
     let (sender, receiver) = mpsc::channel();
@@ -265,6 +341,67 @@ fn drain(mut source: impl Read + Send + 'static, limit: u64) -> Receiver<(Vec<u8
         let mut bytes = Vec::new();
         let _ = (&mut source).take(limit).read_to_end(&mut bytes);
         let more = std::io::copy(&mut source, &mut std::io::sink()).is_ok_and(|n| n > 0);
+        let _ = sender.send((bytes, more));
+    });
+    receiver
+}
+
+/// Streams stderr while preserving up to `limit` bytes for error messages.
+fn drain_stderr(
+    mut source: impl Read + Send + 'static,
+    limit: u64,
+    mut on_progress: Option<ProgressSink>,
+) -> Receiver<(Vec<u8>, bool)> {
+    if on_progress.is_none() {
+        return drain(source, limit);
+    }
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut more = false;
+        let mut line = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match source.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    let data = &chunk[..count];
+                    let remaining = (limit as usize).saturating_sub(bytes.len());
+                    if remaining > 0 {
+                        let take = remaining.min(data.len());
+                        bytes.extend_from_slice(&data[..take]);
+                        if take < data.len() {
+                            more = true;
+                        }
+                    } else {
+                        more = true;
+                    }
+                    for &byte in data {
+                        if byte == b'\r' || byte == b'\n' {
+                            if !line.is_empty() {
+                                if let Some(update) =
+                                    parse_fetch_progress(&String::from_utf8_lossy(&line))
+                                    && let Some(callback) = on_progress.as_mut()
+                                {
+                                    callback(update);
+                                }
+                                line.clear();
+                            }
+                        } else if line.len() < 512 {
+                            line.push(byte);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if !line.is_empty()
+            && let Some(update) = parse_fetch_progress(&String::from_utf8_lossy(&line))
+            && let Some(callback) = on_progress.as_mut()
+        {
+            callback(update);
+        }
         let _ = sender.send((bytes, more));
     });
     receiver
@@ -300,7 +437,17 @@ impl Drop for GitChild {
 
 /// Runs Git without a shell, prompts, hooks or submodules.
 fn git_bytes(step: &str, scope: &Scope, args: &[&str], limit: u64) -> Result<Vec<u8>> {
-    git_bytes_using(
+    git_bytes_with_progress(step, scope, args, limit, None)
+}
+
+fn git_bytes_with_progress(
+    step: &str,
+    scope: &Scope,
+    args: &[&str],
+    limit: u64,
+    on_progress: Option<ProgressSink>,
+) -> Result<Vec<u8>> {
+    git_bytes_using_with_progress(
         std::ffi::OsStr::new("git"),
         step,
         scope,
@@ -308,9 +455,11 @@ fn git_bytes(step: &str, scope: &Scope, args: &[&str], limit: u64) -> Result<Vec
         limit,
         TIMEOUT,
         args.iter().any(|arg| is_ssh_url(arg)),
+        on_progress,
     )
 }
 
+#[cfg(test)]
 fn git_bytes_using(
     program: &std::ffi::OsStr,
     step: &str,
@@ -319,6 +468,20 @@ fn git_bytes_using(
     limit: u64,
     timeout: Duration,
     foreground: bool,
+) -> Result<Vec<u8>> {
+    git_bytes_using_with_progress(program, step, scope, args, limit, timeout, foreground, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn git_bytes_using_with_progress(
+    program: &std::ffi::OsStr,
+    step: &str,
+    scope: &Scope,
+    args: &[&str],
+    limit: u64,
+    timeout: Duration,
+    foreground: bool,
+    on_progress: Option<ProgressSink>,
 ) -> Result<Vec<u8>> {
     let mut command = Command::new(program);
     command.args([
@@ -342,6 +505,15 @@ fn git_bytes_using(
         "GIT_NAMESPACE",
     ] {
         command.env_remove(name);
+    }
+    if on_progress.is_some() {
+        command.env("LC_MESSAGES", "C").env("LANGUAGE", "C");
+        if std::env::var_os("LC_ALL").is_some_and(|value| {
+            let text = value.to_string_lossy();
+            !text.is_empty() && !matches!(text.as_ref(), "C" | "POSIX" | "C.UTF-8" | "C.utf8")
+        }) {
+            command.env("LC_ALL", "C");
+        }
     }
     let parent = unsafe { libc::getpid() };
     // SSH keeps the manager's foreground group so terminal authentication and
@@ -377,9 +549,10 @@ fn git_bytes_using(
         process.stdout.take().ok_or("git output unavailable")?,
         limit,
     );
-    let err = drain(
+    let err = drain_stderr(
         process.stderr.take().ok_or("git output unavailable")?,
         OUTPUT_LIMIT,
+        on_progress,
     );
     let pid = process.id();
     let started = Instant::now();
@@ -457,7 +630,11 @@ fn mirror_path(state: &Path, remote: &Remote) -> PathBuf {
 
 /// Returns the bare mirror of `remote`, cloning it first when it is missing.
 /// The flag says whether this call created it.
-pub(super) fn ensure(state: &Path, remote: &Remote) -> Result<(PathBuf, bool)> {
+pub(super) fn ensure_with_progress(
+    state: &Path,
+    remote: &Remote,
+    on_progress: Option<ProgressSink>,
+) -> Result<(PathBuf, bool)> {
     let mirror = mirror_path(state, remote);
     if fs::symlink_metadata(&mirror).is_ok() {
         return Ok((mirror, false));
@@ -471,7 +648,7 @@ pub(super) fn ensure(state: &Path, remote: &Remote) -> Result<(PathBuf, bool)> {
         &Scope::default(),
         &["init", "--bare", "--quiet", "--", text_of(&staging)?],
     )?;
-    refresh(&staging, &remote.url)?;
+    refresh_with_progress(&staging, &remote.url, on_progress)?;
     fs::rename(&staging, &mirror)?;
     Ok((mirror, true))
 }
@@ -480,15 +657,28 @@ pub(super) fn ensure(state: &Path, remote: &Remote) -> Result<(PathBuf, bool)> {
 /// are required; the remote default branch is optional because a remote
 /// whose HEAD points at a deleted branch still serves `ver` lines.
 pub(super) fn refresh(mirror: &Path, url: &str) -> Result<()> {
+    refresh_with_progress(mirror, url, None)
+}
+
+pub(super) fn refresh_with_progress(
+    mirror: &Path,
+    url: &str,
+    on_progress: Option<ProgressSink>,
+) -> Result<()> {
     let scope = Scope {
         git_dir: Some(mirror),
     };
-    git(
+    let verbosity = if on_progress.is_some() {
+        "--progress"
+    } else {
+        "--quiet"
+    };
+    git_bytes_with_progress(
         "fetch",
         &scope,
         &[
             "fetch",
-            "--quiet",
+            verbosity,
             "--force",
             "--prune",
             "--no-tags",
@@ -498,6 +688,8 @@ pub(super) fn refresh(mirror: &Path, url: &str) -> Result<()> {
             "+refs/heads/*:refs/binit/heads/*",
             "+refs/tags/*:refs/binit/tags/*",
         ],
+        OUTPUT_LIMIT,
+        on_progress,
     )?;
     let head = git(
         "fetch HEAD",
@@ -1120,5 +1312,72 @@ mod tests {
         assert!(valid_commit(&"a".repeat(40)));
         assert!(!valid_commit(&"A".repeat(40)));
         assert!(!valid_commit(&"a".repeat(39)));
+    }
+
+    #[test]
+    fn fetch_progress_parser_reads_receiving_and_resolving_lines() {
+        assert_eq!(
+            parse_fetch_progress("Receiving objects:  42% (52/123), 1.25 MiB | 2.10 MiB/s"),
+            Some(FetchUpdate::Receiving {
+                percent: 42,
+                bytes: Some(1_310_720),
+            })
+        );
+        assert_eq!(
+            parse_fetch_progress("Receiving objects: 100% (59/59), 102.00 KiB | 1.00 MiB/s, done."),
+            Some(FetchUpdate::Receiving {
+                percent: 100,
+                bytes: Some(104_448),
+            })
+        );
+        assert_eq!(
+            parse_fetch_progress("Receiving objects: 100% (5/5), 512 bytes | 512.00 KiB/s, done."),
+            Some(FetchUpdate::Receiving {
+                percent: 100,
+                bytes: Some(512),
+            })
+        );
+        assert_eq!(
+            parse_fetch_progress("Receiving objects:  50% (2/4)"),
+            Some(FetchUpdate::Receiving {
+                percent: 50,
+                bytes: None,
+            })
+        );
+        assert_eq!(
+            parse_fetch_progress("Receiving objects: 100% (4/4), done."),
+            Some(FetchUpdate::Receiving {
+                percent: 100,
+                bytes: None,
+            })
+        );
+        assert_eq!(
+            parse_fetch_progress("Resolving deltas:  75% (30/40)"),
+            Some(FetchUpdate::Resolving { percent: 75 })
+        );
+        assert_eq!(
+            parse_fetch_progress("Resolving deltas: 100% (40/40), done."),
+            Some(FetchUpdate::Resolving { percent: 100 })
+        );
+        assert_eq!(
+            parse_fetch_progress("remote: Counting objects: 100% (10/10), done."),
+            None
+        );
+    }
+
+    #[test]
+    fn display_names_format_sources_compactly() {
+        for (source, expected) in [
+            ("akinomyoga/ble.sh", "akinomyoga/ble.sh"),
+            ("akinomyoga/ble.sh.git", "akinomyoga/ble.sh"),
+            ("https://github.com/nvm-sh/nvm.git", "nvm-sh/nvm"),
+            ("git@github.com:rupa/z.git", "rupa/z"),
+            ("ssh://git@host/owner/repo.git", "owner/repo"),
+            ("file:///tmp/fixtures/alpha.git", "alpha"),
+            ("file:///tmp/fixtures/alpha", "alpha"),
+        ] {
+            let remote = parse_source(source).unwrap().unwrap();
+            assert_eq!(display_name(source, &remote), expected, "{source}");
+        }
     }
 }

@@ -1,10 +1,26 @@
 use crate::terminal_ui;
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const BAR_WIDTH: usize = 24;
+const MAX_NAME_WIDTH: usize = 27;
+const NARROW_THRESHOLD: usize = 60;
+const INITIAL_DELAY: Duration = Duration::from_millis(150);
+const FRAME_INTERVAL: Duration = Duration::from_millis(100);
+
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static SIGNALED: AtomicBool = AtomicBool::new(false);
+
+fn progress_enabled() -> bool {
+    terminal_ui::ansi(io::stdout().is_terminal() && io::stderr().is_terminal())
+        && !std::env::var_os("BINIT_PROGRESS").is_some_and(|value| value == "0")
+}
 
 #[derive(Clone, Copy)]
 enum Activity {
@@ -20,9 +36,7 @@ pub(super) struct Progress {
 
 impl Progress {
     pub(super) fn start(label: &'static str) -> Option<Self> {
-        if !terminal_ui::ansi(io::stdout().is_terminal() && io::stderr().is_terminal())
-            || std::env::var_os("BINIT_PROGRESS").is_some_and(|value| value == "0")
-        {
+        if !progress_enabled() {
             return None;
         }
         let (stop, receive) = mpsc::channel();
@@ -31,12 +45,10 @@ impl Progress {
         let color = terminal_ui::color(true);
         let thread = thread::Builder::new()
             .spawn(move || {
-                if receive.recv_timeout(Duration::from_millis(150))
-                    != Err(RecvTimeoutError::Timeout)
-                {
+                if receive.recv_timeout(INITIAL_DELAY) != Err(RecvTimeoutError::Timeout) {
                     return;
                 }
-                for frame in ['|', '/', '-', '\\'].into_iter().cycle() {
+                for frame in SPINNER_FRAMES.into_iter().cycle() {
                     let detail = displayed.lock().ok().and_then(|activity| *activity);
                     let mut stderr = io::stderr().lock();
                     let text = match detail {
@@ -63,9 +75,7 @@ impl Progress {
                         break;
                     }
                     drop(stderr);
-                    if receive.recv_timeout(Duration::from_millis(100))
-                        != Err(RecvTimeoutError::Timeout)
-                    {
+                    if receive.recv_timeout(FRAME_INTERVAL) != Err(RecvTimeoutError::Timeout) {
                         break;
                     }
                 }
@@ -103,5 +113,861 @@ impl Drop for Progress {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+extern "C" fn restore_cursor_on_signal(signal: libc::c_int) {
+    SIGNALED.store(true, Ordering::SeqCst);
+    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        let sequence = b"\x1b[?25h\n";
+        // write(2), sigaction(2), pthread_sigmask(3) and raise(3) are async-signal-safe.
+        unsafe {
+            let _ = libc::write(
+                libc::STDERR_FILENO,
+                sequence.as_ptr().cast(),
+                sequence.len(),
+            );
+        }
+    }
+    unsafe {
+        let mut default: libc::sigaction = std::mem::zeroed();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut default.sa_mask);
+        libc::sigaction(signal, &default, std::ptr::null_mut());
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(signal);
+    }
+}
+
+struct CursorSignalGuard {
+    saved: [(libc::c_int, Option<libc::sigaction>); 3],
+}
+
+impl CursorSignalGuard {
+    fn install() -> Option<Self> {
+        SIGNALED.store(false, Ordering::SeqCst);
+        let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+        let mut saved: [(libc::c_int, Option<libc::sigaction>); 3] = [
+            (libc::SIGINT, None),
+            (libc::SIGTERM, None),
+            (libc::SIGHUP, None),
+        ];
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = restore_cursor_on_signal as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            for (slot, &sig) in saved.iter_mut().zip(&signals) {
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut previous) != 0 {
+                    Self { saved }.restore();
+                    return None;
+                }
+                if previous.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                if libc::sigaction(sig, &action, &mut previous) != 0 {
+                    Self { saved }.restore();
+                    return None;
+                }
+                slot.1 = Some(previous);
+            }
+        }
+        Some(Self { saved })
+    }
+
+    fn restore(&mut self) {
+        unsafe {
+            for (sig, previous) in &mut self.saved {
+                if let Some(old) = previous.take() {
+                    libc::sigaction(*sig, &old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CursorSignalGuard {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowState {
+    Queued,
+    Connecting {
+        started: Instant,
+    },
+    Receiving {
+        started: Instant,
+        percent: u8,
+        bytes: Option<u64>,
+    },
+    Resolving {
+        started: Instant,
+        percent: u8,
+        bytes: Option<u64>,
+    },
+    Done {
+        pin: Option<String>,
+        bytes: Option<u64>,
+        elapsed: Option<Duration>,
+    },
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct Row {
+    name: String,
+    state: RowState,
+}
+
+enum Command {
+    Pause(mpsc::Sender<()>),
+    Resume,
+    Finish,
+    Abort,
+}
+
+/// Multi-row live fetch progress renderer for plugin source acquisition.
+pub(super) struct FetchProgress {
+    rows: Arc<Mutex<Vec<Row>>>,
+    commands: mpsc::Sender<Command>,
+    thread: Option<thread::JoinHandle<()>>,
+    _signals: CursorSignalGuard,
+}
+
+pub(super) struct PauseGuard {
+    commands: mpsc::Sender<Command>,
+}
+
+impl Drop for PauseGuard {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Resume);
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RowReporter {
+    rows: Arc<Mutex<Vec<Row>>>,
+    index: usize,
+}
+
+impl RowReporter {
+    pub(super) fn start(&self) {
+        if let Ok(mut rows) = self.rows.lock()
+            && let Some(row) = rows.get_mut(self.index)
+        {
+            row.state = RowState::Connecting {
+                started: Instant::now(),
+            };
+        }
+    }
+
+    pub(super) fn receiving(&self, percent: u8, bytes: Option<u64>) {
+        if let Ok(mut rows) = self.rows.lock()
+            && let Some(row) = rows.get_mut(self.index)
+        {
+            let (started, prev_bytes) = match row.state {
+                RowState::Connecting { started } => (started, None),
+                RowState::Receiving { started, bytes, .. }
+                | RowState::Resolving { started, bytes, .. } => (started, bytes),
+                _ => (Instant::now(), None),
+            };
+            row.state = RowState::Receiving {
+                started,
+                percent: percent.min(100),
+                bytes: bytes.or(prev_bytes),
+            };
+        }
+    }
+
+    pub(super) fn resolving(&self, percent: u8) {
+        if let Ok(mut rows) = self.rows.lock()
+            && let Some(row) = rows.get_mut(self.index)
+        {
+            let (started, prev_bytes) = match row.state {
+                RowState::Connecting { started } => (started, None),
+                RowState::Receiving { started, bytes, .. }
+                | RowState::Resolving { started, bytes, .. } => (started, bytes),
+                _ => (Instant::now(), None),
+            };
+            row.state = RowState::Resolving {
+                started,
+                percent: percent.min(100),
+                bytes: prev_bytes,
+            };
+        }
+    }
+
+    pub(super) fn finish(&self, pin: Option<String>) {
+        if let Ok(mut rows) = self.rows.lock()
+            && let Some(row) = rows.get_mut(self.index)
+        {
+            let (elapsed, bytes) = match row.state {
+                RowState::Connecting { started } => (Some(started.elapsed()), None),
+                RowState::Receiving { started, bytes, .. }
+                | RowState::Resolving { started, bytes, .. } => (Some(started.elapsed()), bytes),
+                _ => (None, None),
+            };
+            row.state = RowState::Done {
+                pin,
+                bytes,
+                elapsed,
+            };
+        }
+    }
+
+    pub(super) fn fail(&self, reason: String) {
+        if let Ok(mut rows) = self.rows.lock()
+            && let Some(row) = rows.get_mut(self.index)
+        {
+            row.state = RowState::Failed { reason };
+        }
+    }
+}
+
+impl FetchProgress {
+    pub(super) fn start(names: Vec<String>) -> Option<Self> {
+        if names.is_empty() || !progress_enabled() {
+            return None;
+        }
+        let signals = CursorSignalGuard::install()?;
+        let rows = Arc::new(Mutex::new(
+            names
+                .into_iter()
+                .map(|name| Row {
+                    name,
+                    state: RowState::Queued,
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let shared = Arc::clone(&rows);
+        let (commands, receive) = mpsc::channel();
+        let color = terminal_ui::color(true);
+        let started = Instant::now();
+        let thread = thread::Builder::new()
+            .spawn(move || render_loop(shared, receive, color, started))
+            .ok()?;
+        Some(Self {
+            rows,
+            commands,
+            thread: Some(thread),
+            _signals: signals,
+        })
+    }
+
+    pub(super) fn reporter(&self, index: usize) -> RowReporter {
+        RowReporter {
+            rows: Arc::clone(&self.rows),
+            index,
+        }
+    }
+
+    pub(super) fn pause(&self) -> PauseGuard {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.commands.send(Command::Pause(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+        PauseGuard {
+            commands: self.commands.clone(),
+        }
+    }
+
+    pub(super) fn finish(mut self) {
+        let _ = self.commands.send(Command::Finish);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        ensure_cursor_visible();
+    }
+}
+
+impl Drop for FetchProgress {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            let _ = self.commands.send(Command::Abort);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        ensure_cursor_visible();
+    }
+}
+
+fn ensure_cursor_visible() {
+    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr.write_all(b"\x1b[?25h").and_then(|()| stderr.flush());
+    }
+}
+
+fn clear_drawn(drawn: &mut usize) {
+    let mut buf = String::new();
+    if *drawn > 0 {
+        let _ = write!(buf, "\x1b[{}F\x1b[J", *drawn);
+        *drawn = 0;
+    }
+    if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25h");
+    }
+    if !buf.is_empty() {
+        let mut stderr = io::stderr().lock();
+        let _ = stderr
+            .write_all(buf.as_bytes())
+            .and_then(|()| stderr.flush());
+    }
+}
+
+fn write_frame(
+    lines: &[String],
+    drawn: &mut usize,
+    hide_cursor: bool,
+    show_cursor: bool,
+) -> io::Result<()> {
+    let mut buf = String::new();
+    let mut hid_now = false;
+    if hide_cursor
+        && !SIGNALED.load(Ordering::SeqCst)
+        && !CURSOR_HIDDEN.swap(true, Ordering::SeqCst)
+    {
+        buf.push_str("\x1b[?25l");
+        hid_now = true;
+    }
+    if *drawn > 0 {
+        let _ = write!(buf, "\x1b[{}F", *drawn);
+    }
+    for line in lines {
+        buf.push_str("\x1b[2K");
+        buf.push_str(line);
+        buf.push('\n');
+    }
+    if lines.len() < *drawn {
+        buf.push_str("\x1b[J");
+    }
+    if show_cursor && CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        buf.push_str("\x1b[?25h");
+    }
+    let mut stderr = io::stderr().lock();
+    let result = stderr
+        .write_all(buf.as_bytes())
+        .and_then(|()| stderr.flush());
+    if hid_now && SIGNALED.load(Ordering::SeqCst) && CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
+        let _ = stderr.write_all(b"\x1b[?25h").and_then(|()| stderr.flush());
+    }
+    if result.is_ok() {
+        *drawn = lines.len();
+    }
+    result
+}
+
+fn render_loop(
+    rows: Arc<Mutex<Vec<Row>>>,
+    receive: mpsc::Receiver<Command>,
+    color: bool,
+    started: Instant,
+) {
+    let mut paused = false;
+    let mut ever_drew = false;
+    let mut drawn = 0usize;
+    let mut frame = 0usize;
+
+    // Wait out the initial delay without drawing so fast no-op runs stay quiet.
+    let deadline = started + INITIAL_DELAY;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() && !paused {
+            break;
+        }
+        let next = if paused {
+            receive.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            receive.recv_timeout(remaining)
+        };
+        match next {
+            Ok(Command::Pause(ack)) => {
+                paused = true;
+                let _ = ack.send(());
+            }
+            Ok(Command::Resume) => {
+                paused = false;
+            }
+            Ok(Command::Finish | Command::Abort) | Err(RecvTimeoutError::Disconnected) => {
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if !paused {
+                    break;
+                }
+            }
+        }
+    }
+
+    loop {
+        if !paused {
+            let snapshot = rows.lock().map(|guard| guard.clone()).unwrap_or_default();
+            let width = terminal_ui::width(true, libc::STDERR_FILENO);
+            let height = terminal_ui::height(true, libc::STDERR_FILENO);
+            let lines = render_frame(
+                &snapshot,
+                false,
+                started.elapsed(),
+                frame,
+                width,
+                height,
+                color,
+            );
+            if write_frame(&lines, &mut drawn, true, false).is_err() {
+                ensure_cursor_visible();
+                return;
+            }
+            ever_drew = true;
+            frame = frame.wrapping_add(1);
+        }
+
+        let next = if paused {
+            receive.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            receive.recv_timeout(FRAME_INTERVAL)
+        };
+        match next {
+            Ok(Command::Pause(ack)) => {
+                paused = true;
+                clear_drawn(&mut drawn);
+                let _ = ack.send(());
+            }
+            Ok(Command::Resume) => {
+                paused = false;
+            }
+            Ok(Command::Finish) => {
+                if ever_drew {
+                    let snapshot = rows.lock().map(|guard| guard.clone()).unwrap_or_default();
+                    let width = terminal_ui::width(true, libc::STDERR_FILENO);
+                    let height = terminal_ui::height(true, libc::STDERR_FILENO);
+                    let lines = render_frame(
+                        &snapshot,
+                        true,
+                        started.elapsed(),
+                        frame,
+                        width,
+                        height,
+                        color,
+                    );
+                    let _ = write_frame(&lines, &mut drawn, false, true);
+                }
+                ensure_cursor_visible();
+                return;
+            }
+            Ok(Command::Abort) | Err(RecvTimeoutError::Disconnected) => {
+                ensure_cursor_visible();
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.0} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_name(name: &str, col_width: usize) -> String {
+    let count = name.chars().count();
+    if count > col_width {
+        if col_width > 1 {
+            let mut truncated: String = name.chars().take(col_width - 1).collect();
+            truncated.push('…');
+            truncated
+        } else {
+            name.chars().take(col_width).collect()
+        }
+    } else {
+        let mut padded = String::with_capacity(name.len() + (col_width - count));
+        padded.push_str(name);
+        for _ in count..col_width {
+            padded.push(' ');
+        }
+        padded
+    }
+}
+
+fn render_bar(percent: u8, frame: usize, color: bool) -> String {
+    let filled = (usize::from(percent.min(100)) * BAR_WIDTH) / 100;
+    let tip = if filled >= BAR_WIDTH {
+        ""
+    } else if frame.is_multiple_of(2) {
+        "▚"
+    } else {
+        "▞"
+    };
+    let rest = BAR_WIDTH.saturating_sub(filled + usize::from(!tip.is_empty()));
+    let mut left = "█".repeat(filled);
+    left.push_str(tip);
+    let right = "░".repeat(rest);
+    format!(
+        "{}{}",
+        terminal_ui::styled(&left, "36", color),
+        terminal_ui::styled(&right, "2", color)
+    )
+}
+
+fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: bool) -> String {
+    let name = format_name(&row.name, name_col);
+    let spin = terminal_ui::styled(
+        &SPINNER_FRAMES[frame % SPINNER_FRAMES.len()].to_string(),
+        "36",
+        color,
+    );
+    let show_bar = width >= NARROW_THRESHOLD;
+    match &row.state {
+        RowState::Queued => terminal_ui::styled(&format!("· {name}  queued"), "2", color),
+        RowState::Connecting { .. } => {
+            format!(
+                "{spin} {name}  {}",
+                terminal_ui::styled("connecting", "2", color)
+            )
+        }
+        RowState::Receiving { percent, bytes, .. } => {
+            let size = bytes
+                .filter(|&count| count > 0)
+                .map(|count| format!("  {}", terminal_ui::styled(&format_size(count), "2", color)))
+                .unwrap_or_default();
+            if show_bar {
+                format!(
+                    "{spin} {name}  {} {percent:3}%{size}",
+                    render_bar(*percent, frame, color)
+                )
+            } else {
+                format!("{spin} {name}  {percent:3}%{size}")
+            }
+        }
+        RowState::Resolving { .. } => {
+            let label = terminal_ui::styled("resolving", "2", color);
+            if show_bar {
+                format!(
+                    "{spin} {name}  {} 100%  {label}",
+                    render_bar(100, frame, color)
+                )
+            } else {
+                format!("{spin} {name}  100%  {label}")
+            }
+        }
+        RowState::Done {
+            pin,
+            bytes,
+            elapsed,
+        } => {
+            let check = terminal_ui::styled("✓", "32", color);
+            let pin_part = pin
+                .as_deref()
+                .map(|value| terminal_ui::styled(value, "36", color))
+                .unwrap_or_default();
+            let detail = match (bytes.filter(|&count| count > 0), elapsed) {
+                (Some(count), Some(duration)) => terminal_ui::styled(
+                    &format!(
+                        "  {:>8}  {:.1}s",
+                        format_size(count),
+                        duration.as_secs_f64()
+                    ),
+                    "2",
+                    color,
+                ),
+                (Some(count), None) => {
+                    terminal_ui::styled(&format!("  {:>8}", format_size(count)), "2", color)
+                }
+                (None, Some(duration)) => {
+                    terminal_ui::styled(&format!("  {:.1}s", duration.as_secs_f64()), "2", color)
+                }
+                (None, None) => String::new(),
+            };
+            if pin_part.is_empty() {
+                format!("{check} {name}{detail}")
+            } else {
+                format!("{check} {name}  {pin_part}{detail}")
+            }
+        }
+        RowState::Failed { reason } => {
+            format!("{} {name}  {reason}", terminal_ui::styled("✗", "31", color))
+        }
+    }
+}
+
+fn render_frame(
+    rows: &[Row],
+    finished: bool,
+    elapsed: Duration,
+    frame: usize,
+    width: usize,
+    height: usize,
+    color: bool,
+) -> Vec<String> {
+    let total = rows.len();
+    let noun = if total == 1 { "plugin" } else { "plugins" };
+    let done = rows
+        .iter()
+        .filter(|row| matches!(row.state, RowState::Done { .. } | RowState::Failed { .. }))
+        .count();
+    let header = if finished {
+        format!(
+            "{}{}",
+            terminal_ui::styled(&format!("Fetched {total} {noun}"), "1", color),
+            terminal_ui::styled(&format!("  {:.1}s", elapsed.as_secs_f64()), "2", color)
+        )
+    } else {
+        format!(
+            "{}{}",
+            terminal_ui::styled(&format!("Fetching {total} {noun}"), "1", color),
+            terminal_ui::styled(&format!("  {done} done"), "2", color)
+        )
+    };
+
+    let col_limit = width.saturating_sub(1).max(1);
+    let max_name = rows
+        .iter()
+        .map(|row| row.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .min(MAX_NAME_WIDTH)
+        .min(width.saturating_sub(10).max(4));
+
+    let max_rows = height.saturating_sub(2);
+    let mut lines = vec![terminal_ui::clip(&header, col_limit)];
+
+    if finished || total <= max_rows {
+        for row in rows {
+            lines.push(terminal_ui::clip(
+                &format_row(row, max_name, frame, width, color),
+                col_limit,
+            ));
+        }
+        return lines;
+    }
+
+    if max_rows == 0 {
+        return lines;
+    }
+
+    let active: Vec<&Row> = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row.state,
+                RowState::Connecting { .. }
+                    | RowState::Receiving { .. }
+                    | RowState::Resolving { .. }
+            )
+        })
+        .collect();
+    let queued = rows
+        .iter()
+        .filter(|row| matches!(row.state, RowState::Queued))
+        .count();
+    let has_footer = queued > 0 || active.len() > max_rows;
+    let running_slots = if has_footer {
+        max_rows.saturating_sub(1)
+    } else {
+        max_rows
+    };
+
+    for row in active.iter().take(running_slots) {
+        lines.push(terminal_ui::clip(
+            &format_row(row, max_name, frame, width, color),
+            col_limit,
+        ));
+    }
+
+    if has_footer {
+        let extra_running = active.len().saturating_sub(running_slots);
+        let summary = match (extra_running, queued) {
+            (0, q) => format!("· +{q} queued"),
+            (r, 0) => format!("· +{r} more"),
+            (r, q) => format!("· +{r} running, +{q} queued"),
+        };
+        lines.push(terminal_ui::clip(
+            &terminal_ui::styled(&summary, "2", color),
+            col_limit,
+        ));
+    }
+
+    lines
+}
+
+pub(super) fn short_reason(error: &str) -> String {
+    let clean = crate::releases::plain_text(error);
+    let body = clean
+        .split_once("fatal: ")
+        .map(|(_, rest)| rest)
+        .or_else(|| clean.split_once("error: ").map(|(_, rest)| rest))
+        .or_else(|| {
+            clean
+                .split_once("failed (")
+                .and_then(|(_, rest)| rest.split_once("): "))
+                .map(|(_, rest)| rest)
+        })
+        .unwrap_or(&clean);
+    let first = body.split([';', '\n']).next().unwrap_or(body).trim();
+    if first.is_empty() {
+        "fetch failed".to_owned()
+    } else {
+        first.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    #[test]
+    fn bar_uses_24_cells_and_alternates_leading_cell() {
+        let even = strip_ansi(&render_bar(50, 0, true));
+        let odd = strip_ansi(&render_bar(50, 1, true));
+        let full = strip_ansi(&render_bar(100, 0, true));
+        assert_eq!(even.chars().count(), 24);
+        assert_eq!(odd.chars().count(), 24);
+        assert_eq!(full.chars().count(), 24);
+        assert!(even.contains('▚'));
+        assert!(odd.contains('▞'));
+        assert_eq!(full, "█".repeat(24));
+    }
+
+    #[test]
+    fn narrow_terminal_drops_bar_and_keeps_percentage() {
+        let now = Instant::now();
+        let rows = vec![Row {
+            name: "akinomyoga/ble.sh".into(),
+            state: RowState::Receiving {
+                started: now,
+                percent: 49,
+                bytes: Some(3_250_585),
+            },
+        }];
+        let wide = render_frame(&rows, false, Duration::from_secs(1), 0, 80, 24, false);
+        let narrow = render_frame(&rows, false, Duration::from_secs(1), 0, 50, 24, false);
+        assert!(wide[1].contains('█'));
+        assert!(!narrow[1].contains('█'));
+        assert!(narrow[1].contains("49%"));
+        assert!(narrow[1].chars().count() < 50);
+    }
+
+    #[test]
+    fn short_terminal_clamps_to_running_rows_and_queued_count() {
+        let now = Instant::now();
+        let rows = vec![
+            Row {
+                name: "a".into(),
+                state: RowState::Done {
+                    pin: Some("1234567".into()),
+                    bytes: Some(1024),
+                    elapsed: Some(Duration::from_millis(500)),
+                },
+            },
+            Row {
+                name: "b".into(),
+                state: RowState::Receiving {
+                    started: now,
+                    percent: 50,
+                    bytes: None,
+                },
+            },
+            Row {
+                name: "c".into(),
+                state: RowState::Connecting { started: now },
+            },
+            Row {
+                name: "d".into(),
+                state: RowState::Queued,
+            },
+            Row {
+                name: "e".into(),
+                state: RowState::Queued,
+            },
+            Row {
+                name: "f".into(),
+                state: RowState::Queued,
+            },
+        ];
+        let lines = render_frame(&rows, false, Duration::from_secs(1), 0, 80, 6, false);
+        assert!(lines.len() <= 5, "got {} lines: {lines:?}", lines.len());
+        assert!(lines[0].contains("Fetching 6 plugins"));
+        assert!(lines[0].contains("1 done"));
+        assert!(lines.last().unwrap().contains("+3 queued"));
+    }
+
+    #[test]
+    fn no_color_produces_zero_sgr_sequences() {
+        let now = Instant::now();
+        let rows = vec![
+            Row {
+                name: "alpha".into(),
+                state: RowState::Receiving {
+                    started: now,
+                    percent: 42,
+                    bytes: Some(2048),
+                },
+            },
+            Row {
+                name: "beta".into(),
+                state: RowState::Done {
+                    pin: Some("abcdef1".into()),
+                    bytes: Some(4096),
+                    elapsed: Some(Duration::from_secs(1)),
+                },
+            },
+            Row {
+                name: "gamma".into(),
+                state: RowState::Failed {
+                    reason: "not found".into(),
+                },
+            },
+        ];
+        for finished in [false, true] {
+            for line in render_frame(&rows, finished, Duration::from_secs(2), 1, 80, 24, false) {
+                assert!(!line.contains('\x1b'), "unexpected escape in {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn short_reason_extracts_fatal_clause() {
+        let message = "git fetch failed (exit status: 128): fatal: '/missing' does not appear to be a git repository; fatal: Could not read from remote repository.";
+        assert_eq!(
+            short_reason(message),
+            "'/missing' does not appear to be a git repository"
+        );
     }
 }

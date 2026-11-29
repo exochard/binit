@@ -386,28 +386,73 @@ pub(super) fn change(state: &Path, id: &str, action: &str) -> Result<()> {
 
 type Mirrors = BTreeMap<String, (PathBuf, bool)>;
 
+struct PrefetchRequest {
+    source: String,
+    refresh: bool,
+    ver: Option<String>,
+    kept_pin: Option<String>,
+}
+
+struct PrefetchTask {
+    key: String,
+    source: String,
+    display_name: String,
+    refresh: bool,
+    ver: Option<String>,
+    kept_pin: Option<String>,
+}
+
+fn progress_sink(reporter: Option<&progress::RowReporter>) -> Option<git::ProgressSink> {
+    let reporter = reporter?.clone();
+    Some(Box::new(move |update| match update {
+        git::FetchUpdate::Receiving { percent, bytes } => reporter.receiving(percent, bytes),
+        git::FetchUpdate::Resolving { percent } => reporter.resolving(percent),
+    }))
+}
+
+fn preview_pin(mirror: &Path, remote: &git::Remote, task: &PrefetchTask) -> Option<String> {
+    if let Some(commit) = &task.kept_pin {
+        return Some(commit.chars().take(7).collect());
+    }
+    if let Some(ver) = task.ver.as_deref()
+        && git::valid_commit(ver)
+    {
+        return Some(ver.chars().take(7).collect());
+    }
+    git::pin(mirror, &remote.url, task.ver.as_deref(), true)
+        .ok()
+        .map(|commit| commit.chars().take(7).collect())
+}
+
 /// Network work is grouped by mirror. Threads finish before packages and hooks
 /// are prepared, and publishing still happens once after all preparations.
-fn prefetch_mirrors(state: &Path, requests: Vec<(String, bool)>, jobs: usize) -> Result<Mirrors> {
+fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -> Result<Mirrors> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     if !(1..=8).contains(&jobs) {
         return Err("jobs must be between 1 and 8".into());
     }
-    let mut tasks: Vec<(String, String, bool)> = Vec::new();
-    let mut indices = BTreeMap::new();
-    for (source, refresh) in requests {
-        let remote = git::parse_source(&source)
-            .map_err(|error| git::line_error(&source, error))?
+    let mut tasks: Vec<PrefetchTask> = Vec::new();
+    let mut indices: BTreeMap<String, usize> = BTreeMap::new();
+    for request in requests {
+        let remote = git::parse_source(&request.source)
+            .map_err(|error| git::line_error(&request.source, error))?
             .ok_or("Git origin on a local line")?;
         let key = git::normalize(&remote.url);
         if let Some(&index) = indices.get(&key) {
-            let task: &mut (String, String, bool) = &mut tasks[index];
-            task.2 |= refresh;
+            tasks[index].refresh |= request.refresh;
         } else {
+            let display_name = git::display_name(&request.source, &remote);
             indices.insert(key.clone(), tasks.len());
-            tasks.push((key, source, refresh));
+            tasks.push(PrefetchTask {
+                key,
+                source: request.source,
+                display_name,
+                refresh: request.refresh,
+                ver: request.ver,
+                kept_pin: request.kept_pin,
+            });
         }
     }
     if tasks.is_empty() {
@@ -416,6 +461,9 @@ fn prefetch_mirrors(state: &Path, requests: Vec<(String, bool)>, jobs: usize) ->
     // Creating the shared directory once avoids races in private_dir's
     // create-then-verify path; each worker owns a distinct mirror staging dir.
     private_dir(&state.join("sources"))?;
+    let progress = progress::FetchProgress::start(
+        tasks.iter().map(|task| task.display_name.clone()).collect(),
+    );
     let next = AtomicUsize::new(0);
     // Foreground SSH can prompt on the terminal, so allow only one such
     // acquisition at a time while other transports continue in parallel.
@@ -430,38 +478,66 @@ fn prefetch_mirrors(state: &Path, requests: Vec<(String, bool)>, jobs: usize) ->
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((_, source, refresh)) = tasks.get(index) else {
+                    let Some(task) = tasks.get(index) else {
                         break;
                     };
+                    let reporter = progress.as_ref().map(|ui| ui.reporter(index));
                     let result = (|| -> Result<(PathBuf, bool)> {
                         let remote =
-                            git::parse_source(source)?.ok_or("Git origin on a local line")?;
+                            git::parse_source(&task.source)?.ok_or("Git origin on a local line")?;
                         let _ssh_guard = if git::is_ssh_url(&remote.url) {
                             Some(ssh.lock().map_err(|_| "SSH acquisition lock poisoned")?)
                         } else {
                             None
                         };
-                        let (mirror, created) = git::ensure(state, &remote)?;
-                        if *refresh && !created {
-                            git::refresh(&mirror, &remote.url)?;
+                        let _pause_guard = if _ssh_guard.is_some() {
+                            progress.as_ref().map(progress::FetchProgress::pause)
+                        } else {
+                            None
+                        };
+                        if let Some(row) = &reporter {
+                            row.start();
                         }
-                        Ok((mirror, created || *refresh))
+                        let (mirror, created) = git::ensure_with_progress(
+                            state,
+                            &remote,
+                            progress_sink(reporter.as_ref()),
+                        )?;
+                        if task.refresh && !created {
+                            git::refresh_with_progress(
+                                &mirror,
+                                &remote.url,
+                                progress_sink(reporter.as_ref()),
+                            )?;
+                        }
+                        if let Some(row) = &reporter {
+                            row.finish(preview_pin(&mirror, &remote, task));
+                        }
+                        Ok((mirror, created || task.refresh))
                     })()
-                    .map_err(|error| git::line_error(source, error).to_string());
+                    .map_err(|error| {
+                        if let Some(row) = &reporter {
+                            row.fail(progress::short_reason(&error.to_string()));
+                        }
+                        git::line_error(&task.source, error).to_string()
+                    });
                     results.lock().expect("mirror result lock")[index] = Some(result);
                 }
             });
         }
     });
+    if let Some(progress) = progress {
+        progress.finish();
+    }
     let results = results
         .into_inner()
         .map_err(|_| "mirror result lock poisoned")?;
     let mut mirrors = BTreeMap::new();
-    for ((key, _, _), result) in tasks.into_iter().zip(results) {
+    for (task, result) in tasks.into_iter().zip(results) {
         let prepared = result
             .ok_or("missing mirror result")?
             .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
-        mirrors.insert(key, prepared);
+        mirrors.insert(task.key, prepared);
     }
     Ok(mirrors)
 }
@@ -552,17 +628,15 @@ fn update_lines(
             && !origin.ver.as_deref().is_some_and(git::valid_commit)
         {
             package::check_keys(&entry.declaration)?;
-            requests.push((entry.declaration[0].clone(), true));
+            requests.push(PrefetchRequest {
+                source: entry.declaration[0].clone(),
+                refresh: true,
+                ver: origin.ver.clone(),
+                kept_pin: None,
+            });
         }
     }
-    let progress = (!requests.is_empty())
-        .then(|| progress::Progress::start("Checking plugin sources"))
-        .flatten();
-    let mirrors = prefetch_mirrors(state, requests, jobs);
-    if let Some(progress) = progress {
-        progress.finish();
-    }
-    let mirrors = mirrors?;
+    let mirrors = prefetch_mirrors(state, requests, jobs)?;
     let mut changes = Vec::new();
     // Results print after the generation is prepared, so a failure shows no
     // moves.
@@ -1148,16 +1222,14 @@ pub(super) fn sync_with_jobs(
         let ver = git::line_ver(argv).map_err(|error| git::line_error(&argv[0], error))?;
         let kept = kept_git_pin(&old, argv, &remote, &ver);
         let refresh = kept.is_none() && !ver.as_deref().is_some_and(git::valid_commit);
-        requests.push((argv[0].clone(), refresh));
+        requests.push(PrefetchRequest {
+            source: argv[0].clone(),
+            refresh,
+            ver,
+            kept_pin: kept,
+        });
     }
-    let progress = (!requests.is_empty())
-        .then(|| progress::Progress::start("Preparing plugin sources"))
-        .flatten();
-    let mirrors = prefetch_mirrors(state, requests, jobs);
-    if let Some(progress) = progress {
-        progress.finish();
-    }
-    let mirrors = mirrors?;
+    let mirrors = prefetch_mirrors(state, requests, jobs)?;
     for entry in &old {
         let prefix = format!("plugins/{}/", entry.plugin.id);
         plan.packages.retain(|name, _| !name.starts_with(&prefix));

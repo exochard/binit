@@ -52,22 +52,26 @@ Use `binit plugins --session` to compare live plugin state and load rules
 with the catalog selected for the next shell. Add `--json` to get both
 generation IDs and each plugin's current and next state as JSON.
 
-`binit sync` and `binit update` show one row per Git source while they
-fetch in a terminal. A row has a progress bar, the percentage and the
-received size, and ends with the commit pin or the reason the fetch failed:
+`binit sync`, `binit update`, and `binit update --check` show one row per
+declared plugin line (local, Git, or remote asset) in declaration order
+in a terminal. Git rows show a progress bar, percentage, and received
+size; local rows show snapshotting and status; every row ends with its
+pin or `local` label, status, and elapsed time (or the failure reason):
 
 ```
-Fetching 3 plugins  2 done
-⠇ akinomyoga/ble.sh  █████████████████▚░░░░░░  73%  13.4 MiB
-✓ nvm-sh/nvm         585b6ec   5.1 MiB  1.5s
-✓ rupa/z             d37a763   162 KiB  1.2s
+Updated 4 plugins  0.1s
+✓ local-one     local    unchanged  0.00s
+✓ local-two     local    unchanged  0.00s
+✓ alpha-helper  6928a9a  up to date  0.08s
+✓ beta-helper   e614c7d  up to date  0.1s
 ```
 
 The bar is left out below 60 columns, and a short terminal shows the
-running rows and a count of the queued ones. Drawing stops while SSH asks
-for a password or host key. `BINIT_PROGRESS=0` turns the rows off and
-`NO_COLOR=1` removes their color. Pipes, files and `TERM=dumb` get the
-plain output.
+running rows and a count of the queued ones. Drawing pauses and clears
+while SSH asks for a password or host key, or while an `atclone` or
+`atpull` hook runs, and resumes afterwards. `BINIT_PROGRESS=0` turns the
+rows off and `NO_COLOR=1` removes their color. Pipes, files, and
+`TERM=dumb` get the plain output.
 
 Set `BINIT_LOGS=1` before `binit init` to keep the last 256 lifecycle events
 in the current shell. `binit profile --timeline` and `binit logs` show the

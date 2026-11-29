@@ -25,11 +25,28 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
   and richer Bash syntax highlighting in grammar-enabled builds.
 - Added an opt-in wait policy that lets Readline process queued input between
   deferred plugin loads.
-- Added live fetch progress to `binit sync` and `binit update`. Each Git
-  source gets a row with a progress bar, the received size and its pin.
+- Added live fetch progress to `binit sync`, `binit update`, and
+  `binit update --check`. Every declared plugin line (local, Git, or
+  remote asset) gets a row in declaration order, with a progress bar and
+  pin for Git fetches and clean pause/resume around SSH prompts and
+  hooks.
 
 ### Changed
 
+- Unified CLI, shell runtime, progress, and native editor styling onto a
+  shared palette and formatting module (`NO_COLOR` and dumb terminals
+  suppress ANSI color codes; `--json` output is unchanged).
+- Shortened human-facing snapshot, commit, and digest identifiers to
+  7-character prefixes, replaced uppercase microsecond headers with
+  scaled units (`us`, `ms`, `s`), and led status messages with the
+  outcome.
+- Highlighted matching query characters in the native history panel and
+  completion menu, formatted history timestamps as relative times,
+  omitted `exit 0` noise while showing non-zero exit codes and slow
+  durations (`>= 1s`), and replaced standalone `?` with `? keys`.
+- Switched default inline autosuggestion ghost text to `dim-italic`
+  (adding `dim-italic` and `italic` options to `BINIT_SUGGESTION_STYLE`)
+  and aligned default syntax highlight roles to the same palette.
 - Grouped the command guide by workflow and added terminal progress to
   install and uninstall.
 - Made bare `binit update` refresh declared local plugins along with Git pins.

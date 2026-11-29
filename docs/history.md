@@ -12,12 +12,15 @@ can find a command beyond the first 1,000 results. Matching ignores ASCII
 letter case. See [editor integration](editor.md) for suggestion keys.
 
 While searching, the panel's last line shows the query and the position, as in
-`history  al▏  1/37   ?`. Letters including `j` and `k` extend the query. Enter
-inserts the selected command without executing it. Esc keeps the matches and
-switches to browsing, shown as `history  1/37   ?`: `j` and `k` or the arrow
-keys choose an entry, and `/` searches again. Esc while browsing closes the
-panel without changing the command. `?` shows the keys for the current state
-on a second line; `?` again hides it.
+`history  al▏  1/37`, highlighting matched characters in each entry. Letters
+including `j` and `k` extend the query. Enter inserts the selected command
+without executing it. Esc keeps the matches and switches to browsing, shown as
+`history  1/37  ? keys`: `j` and `k` or the arrow keys choose an entry, and `/`
+searches again. Esc while browsing closes the panel without changing the
+command. `?` shows the keys for the current state on a second line; `?` again
+hides it. Relative timestamps, non-zero exit codes, slow command durations
+(`>= 1s`), and home-abbreviated directory paths appear when available; `exit 0`
+is omitted. `NO_COLOR=1` and `TERM=dumb` disable color escapes.
 
 Custom Tab, Enter, and Ctrl-R bindings take precedence. `binit editor` prints
 one row each for the menu, suggestions, history, highlighting and the keys

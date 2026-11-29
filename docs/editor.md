@@ -105,8 +105,9 @@ for the matching tokens, with no shell evaluation.
 
 The extended mode defaults to `0`. `BINIT_HIGHLIGHT_STYLES` defaults to an
 empty override list. Set terminal styles with a value such as
-`alias=96,path=4;32,bracket=7;35` and run
-`binit_complete editor highlighting on` to apply the settings. All syntax
+`alias=1;36,path=4;32,bracket=1;33` and run
+`binit_complete editor highlighting on` to apply the settings. `NO_COLOR=1`
+and `TERM=dumb` suppress highlight colors. All syntax
 styles use the 4,096-byte input ceiling.
 
 Set `BINIT_HIGHLIGHT_ERRORS=1` to mark duplicate pipeline operators in simple

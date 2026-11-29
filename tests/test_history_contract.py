@@ -167,11 +167,46 @@ class HistoryContractTests(unittest.TestCase):
                  "binit_complete editor history on\n")
         with Session(extra=extra, columns=28) as session:
             session.send(b'\x12kept')
-            session.wait(lambda: 'No matches' in session.text)
+            session.wait(lambda: 'no matches' in session.text)
             session.send(b'\x14\x14')
             session.wait(lambda: 'all  kept▏  1/1' in session.text)
             session.send(b'\r')
             self.assertEqual(session.capture()[1], 'printf kept')
+
+    def test_history_panel_highlights_matches_and_omits_exit_zero_and_epoch(self):
+        extra = ("HISTCONTROL=ignorespace; HISTTIMEFORMAT='%s '; BINIT_HISTORY_CONTEXT=1\n"
+                 "binit_complete editor history on\n")
+        with Session(extra=extra) as session:
+            (session.directory / 'seed').write_text(
+                "history -c\n"
+                "history -s 'echo signal-ok'; binit_complete history record 0 \"$HOME\"\n"
+                "history -s 'echo signal-fail'; binit_complete history record 2 \"$PWD\"\n")
+            session.send(" source ./seed; printf 'panel seeded\\n'\n")
+            session.wait(lambda: '\npanel seeded' in session.text)
+            session.send(b'\x12signal')
+            session.wait(lambda: 'echo signal-fail' in session.text and 'echo signal-ok' in session.text)
+            self.assertIn('✗ 2', session.text)
+            self.assertNotIn('exit 0', session.text)
+            self.assertNotIn('exit 2', session.text)
+            self.assertIn('<1m ago', session.text)
+            self.assertIn(b'\x1b[1;33msignal\x1b[0m', session.transcript)
+            self.assertNotRegex(session.text, r'\b1[6-9]\d{8}\b')
+            session.send(b'\x1b')
+            session.wait(lambda: '? keys' in session.text)
+            session.send(b'\x07')
+            session.wait(lambda: not session.panel)
+
+    def test_history_panel_respects_no_color(self):
+        extra = ("HISTCONTROL=ignorespace; NO_COLOR=1; BINIT_HISTORY_CONTEXT=1\n"
+                 "history -c; history -s 'echo nocolor-item'\n"
+                 "binit_complete editor history on\n")
+        with Session(extra=extra) as session:
+            session.transcript.clear()
+            session.send(b'\x12nocolor')
+            session.wait(lambda: 'echo nocolor-item' in session.text)
+            self.assertNotRegex(bytes(session.transcript), rb'\x1b\[[0-9;]*m')
+            session.send(b'\x07')
+            session.wait(lambda: not session.panel)
 
     def test_editor_status_reports_actual_flags(self):
         with Session(framework=True) as session:

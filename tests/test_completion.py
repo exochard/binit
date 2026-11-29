@@ -82,8 +82,8 @@ complete -F __lazy lazy_cmd
 
     @property
     def panel(self):
-        # The panel ends with its state line: the position, then `?` unless a query is typed.
-        return any(re.search(r"(?:^|  )\d+/\d+(?:   \?)?$", row.rstrip()) for row in self.screen.display)
+        # The panel ends with its state line: the position, optionally followed by directory or `? keys`.
+        return any(re.search(r"(?:^|  )\d+/\d+(?:$|  )", row.rstrip()) for row in self.screen.display)
 
     def pump(self, seconds=.08):
         deadline = time.monotonic() + seconds
@@ -237,9 +237,9 @@ class CompletionTests(unittest.TestCase):
             history = len(session.screen.history.top)
             for i in range(1, 30):
                 session.send(b"\t")
-                session.wait(lambda: f" {i + 1}/40   ?" in session.text)
+                session.wait(lambda: f" {i + 1}/40  ? keys" in session.text)
             self.assertEqual(len(session.screen.history.top), history)
-            self.assertEqual(sum(bool(re.search(r"\d+/\d+   \?$", row.rstrip())) for row in session.screen.display), 1)
+            self.assertEqual(sum(bool(re.search(r"\d+/\d+  \? keys$", row.rstrip())) for row in session.screen.display), 1)
             session.send(b"\x1b")
             session.wait(lambda: not session.panel)
             self.assertEqual(session.capture()[1], 'printf "%s" al')
@@ -251,13 +251,13 @@ class CompletionTests(unittest.TestCase):
                                 (b"\x1b[A", 1), (b"l", 2), (b"h", 1), (b"j", 5),
                                 (b"k", 1), (b"\x1b[Z", 40)):
                 session.send(keys)
-                session.wait(lambda: f" {index}/40   ?" in session.text)
+                session.wait(lambda: f" {index}/40  ? keys" in session.text)
 
     def test_state_line_names_the_typed_word_and_shows_help_only_where_it_works(self):
         with Session() as session:
             # Readline's common prefix is `value `; the state line names what was typed.
             session.open('demo_cmd v')
-            session.wait(lambda: any(row.rstrip() == "v  1/2   ?" for row in session.screen.display))
+            session.wait(lambda: any(row.rstrip() == "v  1/2  ? keys" for row in session.screen.display))
             session.send("/tw")
             session.wait(lambda: any(row.rstrip() == "v /tw  1/1" for row in session.screen.display))
 
@@ -269,7 +269,7 @@ class CompletionTests(unittest.TestCase):
             self.assertIn("alpha 39.txt", session.text)
             session.send(b"\x15xyz")
             session.wait(lambda: "/xyz  0/0" in session.text)
-            self.assertIn("No matches", session.text)
+            self.assertIn("no matches", session.text)
             session.send(b"\r")
             session.pump()
             self.assertTrue(session.panel)
@@ -394,7 +394,7 @@ class CompletionTests(unittest.TestCase):
             session.send(b"\x1b")
             time.sleep(.1)
             session.send(b"[C")
-            session.wait(lambda: " 2/40   ?" in session.text)
+            session.wait(lambda: " 2/40  ? keys" in session.text)
             # A bare Esc holds the menu for the configured wait, then closes it.
             session.send(b"\x1b")
             session.pump(.15)

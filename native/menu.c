@@ -43,6 +43,59 @@ bool binit_query_matches(const char *value, const char *query, enum binit_match 
     return true;
 }
 
+static bool mark_term(const unsigned char *text, size_t length, const unsigned char *term,
+                      size_t size, bool fuzzy, unsigned char *mask)
+{
+    if (!size || !length) return false;
+    if (fuzzy) {
+        size_t matched = 0;
+        for (size_t i = 0; i < length && matched < size; ++i) {
+            if (fold(text[i]) == fold(term[matched])) ++matched;
+        }
+        if (matched != size) return false;
+        matched = 0;
+        for (size_t i = 0; i < length && matched < size; ++i) {
+            if (fold(text[i]) == fold(term[matched])) {
+                mask[i] = 1;
+                ++matched;
+            }
+        }
+        return true;
+    }
+    if (size > length) return false;
+    for (size_t i = 0; i + size <= length; ++i) {
+        size_t j = 0;
+        while (j < size && fold(text[i + j]) == fold(term[j])) ++j;
+        if (j == size) {
+            for (j = 0; j < size; ++j) mask[i + j] = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool binit_match_mask(const char *text, const char *query, enum binit_match match,
+                      unsigned char *mask, size_t limit)
+{
+    if (!text || !mask || !limit) return false;
+    size_t length = strnlen(text, limit);
+    memset(mask, 0, length);
+    if (!query || !*query) return false;
+    const unsigned char *hay = (const unsigned char *)text;
+    const unsigned char *term = (const unsigned char *)query;
+    if (match == BINIT_LITERAL) {
+        return mark_term(hay, length, term, strlen(query), false, mask);
+    }
+    bool any = false;
+    while (*term) {
+        while (*term == ' ' || *term == '\t') ++term;
+        size_t size = strcspn((const char *)term, " \t");
+        if (size) any |= mark_term(hay, length, term, size, match == BINIT_FUZZY, mask);
+        term += size;
+    }
+    return any;
+}
+
 static void filter(struct binit_menu *menu)
 {
     unsigned char query[BINIT_QUERY_SIZE];
@@ -218,4 +271,98 @@ int binit_text(char *output, size_t capacity, const char *input, int maximum)
     }
     output[used] = '\0';
     return columns;
+}
+
+size_t binit_relative_time(char *output, size_t capacity, time_t now, time_t when)
+{
+    if (!output || capacity == 0) return 0;
+    output[0] = '\0';
+    if (when <= 0 || now <= 0) return 0;
+    long long diff = now > when ? (long long)(now - when) : 0;
+    int written;
+    if (diff < 60) {
+        written = snprintf(output, capacity, "<1m ago");
+    } else if (diff < 3600) {
+        written = snprintf(output, capacity, "%lldm ago", diff / 60);
+    } else if (diff < 86400) {
+        written = snprintf(output, capacity, "%lldh ago", diff / 3600);
+    } else if (diff < 14 * 86400) {
+        written = snprintf(output, capacity, "%lldd ago", diff / 86400);
+    } else if (diff < 60 * 86400) {
+        written = snprintf(output, capacity, "%lldw ago", diff / (7 * 86400));
+    } else if (diff < 365 * 86400) {
+        written = snprintf(output, capacity, "%lldmo ago", diff / (30 * 86400));
+    } else {
+        written = snprintf(output, capacity, "%lldy ago", diff / (365 * 86400));
+    }
+    if (written < 0) {
+        output[0] = '\0';
+        return 0;
+    }
+    return (size_t)written >= capacity ? capacity - 1 : (size_t)written;
+}
+
+size_t binit_duration_ms(char *output, size_t capacity, long ms)
+{
+    if (!output || capacity == 0) return 0;
+    output[0] = '\0';
+    if (ms < 1000) return 0;
+    int written;
+    if (ms < 60000) {
+        written = snprintf(output, capacity, "%.1fs", (double)ms / 1000.0);
+    } else if (ms < 3600000) {
+        long seconds = ms / 1000;
+        written = snprintf(output, capacity, "%ldm %lds", seconds / 60, seconds % 60);
+    } else {
+        long minutes = ms / 60000;
+        written = snprintf(output, capacity, "%ldh %ldm", minutes / 60, minutes % 60);
+    }
+    if (written < 0) {
+        output[0] = '\0';
+        return 0;
+    }
+    return (size_t)written >= capacity ? capacity - 1 : (size_t)written;
+}
+
+int binit_short_path(char *output, size_t capacity, const char *path, const char *home, int maximum)
+{
+    if (!output || capacity == 0) return 0;
+    output[0] = '\0';
+    if (!path || !*path || maximum <= 0) return 0;
+    char source[4097];
+    const char *display = path;
+    if (home && *home && strcmp(home, "/") != 0) {
+        size_t home_len = strlen(home);
+        if (strncmp(path, home, home_len) == 0 && (path[home_len] == '\0' || path[home_len] == '/')) {
+            int written = snprintf(source, sizeof source, "~%s", path + home_len);
+            if (written > 0 && (size_t)written < sizeof source) display = source;
+        }
+    }
+    char full[4097];
+    int full_width = binit_text(full, sizeof full, display, 4096);
+    if (full_width <= maximum) {
+        return binit_text(output, capacity, display, maximum);
+    }
+    // Keep the trailing path components when the path is wider than the available room.
+    const char *slash = display;
+    const char *best = NULL;
+    while ((slash = strchr(slash, '/')) != NULL) {
+        char candidate[4097];
+        int n = snprintf(candidate, sizeof candidate, "\xe2\x80\xa6%s", slash);
+        if (n > 0 && (size_t)n < sizeof candidate) {
+            char probe[4097];
+            if (binit_text(probe, sizeof probe, candidate, maximum) <= maximum &&
+                strcmp(probe, candidate) == 0) {
+                best = slash;
+                break;
+            }
+        }
+        ++slash;
+    }
+    if (best) {
+        char candidate[4097];
+        snprintf(candidate, sizeof candidate, "\xe2\x80\xa6%s", best);
+        return binit_text(output, capacity, candidate, maximum);
+    }
+    return binit_text(output, capacity, display, maximum);
 }

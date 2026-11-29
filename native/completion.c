@@ -116,10 +116,12 @@ struct history_context_entry {
     char *line, *directory;
     time_t time;
     int status;
+    long duration_ms;
 };
 static struct history_context_entry history_context[1000];
 static const HIST_ENTRY *history_last_entry;
 static char *history_last_directory;
+static long history_command_started;
 static bool history_input_enabled;
 static bool history_painted, colors_painted;
 static bool history_deprep_active, history_deprep_running, history_deprep_detached;
@@ -172,6 +174,9 @@ static void select_history_delete(struct context *);
 static void delete_history_line(const struct context *);
 static const struct history_context_entry *history_context_for(const char *);
 static const struct history_context_entry *history_context_at(HIST_ENTRY *, int);
+static time_t history_time_for(const char *);
+static bool panel_color(void);
+static void write_highlighted(const char *, const char *, enum binit_match, const char *, bool);
 static void install_poll_hook(void);
 static void remove_poll_hook(void);
 static void detach_poll_hook(void);
@@ -1149,9 +1154,55 @@ static void clear_panel(struct context *ctx)
     ctx->painted = false;
 }
 
+static bool panel_color(void)
+{
+    const char *no_color = get_string_value("NO_COLOR");
+    const char *term = get_string_value("TERM");
+    return !(no_color && *no_color) && !(term && strcmp(term, "dumb") == 0);
+}
+
+static void write_highlighted(const char *text, const char *query, enum binit_match match,
+                              const char *base_sgr, bool color)
+{
+    if (!color) {
+        fputs(text, rl_outstream);
+        return;
+    }
+    unsigned char mask[2048];
+    size_t length = strnlen(text, sizeof mask);
+    bool has_match = query && *query && binit_match_mask(text, query, match, mask, length);
+    if (!has_match) {
+        if (base_sgr && *base_sgr) fprintf(rl_outstream, "\033[%sm%s\033[0m", base_sgr, text);
+        else fputs(text, rl_outstream);
+        return;
+    }
+    size_t i = 0;
+    while (i < length) {
+        unsigned char hit = mask[i];
+        size_t next = i + 1;
+        while (next < length && mask[next] == hit) ++next;
+        if (hit) {
+            fputs("\033[1;33m", rl_outstream);
+            fwrite(text + i, 1, next - i, rl_outstream);
+            fputs("\033[0m", rl_outstream);
+        } else if (base_sgr && *base_sgr) {
+            fprintf(rl_outstream, "\033[%sm", base_sgr);
+            fwrite(text + i, 1, next - i, rl_outstream);
+            fputs("\033[0m", rl_outstream);
+        } else {
+            fwrite(text + i, 1, next - i, rl_outstream);
+        }
+        i = next;
+    }
+    if (text[length]) fputs(text + length, rl_outstream);
+}
+
 static void paint_menu(struct context *ctx)
 {
-    char text[2048], state[2048];
+    char text[2048];
+    bool color = panel_color();
+    time_t now = ctx->history ? time(NULL) : 0;
+    const char *home = ctx->history ? get_string_value("HOME") : NULL;
     size_t selected = ctx->menu.count ? ctx->menu.selected + 1 : 0;
     size_t page_size = (size_t)ctx->list_rows * (size_t)ctx->cells;
     size_t first = ctx->menu.count ? ctx->menu.selected / page_size * page_size : 0;
@@ -1159,59 +1210,167 @@ static void paint_menu(struct context *ctx)
         move_cursor(ctx->row + 1 + row, 1);
         fputs("\033[2K", rl_outstream);
         if (row == 0 && ctx->menu.count == 0) {
-            fputs("\033[2m  No matches\033[0m", rl_outstream);
+            fputs(color ? "\033[2m  no matches\033[0m" : "  no matches", rl_outstream);
         }
         for (int column = 0; column < ctx->cells; ++column) {
             size_t item = first + (size_t)(row * ctx->cells + column);
             if (item >= ctx->menu.count) break;
             if (column) move_cursor(ctx->row + 1 + row, column * ctx->cell_width + 1);
             const char *value = ctx->menu.values[ctx->menu.visible[item]];
-            int width = binit_text(text, sizeof text, ctx->history ? value : label(ctx, value), ctx->cell_width - 3);
             bool chosen = item == ctx->menu.selected;
-            if (chosen) fprintf(rl_outstream, "\033[7m> %s%*s\033[0m", text, ctx->cell_width - width - 2, "");
-            else fprintf(rl_outstream, "  %s", text);
-        }
-    }
-    // State only: what is browsed, the query and the position. Keys appear on `?`.
-    // History searching shows its query with a caret; browsing keeps the filter but shows only the
-    // position. A completion filter shows as `/query`, since typing there always filters.
-    char query[sizeof ctx->menu.query * 6] = "";
-    bool queried = ctx->history ? ctx->filtering : ctx->filtering || ctx->menu.query[0];
-    static const char *const scopes[] = {"all  ", "directory  ", "session  "};
-    static const char *const narrow_scopes[] = {"all  ", "cwd  ", "shell  "};
-    bool narrow = ctx->history_cycling && ctx->columns < 44;
-    const char *heading = narrow ? "" : "history  ";
-    const char *scope = ctx->history_cycling ? (narrow ? narrow_scopes : scopes)[ctx->history_scope] : "";
-    int query_width = ctx->columns / 2;
-    if (ctx->history_cycling) {
-        int room = ctx->columns - (int)(strlen(heading) + strlen(scope)) - 13;
-        if (room < query_width) query_width = room;
-    }
-    if (queried) binit_text(query, sizeof query, ctx->menu.query, query_width);
-    int used = ctx->history ?
-        snprintf(state, sizeof state, "%s%s%s%s", heading, scope, query, queried ? "\xe2\x96\x8f  " : "") :
-        snprintf(state, sizeof state, "%s%s%s%s%s", ctx->word, *ctx->word && queried ? " " : "",
-                 queried ? "/" : "", query, *ctx->word || queried ? "  " : "");
-    // `?` is shown only where it works: once a query has text, `?` is part of the query.
-    bool help = !(ctx->filtering && ctx->menu.query[0]);
-    if (ctx->delete_pending) {
-        snprintf(state, sizeof state, "delete entry? y delete  esc cancel");
-    } else {
-        int written = snprintf(state + used, sizeof state - (size_t)used, "%zu/%zu%s",
-                               selected, ctx->menu.count, help ? "   ?" : "");
-        size_t choice = binit_menu_choice(&ctx->menu);
-        if (ctx->history && history_context_enabled && choice && written > 0 &&
-            (size_t)(used + written) < sizeof state) {
-            const struct history_context_entry *entry = history_context_for(ctx->menu.values[choice - 1]);
-            if (entry) {
-                size_t offset = (size_t)(used + written);
-                snprintf(state + offset, sizeof state - offset, "  exit %d  %s", entry->status, entry->directory);
+            if (ctx->history) {
+                const struct history_context_entry *entry = history_context_for(value);
+                time_t when = entry ? entry->time : history_time_for(value);
+                char rel[32] = "", exit_buf[24] = "", dur_buf[32] = "";
+                size_t rel_len = binit_relative_time(rel, sizeof rel, now, when);
+                size_t exit_len = 0;
+                int exit_cols = 0;
+                if (entry && entry->status != 0) {
+                    int n = snprintf(exit_buf, sizeof exit_buf, "%d", entry->status);
+                    if (n > 0) {
+                        exit_len = (size_t)n;
+                        exit_cols = 2 + n; // "✗ " + digits
+                    }
+                }
+                size_t dur_len = entry ? binit_duration_ms(dur_buf, sizeof dur_buf, entry->duration_ms) : 0;
+                int meta_cols = 0;
+                if (rel_len) meta_cols += (int)rel_len;
+                if (exit_len) meta_cols += (meta_cols ? 2 : 0) + exit_cols;
+                if (dur_len) meta_cols += (meta_cols ? 2 : 0) + (int)dur_len;
+                bool show_meta = meta_cols > 0 && ctx->columns >= 44 && ctx->cell_width >= meta_cols + 20;
+                int limit = show_meta ? ctx->cell_width - 3 - meta_cols - 2 : ctx->cell_width - 3;
+                int width = binit_text(text, sizeof text, value, limit);
+                if (chosen) fputs(color ? "\033[36m\xe2\x96\xb8\033[0m " : "\xe2\x96\xb8 ", rl_outstream);
+                else fputs("  ", rl_outstream);
+                write_highlighted(text, ctx->menu.query, ctx->menu.match, chosen ? "1" : NULL, color);
+                if (show_meta) {
+                    int pad = ctx->cell_width - 2 - width - meta_cols;
+                    if (pad < 2) pad = 2;
+                    fprintf(rl_outstream, "%*s", pad, "");
+                    bool need_sep = false;
+                    if (rel_len) {
+                        if (color) fprintf(rl_outstream, "\033[2m%s\033[0m", rel);
+                        else fputs(rel, rl_outstream);
+                        need_sep = true;
+                    }
+                    if (exit_len) {
+                        if (need_sep) fputs("  ", rl_outstream);
+                        if (color) fprintf(rl_outstream, "\033[31m\xe2\x9c\x97 %s\033[0m", exit_buf);
+                        else fprintf(rl_outstream, "\xe2\x9c\x97 %s", exit_buf);
+                        need_sep = true;
+                    }
+                    if (dur_len) {
+                        if (need_sep) fputs("  ", rl_outstream);
+                        if (color) fprintf(rl_outstream, "\033[33m%s\033[0m", dur_buf);
+                        else fputs(dur_buf, rl_outstream);
+                    }
+                }
+            } else {
+                binit_text(text, sizeof text, label(ctx, value), ctx->cell_width - 3);
+                if (chosen) fputs(color ? "\033[36m\xe2\x96\xb8\033[0m " : "\xe2\x96\xb8 ", rl_outstream);
+                else fputs("  ", rl_outstream);
+                write_highlighted(text, ctx->menu.query, ctx->menu.match, chosen ? "1;36" : NULL, color);
             }
         }
     }
-    binit_text(text, sizeof text, state, ctx->columns - 1);
+    // State line: heading/word, scope, query with caret, position, optional directory and `? keys`.
     move_cursor(ctx->row + ctx->list_rows + 1, 1);
-    fprintf(rl_outstream, "\033[2K\033[2m%s\033[0m", text);
+    fputs("\033[2K", rl_outstream);
+    int limit = ctx->columns - 1;
+    if (ctx->delete_pending) {
+        binit_text(text, sizeof text, "delete entry? y delete  esc cancel", limit);
+        if (color) fprintf(rl_outstream, "\033[33m%s\033[0m", text);
+        else fputs(text, rl_outstream);
+    } else {
+        char query[sizeof ctx->menu.query * 6] = "";
+        bool queried = ctx->history ? ctx->filtering : ctx->filtering || ctx->menu.query[0];
+        static const char *const scopes[] = {"all", "directory", "session"};
+        static const char *const narrow_scopes[] = {"all", "cwd", "shell"};
+        bool narrow = ctx->history_cycling && ctx->columns < 44;
+        const char *heading = narrow ? "" : "history";
+        const char *scope = ctx->history_cycling ? (narrow ? narrow_scopes : scopes)[ctx->history_scope] : "";
+        int query_width = ctx->columns / 2;
+        if (ctx->history_cycling) {
+            int head_w = *heading ? (int)strlen(heading) + 2 : 0;
+            int scope_w = *scope ? (int)strlen(scope) + 2 : 0;
+            int room = ctx->columns - head_w - scope_w - 13;
+            if (room < query_width) query_width = room;
+        }
+        int qcols = queried ? binit_text(query, sizeof query, ctx->menu.query, query_width) : 0;
+        char count_buf[48];
+        int count_cols = snprintf(count_buf, sizeof count_buf, "%zu/%zu", selected, ctx->menu.count);
+        if (count_cols < 0) count_cols = 0;
+        int col = 0;
+        if (ctx->history) {
+            if (*heading && col + (int)strlen(heading) <= limit) {
+                if (color) fprintf(rl_outstream, "\033[1;36m%s\033[0m", heading);
+                else fputs(heading, rl_outstream);
+                col += (int)strlen(heading);
+                if (col + 2 <= limit) {fputs("  ", rl_outstream); col += 2;}
+            }
+            if (*scope && col + (int)strlen(scope) <= limit) {
+                if (color) fprintf(rl_outstream, "\033[36m%s\033[0m", scope);
+                else fputs(scope, rl_outstream);
+                col += (int)strlen(scope);
+                if (col + 2 <= limit) {fputs("  ", rl_outstream); col += 2;}
+            }
+            if (queried && col + qcols + 1 <= limit) {
+                if (qcols > 0) {
+                    if (color) fprintf(rl_outstream, "\033[1m%s\033[0m", query);
+                    else fputs(query, rl_outstream);
+                    col += qcols;
+                }
+                if (color) fputs("\033[36m\xe2\x96\x8f\033[0m", rl_outstream);
+                else fputs("\xe2\x96\x8f", rl_outstream);
+                col += 1;
+                if (col + 2 <= limit) {fputs("  ", rl_outstream); col += 2;}
+            }
+        } else {
+            char word_buf[128] = "";
+            int word_cols = *ctx->word ? binit_text(word_buf, sizeof word_buf, ctx->word, limit / 2) : 0;
+            if (word_cols > 0 && col + word_cols <= limit) {
+                if (color) fprintf(rl_outstream, "\033[1;36m%s\033[0m", word_buf);
+                else fputs(word_buf, rl_outstream);
+                col += word_cols;
+            }
+            if (queried) {
+                if (word_cols > 0 && col + 1 <= limit) {fputc(' ', rl_outstream); col += 1;}
+                if (col + 1 + qcols <= limit) {
+                    if (color) fprintf(rl_outstream, "\033[1m/%s\033[0m", query);
+                    else fprintf(rl_outstream, "/%s", query);
+                    col += 1 + qcols;
+                }
+            }
+            if ((word_cols > 0 || queried) && col + 2 <= limit) {fputs("  ", rl_outstream); col += 2;}
+        }
+        if (col + count_cols <= limit) {
+            if (color) fprintf(rl_outstream, "\033[2m%s\033[0m", count_buf);
+            else fputs(count_buf, rl_outstream);
+            col += count_cols;
+        }
+        bool help = !(ctx->filtering && ctx->menu.query[0]) && !keys_shown;
+        int help_reserve = help ? 8 : 0; // "  ? keys"
+        size_t choice = binit_menu_choice(&ctx->menu);
+        if (ctx->history && history_context_enabled && choice) {
+            const struct history_context_entry *entry = history_context_for(ctx->menu.values[choice - 1]);
+            if (entry && entry->directory && *entry->directory) {
+                int avail = limit - col - 2 - help_reserve;
+                if (avail >= 8) {
+                    char dir_buf[256];
+                    int dir_cols = binit_short_path(dir_buf, sizeof dir_buf, entry->directory, home, avail);
+                    if (dir_cols > 0) {
+                        if (color) fprintf(rl_outstream, "  \033[2m%s\033[0m", dir_buf);
+                        else fprintf(rl_outstream, "  %s", dir_buf);
+                        col += 2 + dir_cols;
+                    }
+                }
+            }
+        }
+        if (help && col + 8 <= limit) {
+            if (color) fputs("  \033[2m? keys\033[0m", rl_outstream);
+            else fputs("  ? keys", rl_outstream);
+        }
+    }
     if (keys_shown) {
         // The longest line that fits; shorter lines keep the keys nobody can guess.
         static const char *const history_browse[] = {"jk move  / search  enter insert  esc close", "/ search  esc close"};
@@ -1230,7 +1389,8 @@ static void paint_menu(struct context *ctx)
             if (strlen(tiers[i]) <= (size_t)ctx->columns - 1) {keys = tiers[i]; break;}
         binit_text(text, sizeof text, keys, ctx->columns - 1);
         move_cursor(ctx->row + ctx->list_rows + 2, 1);
-        fprintf(rl_outstream, "\033[2K\033[2m%s\033[0m", text);
+        if (color) fprintf(rl_outstream, "\033[2K\033[2m%s\033[0m", text);
+        else fprintf(rl_outstream, "\033[2K%s", text);
     }
     move_cursor(ctx->row, ctx->column);
     fflush(rl_outstream);
@@ -1456,6 +1616,16 @@ static const struct history_context_entry *history_context_for(const char *line)
     return NULL;
 }
 
+static time_t history_time_for(const char *line)
+{
+    HIST_ENTRY **entries = history_list();
+    if (!entries) return 0;
+    int lower = history_length > 1000 ? history_length - 1000 : 0;
+    for (int j = history_length - 1; j >= lower; --j)
+        if (entries[j]->line == line) return history_get_time(entries[j]);
+    return 0;
+}
+
 extern int bash_delete_histent(int);
 
 static void select_history_delete(struct context *ctx)
@@ -1512,7 +1682,7 @@ static void clear_history_context(void)
     history_last_entry = NULL;
 }
 
-static void history_record(const char *status, const char *cwd)
+static void history_record(const char *status, const char *cwd, long duration_ms)
 {
     if (!history_context_enabled || strlen(cwd) > 4096) return;
     HIST_ENTRY **entries = history_list();
@@ -1523,7 +1693,7 @@ static void history_record(const char *status, const char *cwd)
         free(entry->line);
         free(entry->directory);
         *entry = (struct history_context_entry){current, strdup(current->line), strdup(history_last_directory),
-                                               history_get_time(current), atoi(status)};
+                                               history_get_time(current), atoi(status), duration_ms};
         if (!entry->directory) {free(entry->line); entry->line = NULL;}
     }
     history_last_entry = current;
@@ -1535,11 +1705,17 @@ static void history_record(const char *status, const char *cwd)
 
 static void record_prompt_history(void)
 {
+    long duration_ms = 0;
+    if (history_command_started > 0) {
+        long now = milliseconds();
+        if (now > history_command_started) duration_ms = now - history_command_started;
+        history_command_started = 0;
+    }
     if (!history_input_enabled) return;
     const char *cwd = get_string_value("PWD");
     const char *status = get_string_value("BINIT_LAST_STATUS");
     if (cwd && status && *status && strlen(status) <= 3 && strspn(status, "0123456789") == strlen(status))
-        history_record(status, cwd);
+        history_record(status, cwd, duration_ms);
 }
 
 static void history_input_hook_update(bool enable)
@@ -1658,7 +1834,7 @@ static int history_action(WORD_LIST *args)
     if (strcmp(action, "record") == 0) {
         if (strlen(first) > 3 || !*first || strspn(first, "0123456789") != strlen(first) || atoi(first) > 255)
             return EX_USAGE;
-        history_record(first, second);
+        history_record(first, second, 0);
         return EXECUTION_SUCCESS;
     }
     enum history_scope scope;
@@ -1727,11 +1903,14 @@ static size_t history_panel(const char **items, const struct binit_layout *layou
 static void history_draw(const char **items, size_t count, int columns, int *row)
 {
     char text[4097];
+    bool color = panel_color();
     binit_text(text, sizeof text, "history", columns - 1);
-    fprintf(rl_outstream, "\r\n\033[2K\033[2m%s\033[0m", text);
+    if (color) fprintf(rl_outstream, "\r\n\033[2K\033[1;36m%s\033[0m", text);
+    else fprintf(rl_outstream, "\r\n\033[2K%s", text);
     for (size_t i = 0; i < count; ++i) {
         binit_text(text, sizeof text, items[i], columns - 3);
-        fprintf(rl_outstream, "\r\n\033[2K  %s", text);
+        fputs("\r\n\033[2K  ", rl_outstream);
+        write_highlighted(text, rl_line_buffer, history_method, NULL, color);
     }
     if (history_painted) fputs("\033[J", rl_outstream);
     *row += (int)count + 1;
@@ -1828,6 +2007,7 @@ static void history_deprep(void)
             if (suggestion_visible) fputs("\033[J", rl_outstream);
             else if (history_painted) fputs("\0337\r\n\033[J\0338", rl_outstream);
         } else if (RL_ISSTATE(RL_STATE_DONE)) {
+            if (history_context_enabled) history_command_started = milliseconds();
             if (suggestion_visible && !ghost_on_blank_row) fprintf(rl_outstream, "\033[A\033[%dG\033[K\033[B\r", ghost_column + 1);
             if (history_painted || (suggestion_visible && ghost_on_blank_row)) fputs("\033[J", rl_outstream);
         }

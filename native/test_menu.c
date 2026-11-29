@@ -86,6 +86,44 @@ int main(void)
         assert(memchr(output, '\0', capacity) != NULL);
         assert((unsigned char)output[capacity] == 0x7f);
     }
+
+    unsigned char mask[64];
+    assert(!binit_match_mask("binit status", "", BINIT_LITERAL, mask, sizeof mask));
+    assert(binit_match_mask("binit status", "STAT", BINIT_LITERAL, mask, sizeof mask));
+    assert(mask[0] == 0 && mask[6] == 1 && mask[9] == 1 && mask[10] == 0);
+    assert(binit_match_mask("git commit -m fix", "fix git", BINIT_WORDS, mask, sizeof mask));
+    assert(mask[0] == 1 && mask[2] == 1 && mask[4] == 0 && mask[14] == 1 && mask[16] == 1);
+    assert(binit_match_mask("binit profile", "bpr", BINIT_FUZZY, mask, sizeof mask));
+    assert(mask[0] == 1 && mask[6] == 1 && mask[7] == 1 && mask[1] == 0);
+
+    char rel[32];
+    time_t now = 1795943708;
+    assert(binit_relative_time(rel, sizeof rel, now, 0) == 0 && rel[0] == '\0');
+    assert(binit_relative_time(rel, sizeof rel, now, now - 15) > 0 && strcmp(rel, "<1m ago") == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now - 125) > 0 && strcmp(rel, "2m ago") == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now - 7200) > 0 && strcmp(rel, "2h ago") == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now - 3 * 86400) > 0 && strcmp(rel, "3d ago") == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now - 21 * 86400) > 0 && strcmp(rel, "3w ago") == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now - 95 * 86400) > 0 && strcmp(rel, "3mo ago") == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now - 400 * 86400) > 0 && strcmp(rel, "1y ago") == 0);
+
+    char dur[32];
+    assert(binit_duration_ms(dur, sizeof dur, 0) == 0 && dur[0] == '\0');
+    assert(binit_duration_ms(dur, sizeof dur, 999) == 0 && dur[0] == '\0');
+    assert(binit_duration_ms(dur, sizeof dur, 1800) > 0 && strcmp(dur, "1.8s") == 0);
+    assert(binit_duration_ms(dur, sizeof dur, 135000) > 0 && strcmp(dur, "2m 15s") == 0);
+    assert(binit_duration_ms(dur, sizeof dur, 3660000) > 0 && strcmp(dur, "1h 1m") == 0);
+
+    char shortp[128];
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice", "/users/alice", 30) == 1);
+    assert(strcmp(shortp, "~") == 0);
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice/Projects/binit", "/users/alice", 40) > 0);
+    assert(strcmp(shortp, "~/Projects/binit") == 0);
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice2/work", "/users/alice", 40) > 0);
+    assert(strcmp(shortp, "/users/alice2/work") == 0);
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice/Projects/deep/binit/native", "/users/alice", 16) <= 16);
+    assert(strcmp(shortp, "…/binit/native") == 0);
+
     puts("menu model and terminal text: PASS");
     return 0;
 }

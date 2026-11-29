@@ -3,6 +3,7 @@ import os
 import json
 from pathlib import Path
 import pty
+import re
 import select
 import shlex
 import signal
@@ -94,7 +95,8 @@ class CheckTerminalTests(unittest.TestCase):
                             output.extend(data)
                             if len(output) > 128 * 1024:
                                 self.fail('check output exceeded fixture budget')
-                        text = output.decode(errors='replace').replace('\r', '')
+                        # Colour depends on the caller's TERM; assert on the words.
+                        text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', output.decode(errors='replace').replace('\r', ''))
                         details = text[-1000:]
                         if arguments[0] == 'diagnose' and text.lstrip().startswith('{'):
                             try:

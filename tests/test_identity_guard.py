@@ -21,8 +21,10 @@ ANSI_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 BANNED_PATTERNS = (
     ('64-hex hash', re.compile(r'\b[0-9a-f]{64}\b')),
     ('40-hex hash', re.compile(r'\b[0-9a-f]{40}\b')),
-    ('UPPER_SNAKE header', re.compile(r'\b(?:LOAD_US|HOOK_US|OFFSET_US|ELAPSED_US|SELF_US|TOTAL_US|NEXT_SHELL)\b')),
-    ('CAPS table header', re.compile(r'^\s*(?:PLUGIN\s+(?:LOAD|STATE)|TIME\s+EVENT)\b', re.M)),
+    # Any UPPER_SNAKE name carrying a unit, and any line made only of
+    # capitalised column words, whatever the words are.
+    ('UPPER_SNAKE unit header', re.compile(r'\b[A-Z][A-Z0-9]*_(?:US|MS|NS|SEC|SECS|BYTES|KB|MB)\b')),
+    ('CAPS table header', re.compile(r'^[ \t]*[A-Z][A-Z0-9_]{1,}(?:[ \t]{2,}[A-Z][A-Z0-9_]{1,})+[ \t]*$', re.M)),
     ('raw epoch timestamp', re.compile(r'\b1[6-9]\d{8}\b')),
     ('banned phrase: re-snapshotted', re.compile(r'\bre-snapshotted\b', re.I)),
     ('banned phrase: new shells use it', re.compile(r'new shells use it', re.I)),
@@ -49,9 +51,26 @@ def strip_ansi(text):
     return ANSI_RE.sub('', text)
 
 
+REPEATED_STATUS_LINES = 3
+
+
+def repeated_status(plain):
+    """The same explanatory status on several rows: a parenthesis, a semicolon
+    or a long phrase in the last column, repeated instead of said once."""
+    counts = {}
+    for line in plain.splitlines():
+        fields = re.split(r'\s{2,}', line.strip())
+        if len(fields) < 2:
+            continue
+        status = fields[-1]
+        if '(' in status or ';' in status or len(status) > 24:
+            counts[status] = counts.get(status, 0) + 1
+    return [status for status, count in counts.items() if count >= REPEATED_STATUS_LINES]
+
+
 def find_banned(text, *, panel=False):
     plain = strip_ansi(text)
-    hits = []
+    hits = [f'repeated status: {status!r}' for status in repeated_status(plain)]
     for label, pattern in BANNED_PATTERNS:
         match = pattern.search(plain)
         if match:
@@ -164,7 +183,8 @@ class IdentityGuardTests(unittest.TestCase):
             proc.wait(timeout=5)
         finally:
             os.close(master)
-        screen = pyte.Screen(100, 24)
+        # Tall enough that no finished row scrolls off before it is scanned.
+        screen = pyte.Screen(100, 80)
         pyte.Stream(screen).feed(raw.decode('utf-8', errors='replace'))
         return '\n'.join(line.rstrip() for line in screen.display)
 
@@ -173,7 +193,11 @@ class IdentityGuardTests(unittest.TestCase):
             ('a' * 64, False),
             ('b' * 40, False),
             ('PLUGIN  LOAD_US  HOOK_US', False),
+            ('plugin  load  CALLS_MS', False),
             ('PLUGIN  LOAD  REQUIRES', False),
+            ('NAME  STATE  TRIGGER', False),
+            ('\n'.join(f'· p{n}  local source (refreshed by binit update)' for n in range(3)), False),
+            ('\n'.join(f'· p{n}  pinned to commit; set ver=BRANCH' for n in range(3)), False),
             ('1795943708', False),
             ('git-prompt  re-snapshotted', False),
             ('applied abc1234; new shells use it', False),
@@ -185,6 +209,15 @@ class IdentityGuardTests(unittest.TestCase):
         for sample, is_panel in samples:
             with self.subTest(sample=sample):
                 self.assertTrue(find_banned(sample, panel=is_panel), f'missed banned sample: {sample!r}')
+        allowed = (
+            '\n'.join(f'✓ p{n}  local  unchanged' for n in range(7)),
+            '\n'.join(f'✗ p{n}  failed  entry returned 1' for n in range(3)),
+            '  NO_COLOR  turns colour off',
+            'usage: binit update [--check]',
+        )
+        for sample in allowed:
+            with self.subTest(allowed=sample):
+                self.assertEqual(find_banned(sample), [], sample)
 
     def test_cli_surfaces_contain_no_banned_patterns(self):
         # Stage a candidate after editing a local plugin so candidate diff/check/select run against real state.
@@ -211,6 +244,7 @@ class IdentityGuardTests(unittest.TestCase):
             with self.subTest(command=name):
                 res = self._run(args, check=must_succeed)
                 combined = res.stdout.decode(errors='replace') + '\n' + res.stderr.decode(errors='replace')
+                self.assertTrue(combined.strip(), f'{name} printed nothing to scan')
                 hits = find_banned(combined)
                 self.assertEqual(hits, [], f'{name} emitted banned pattern(s): {hits}\n{combined}')
 
@@ -223,7 +257,7 @@ class IdentityGuardTests(unittest.TestCase):
             ('logs', 'binit logs'),
             ('plugins-session', 'binit plugins --session'),
             ('editor', 'binit editor'),
-            ('completions', 'binit completions'),
+            ('completions', 'binit completions register guard-demo true && binit completions'),
         ):
             with self.subTest(shell_command=label):
                 res = subprocess.run(
@@ -231,6 +265,8 @@ class IdentityGuardTests(unittest.TestCase):
                     capture_output=True, text=True, env=self.env, timeout=20,
                 )
                 combined = res.stdout + '\n' + res.stderr
+                self.assertEqual(res.returncode, 0, f'{label} failed\n{combined}')
+                self.assertTrue(res.stdout.strip(), f'{label} printed nothing to scan\n{combined}')
                 hits = find_banned(combined)
                 self.assertEqual(hits, [], f'{label} emitted banned pattern(s): {hits}\n{combined}')
 

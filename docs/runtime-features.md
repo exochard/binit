@@ -55,16 +55,28 @@ generation IDs and each plugin's current and next state as JSON.
 `binit sync`, `binit update`, and `binit update --check` show one row per
 declared plugin line (local, Git, or remote asset) in declaration order
 in a terminal. Git rows show a progress bar, percentage, and received
-size; local rows show snapshotting and status; every row ends with its
-pin or `local` label, status, and elapsed time (or the failure reason):
+size; local rows show snapshotting and status. A finished row shows its
+pin or `local`, its status, and the time when it took 0.1 seconds or
+more. A failed row shows the reason, and the header then reads
+`Update stopped` with the count done:
 
 ```
-Updated 4 plugins  0.1s
-✓ local-one     local    unchanged  0.00s
-✓ local-two     local    unchanged  0.00s
-✓ alpha-helper  6928a9a  up to date  0.08s
-✓ beta-helper   e614c7d  up to date  0.1s
+Updated 9 plugins  0.1s
+✓ git-prompt           local    unchanged
+✓ git-completion       local    unchanged
+✓ project-context      local    unchanged
+✓ directory-jump       local    unchanged
+✓ history-search       local    unchanged
+✓ syntax-highlighting  local    unchanged
+✓ autosuggestions      local    unchanged
+✓ alpha-helper         092ebcf  up to date
+✓ beta-helper          eb8e06e  up to date  0.1s
+  snapshot cedca0e
 ```
+
+Plugins that `update` leaves in place get one note each after the rows,
+such as `7 local plugins refresh when binit update runs` under
+`update --check`, or the `binit sync` step that moves a pinned plugin.
 
 The bar is left out below 60 columns, and a short terminal shows the
 running rows and a count of the queued ones. Drawing pauses and clears

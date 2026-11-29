@@ -2043,7 +2043,7 @@ fn clone_and_pull_hooks_prepare_isolated_local_sources_once() {
     success(h.shell(&line, "binit sync\n"));
     let original = h.current();
     let check_out = success(h.binit(&["update", "--check"]));
-    assert!(check_out.contains("generated") && check_out.contains("local source"));
+    assert!(check_out.contains("generated") && check_out.contains("when binit update runs"));
     assert_eq!(h.current(), original);
     success(h.binit(&["update"]));
     assert!(stdout(&h.shell(&line, "echo generated:$GENERATED\n")).contains("generated:pull"));
@@ -3297,7 +3297,7 @@ fn update_without_ids_refreshes_local_lines_and_preserves_rollback() {
     ] {
         let report = success(h.binit(&args));
         assert!(
-            report.contains("first") && report.contains("local source"),
+            report.contains("first") && report.contains("when binit update runs"),
             "{report}"
         );
         assert_eq!(h.current(), original);
@@ -3313,7 +3313,7 @@ fn update_without_ids_refreshes_local_lines_and_preserves_rollback() {
         "{report}"
     );
     assert!(
-        report.contains("generated") && report.contains("kept prepared snapshot"),
+        report.contains("generated") && report.contains("prepared snapshot"),
         "{report}"
     );
     assert_ne!(h.current(), original);

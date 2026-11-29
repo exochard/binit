@@ -218,6 +218,14 @@ impl FetchAction {
             Self::Check => "Checked",
         }
     }
+
+    fn stopped_title(self) -> &'static str {
+        match self {
+            Self::Sync => "Sync stopped",
+            Self::Update => "Update stopped",
+            Self::Check => "Check stopped",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -760,11 +768,19 @@ fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: boo
                 let padded = format!("{pin_value:<7}");
                 let _ = write!(line, "  {}", terminal_ui::accent(&padded, color));
             }
+            // Times under a tenth of a second are noise on every local row.
+            let elapsed = elapsed.filter(|duration| *duration >= Duration::from_millis(100));
+            let has_detail = bytes.is_some_and(|count| count > 0) || elapsed.is_some();
             if let Some(status_text) = status.as_deref() {
-                let styled_status = if *changed {
-                    terminal_ui::highlight(status_text, color)
+                let padded = if has_detail {
+                    format!("{status_text:<10}")
                 } else {
-                    terminal_ui::dim(status_text, color)
+                    status_text.to_owned()
+                };
+                let styled_status = if *changed {
+                    terminal_ui::highlight(&padded, color)
+                } else {
+                    terminal_ui::dim(&padded, color)
                 };
                 let _ = write!(line, "  {styled_status}");
             }
@@ -773,7 +789,7 @@ fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: boo
                     &format!(
                         "  {:>8}  {}",
                         terminal_ui::format_size(count),
-                        terminal_ui::format_elapsed(*duration)
+                        terminal_ui::format_elapsed(duration)
                     ),
                     color,
                 ),
@@ -781,7 +797,7 @@ fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: boo
                     terminal_ui::dim(&format!("  {:>8}", terminal_ui::format_size(count)), color)
                 }
                 (None, Some(duration)) => terminal_ui::dim(
-                    &format!("  {}", terminal_ui::format_elapsed(*duration)),
+                    &format!("  {}", terminal_ui::format_elapsed(duration)),
                     color,
                 ),
                 (None, None) => String::new(),
@@ -815,11 +831,30 @@ fn render_frame(
         .iter()
         .filter(|row| matches!(row.state, RowState::Done { .. } | RowState::Failed { .. }))
         .count();
-    let header = if finished {
+    let complete = rows
+        .iter()
+        .filter(|row| matches!(row.state, RowState::Done { .. }))
+        .count();
+    let header = if finished && complete == total {
         terminal_ui::heading(
             &format!("{} {noun}", action.done_verb()),
             &terminal_ui::format_elapsed(elapsed),
             color,
+        )
+    } else if finished {
+        // The command is about to fail: the header must not read as success.
+        let failed = done - complete;
+        let mut meta = format!("{complete} of {total} done");
+        if failed > 0 {
+            meta.push_str(&format!(" {} {failed} failed", terminal_ui::DOT));
+        }
+        format!(
+            "{}{}",
+            terminal_ui::err_bold(action.stopped_title(), color),
+            terminal_ui::dim(
+                &format!("  {meta}  {}", terminal_ui::format_elapsed(elapsed)),
+                color
+            )
         )
     } else {
         terminal_ui::heading(
@@ -843,10 +878,16 @@ fn render_frame(
 
     if finished || total <= max_rows {
         for row in rows {
-            lines.push(terminal_ui::clip(
-                &format_row(row, max_name, frame, width, color),
-                col_limit,
-            ));
+            let text = if finished
+                && !matches!(row.state, RowState::Done { .. } | RowState::Failed { .. })
+            {
+                // A stopped run leaves no frozen spinner behind.
+                let name = format_name(&row.name, max_name);
+                terminal_ui::dim(&format!("{} {name}  not run", terminal_ui::DOT), color)
+            } else {
+                format_row(row, max_name, frame, width, color)
+            };
+            lines.push(terminal_ui::clip(&text, col_limit));
         }
         return lines;
     }
@@ -1106,6 +1147,65 @@ mod tests {
         assert_eq!(
             short_reason(message),
             "'/missing' does not appear to be a git repository"
+        );
+    }
+
+    #[test]
+    fn stopped_run_never_reads_as_success() {
+        let now = Instant::now();
+        let rows = vec![
+            Row {
+                name: "git-prompt".into(),
+                state: RowState::Done {
+                    started: Some(now),
+                    pin: Some("local".into()),
+                    status: None,
+                    changed: false,
+                    bytes: None,
+                    elapsed: None,
+                },
+            },
+            Row {
+                name: "alpha-helper".into(),
+                state: RowState::Failed {
+                    reason: "early EOF".into(),
+                },
+            },
+            Row {
+                name: "beta-helper".into(),
+                state: RowState::Connecting { started: now },
+            },
+            Row {
+                name: "zeta".into(),
+                state: RowState::Queued,
+            },
+        ];
+        let frame = render_frame(
+            FetchAction::Update,
+            &rows,
+            true,
+            Duration::from_millis(400),
+            3,
+            80,
+            24,
+            false,
+        );
+        assert_eq!(frame[0], "Update stopped  1 of 4 done · 1 failed  0.4s");
+        assert!(frame.iter().all(|line| !line.contains("Updated")));
+        assert!(
+            frame[3].ends_with("beta-helper   not run"),
+            "{:?}",
+            frame[3]
+        );
+        assert!(
+            frame[4].ends_with("zeta          not run"),
+            "{:?}",
+            frame[4]
+        );
+        assert!(
+            frame
+                .iter()
+                .all(|line| !SPINNER_FRAMES.iter().any(|spin| line.contains(*spin)))
         );
     }
 }

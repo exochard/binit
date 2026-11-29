@@ -738,6 +738,9 @@ fn update_lines(
     let mut report = Vec::new();
     let mut check_moves = Vec::new();
     let tty_rows = progress.is_some();
+    // Plugins this run leaves where they are. Rows say "pinned", "kept" or
+    // "local"; the action for each kind prints once after the rows.
+    let mut held = Held::default();
     let loop_result = (|| -> Result<()> {
         for (row_index, position) in targets.into_iter().enumerate() {
             let entry = plan.catalog[position].clone();
@@ -753,20 +756,19 @@ fn update_lines(
                 if let Some(row) = &reporter {
                     row.finish(
                         Some(terminal_ui::short_id(&asset.sha256).to_owned()),
-                        Some("pinned by digest".to_owned()),
+                        Some("pinned".to_owned()),
                         false,
                     );
                 }
+                held.digest += 1;
                 if !tty_rows {
                     let color = terminal_ui::stdout_color();
                     let line = format!(
-                        "{} {:<20}  {}",
+                        "{} {:<20}  {}  {}",
                         terminal_ui::dim(terminal_ui::DOT, color),
                         id,
-                        terminal_ui::dim(
-                            "pinned by digest; edit the source line and run binit sync",
-                            color
-                        )
+                        terminal_ui::accent(terminal_ui::short_id(&asset.sha256), color),
+                        terminal_ui::dim("pinned", color)
                     );
                     if check {
                         check_moves.push(line);
@@ -797,22 +799,17 @@ fn update_lines(
                     let has_hook = |event| keys.get(event).is_some_and(|script| !script.is_empty());
                     if has_hook("atclone") && !has_hook("atpull") {
                         if let Some(row) = &reporter {
-                            row.finish(
-                                Some("local".to_owned()),
-                                Some("kept snapshot (atclone without atpull)".to_owned()),
-                                false,
-                            );
+                            row.finish(Some("local".to_owned()), Some("kept".to_owned()), false);
                         }
+                        held.kept += 1;
                         if !tty_rows {
                             let color = terminal_ui::stdout_color();
                             let line = format!(
-                                "{} {:<20}  {}",
+                                "{} {:<20}  {}  {}",
                                 terminal_ui::dim(terminal_ui::DOT, color),
                                 id,
-                                terminal_ui::dim(
-                                    "kept prepared snapshot (atclone without atpull)",
-                                    color
-                                )
+                                terminal_ui::accent("local", color),
+                                terminal_ui::dim("kept", color)
                             );
                             if check {
                                 check_moves.push(line);
@@ -824,19 +821,16 @@ fn update_lines(
                     }
                     if check {
                         if let Some(row) = &reporter {
-                            row.finish(
-                                Some("local".to_owned()),
-                                Some("local source (refreshed by binit update)".to_owned()),
-                                false,
-                            );
+                            row.finish(Some("local".to_owned()), None, false);
                         }
+                        held.local += 1;
                         if !tty_rows {
                             let color = terminal_ui::stdout_color();
                             check_moves.push(format!(
                                 "{} {:<20}  {}",
                                 terminal_ui::dim(terminal_ui::DOT, color),
                                 id,
-                                terminal_ui::dim("local source (refreshed by binit update)", color)
+                                terminal_ui::accent("local", color)
                             ));
                         }
                         continue;
@@ -893,20 +887,19 @@ fn update_lines(
                 if let Some(row) = &reporter {
                     row.finish(
                         Some(terminal_ui::short_id(&origin.commit).to_owned()),
-                        Some("pinned to commit".to_owned()),
+                        Some("pinned".to_owned()),
                         false,
                     );
                 }
+                held.commit += 1;
                 if !tty_rows {
                     let color = terminal_ui::stdout_color();
                     let line = format!(
-                        "{} {:<20}  {}",
+                        "{} {:<20}  {}  {}",
                         terminal_ui::dim(terminal_ui::DOT, color),
                         id,
-                        terminal_ui::dim(
-                            "pinned to commit; set ver=BRANCH and run binit sync to track a branch",
-                            color
-                        )
+                        terminal_ui::accent(terminal_ui::short_id(&origin.commit), color),
+                        terminal_ui::dim("pinned", color)
                     );
                     if check {
                         check_moves.push(line);
@@ -1022,14 +1015,15 @@ fn update_lines(
         progress.finish();
     }
     loop_result?;
+    let notes = held.notes(check, terminal_ui::stdout_color());
     if check {
-        for line in check_moves {
+        for line in check_moves.into_iter().chain(notes) {
             println!("{line}");
         }
         return Ok(());
     }
     if changes.is_empty() {
-        for line in report {
+        for line in report.into_iter().chain(notes) {
             println!("{line}");
         }
         return Ok(());
@@ -1038,16 +1032,69 @@ fn update_lines(
         plan.replace(position, item, files);
     }
     let generation = finish_update(state, plan, mode)?;
-    for line in report {
+    for line in report.into_iter().chain(notes) {
         println!("{line}");
     }
     if let Some(generation) = generation {
         println!(
             "{}",
-            terminal_ui::ready_line("updated", &generation, terminal_ui::stdout_color())
+            terminal_ui::summary_line("updated", &generation, tty_rows)
         );
     }
     Ok(())
+}
+
+/// Counts of plugin lines an update leaves in place, by reason.
+#[derive(Default)]
+struct Held {
+    local: usize,
+    commit: usize,
+    digest: usize,
+    kept: usize,
+}
+
+impl Held {
+    /// One line per reason, each naming the action that would move them.
+    fn notes(&self, check: bool, color: bool) -> Vec<String> {
+        let plugins = |count| terminal_ui::plural(count, "plugin", "plugins");
+        let mut notes = Vec::new();
+        if check && self.local > 0 {
+            notes.push(if self.local == 1 {
+                "1 local plugin refreshes when binit update runs".to_owned()
+            } else {
+                format!(
+                    "{} local plugins refresh when binit update runs",
+                    self.local
+                )
+            });
+        }
+        if self.commit > 0 {
+            notes.push(format!(
+                "{} pinned to commit: set ver=BRANCH and run binit sync to track a branch",
+                plugins(self.commit)
+            ));
+        }
+        if self.digest > 0 {
+            notes.push(format!(
+                "{} pinned by digest: edit the source line and run binit sync to move",
+                plugins(self.digest)
+            ));
+        }
+        if self.kept > 0 {
+            notes.push(if self.kept == 1 {
+                "1 plugin keeps its prepared snapshot (atclone without atpull)".to_owned()
+            } else {
+                format!(
+                    "{} plugins keep their prepared snapshots (atclone without atpull)",
+                    self.kept
+                )
+            });
+        }
+        notes
+            .into_iter()
+            .map(|note| terminal_ui::dim(&format!("  {note}"), color))
+            .collect()
+    }
 }
 
 fn finish_update(state: &Path, plan: Plan, mode: UpdateMode) -> Result<Option<String>> {
@@ -1632,6 +1679,7 @@ pub(super) fn sync_with_jobs(
     }
     let row_names = lines.iter().map(|argv| line_display_name(argv)).collect();
     let progress = progress::FetchProgress::start(progress::FetchAction::Sync, row_names);
+    let drew_rows = progress.is_some();
     let mirrors = match prefetch_mirrors(state, requests, jobs, progress.as_ref()) {
         Ok(mirrors) => mirrors,
         Err(error) => {
@@ -1860,13 +1908,13 @@ pub(super) fn sync_with_jobs(
     }
     println!(
         "{}",
-        terminal_ui::ready_line(
+        terminal_ui::summary_line(
             &format!(
                 "synced {}",
                 terminal_ui::plural(lines.len(), "plugin", "plugins")
             ),
             &generation,
-            terminal_ui::stdout_color()
+            drew_rows
         )
     );
     Ok(())

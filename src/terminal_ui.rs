@@ -129,17 +129,18 @@ pub(super) fn format_micros(us: u64) -> String {
     if us == 0 {
         return DASH.into();
     }
+    // Same cut-offs as `__binit_fmt_us` in runtime/core.bash, so a value
+    // prints the same from the CLI and from the shell.
     if us < 1_000 {
         format!("{us} us")
-    } else if us < 1_000_000 {
-        let ms = us as f64 / 1_000.0;
-        if ms < 10.0 {
-            format!("{ms:.1} ms")
-        } else {
-            format!("{ms:.0} ms")
-        }
+    } else if us < 9_950 {
+        let tenths = (us + 50) / 100;
+        format!("{}.{} ms", tenths / 10, tenths % 10)
+    } else if us < 999_500 {
+        format!("{} ms", (us + 500) / 1_000)
     } else {
-        format!("{:.1} s", us as f64 / 1_000_000.0)
+        let tenths = (us + 50_000) / 100_000;
+        format!("{}.{} s", tenths / 10, tenths % 10)
     }
 }
 
@@ -162,7 +163,7 @@ pub(super) fn load_label(load: &str) -> &str {
         "timed" => "timer",
         "event" => "event",
         "watch" => "file change",
-        _ => "unknown",
+        other => other,
     }
 }
 
@@ -190,6 +191,17 @@ pub(super) fn ready_line(action: &str, snapshot: &str, enabled: bool) -> String 
         bold(action, enabled),
         dim(&format!("snapshot {}", short_id(snapshot)), enabled)
     )
+}
+
+/// The closing line of `sync` and `update`. After progress rows, whose header
+/// already says what happened, it only names the new snapshot.
+pub(super) fn summary_line(action: &str, snapshot: &str, after_rows: bool) -> String {
+    let color = stdout_color();
+    if after_rows {
+        dim(&format!("  snapshot {}", short_id(snapshot)), color)
+    } else {
+        ready_line(action, snapshot, color)
+    }
 }
 
 /// Truncates `line` to at most `max_cols` visible characters, preserving ANSI
@@ -255,7 +267,10 @@ mod tests {
         assert_eq!(format_micros(42), "42 us");
         assert_eq!(format_micros(2_707), "2.7 ms");
         assert_eq!(format_micros(145_865), "146 ms");
-        assert_eq!(format_micros(1_450_000), "1.4 s");
+        assert_eq!(format_micros(1_450_000), "1.5 s");
+        // The shell formatter's cut-offs: no "10.0 ms" and no "1000 ms".
+        assert_eq!(format_micros(9_960), "10 ms");
+        assert_eq!(format_micros(999_600), "1.0 s");
         assert_eq!(format_size(279), "279 B");
         assert_eq!(format_size(104_448), "102 KiB");
         assert_eq!(format_size(3_250_585), "3.1 MiB");

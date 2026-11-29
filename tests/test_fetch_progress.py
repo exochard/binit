@@ -312,7 +312,8 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertEqual(joined.count('Synced 3 plugins'), 1, joined)
         for name, pin in (('alpha', pin_a[:7]), ('beta', pin_b[:7]), ('gamma', pin_c[:7])):
             self.assertRegex(joined, rf'✓ {name}\s+{pin}\b')
-        self.assertIn('synced 3 plugins  snapshot ', joined)
+        self.assertIn('\n  snapshot ', joined)
+        self.assertNotIn('✓ synced', joined)
         fetches = self.fetch_argv()
         self.assertEqual(len(fetches), 3, fetches)
         for argv in fetches:
@@ -400,10 +401,12 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertNotIn(b'\x1b', baseline.stdout)
         self.assert_quiet_fetches('pipe')
 
+        # stdout is a terminal in every case below, so colour on it is allowed
+        # except under TERM=dumb. Animation (cursor moves, bars, spinners) is not.
         for label, extra, separate in (
-            ('BINIT_PROGRESS=0', {'BINIT_PROGRESS': '0', 'NO_COLOR': '1'}, False),
+            ('BINIT_PROGRESS=0', {'BINIT_PROGRESS': '0'}, False),
             ('TERM=dumb', {'TERM': 'dumb'}, False),
-            ('non-terminal stderr', {'NO_COLOR': '1'}, True),
+            ('non-terminal stderr', {}, True),
         ):
             with self.subTest(mode=label):
                 shutil.rmtree(self.state)
@@ -416,10 +419,13 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
                 )
                 self.assertEqual(code, 0, (pty_out + err_out).decode(errors='replace'))
                 normalized_out = pty_out.replace(b'\r\n', b'\n')
-                self.assertEqual(normalized_out, baseline.stdout, label)
+                self.assertEqual(SGR_PATTERN.sub(b'', normalized_out), baseline.stdout, label)
                 self.assertEqual(err_out, b'', label)
+                if extra.get('TERM') == 'dumb':
+                    self.assertNotIn(b'\x1b', pty_out, label)
+                self.assertNotIn(b'\x1b', SGR_PATTERN.sub(b'', pty_out + err_out), label)
                 for forbidden in (
-                    b'\x1b', b'Syncing', b'Synced', b'Updating', b'Updated',
+                    b'Syncing', b'Synced', b'Updating', b'Updated',
                     '█'.encode(), *BRAILLE_BYTES,
                 ):
                     self.assertNotIn(forbidden, pty_out + err_out, label)
@@ -543,7 +549,8 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertFalse(short_screen.cursor.hidden)
         self.assertIn('✓', short_text)
         self.assertNotIn('Syncing', short_text, 'a live frame was left on screen')
-        self.assertIn('synced 6 plugins  snapshot ', short_text)
+        self.assertIn('\n  snapshot ', short_text)
+        self.assertNotIn('✓ synced', short_text)
 
     def test_ssh_lock_pauses_drawing_and_resumes(self):
         url_one, pin_one = self.make_repo('local-one')
@@ -602,7 +609,8 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         # Per-plugin lines must appear only once (inside the rows), not repeated below.
         self.assertEqual(text.count('local-one'), 1, text)
         self.assertEqual(text.count('local-two'), 1, text)
-        self.assertIn('updated  snapshot ', text)
+        self.assertIn('\n  snapshot ', text)
+        self.assertNotIn('✓ updated', text)
 
     def test_mixed_local_and_git_keeps_declaration_order_and_shared_remote(self):
         local_first = self.make_local_plugin('first-local')

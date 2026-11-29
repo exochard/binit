@@ -89,6 +89,29 @@ class EditorTests(unittest.TestCase):
             session.pump(.12)
             self.assertNotIn('echo secret', session.text)
 
+    def test_default_suggestion_uses_dim_italic_and_supports_dim_and_italic(self):
+        for style, expected in ((None, b'\x1b[2;3m'), ('dim', b'\x1b[2m'), ('italic', b'\x1b[3m')):
+            assign = f'BINIT_SUGGESTION_STYLE={style}\n' if style else ''
+            extra = f"{assign}history -s 'echo signal-ghost'\nbinit_complete editor suggestions on\n"
+            with self.subTest(style=style or 'default'), Session(extra=extra) as session:
+                session.send('echo ')
+                session.wait(lambda: 'echo signal-ghost' in session.text)
+                self.assertIn(expected, session.transcript)
+
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_highlighting_respects_no_color_and_signal_defaults(self):
+        with Session(extra="BINIT_HIGHLIGHT_EXTENDED=1\nbinit_complete editor highlighting on\n") as session:
+            session.send('git status # note')
+            session.wait(lambda: b'\x1b[1;36mstatus' in session.transcript)
+            self.assertIn(b'\x1b[2;3m# note', session.transcript)
+            session.send(b'\x03')
+            session.pump(.06)
+        with Session(extra="NO_COLOR=1\nbinit_complete editor highlighting on\n") as session:
+            session.transcript.clear()
+            session.send('echo plain')
+            session.wait(lambda: 'echo plain' in session.text)
+            self.assertNotRegex(bytes(session.transcript), rb'\x1b\[[0-9;]*m')
+
     def test_completion_suggestion_is_cancelled_by_typing(self):
         python = shlex.quote(sys.executable)
         provider = shlex.quote(

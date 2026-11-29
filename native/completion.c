@@ -145,7 +145,7 @@ static enum suggestion_strategy suggestion_strategies[4] = {SUGGEST_HISTORY};
 static size_t suggestion_strategy_count = 1;
 static enum suggestion_unit suggestion_accept;
 static int suggestion_limit = 4096;
-static const char *suggestion_style = "\033[2m";
+static const char *suggestion_style = "\033[2;3m";
 static char suggestion_ignore[1025], suggestion_completion_ignore[1025];
 static char suggestion_preview_line[4097], suggestion_preview_value[1025];
 static char suggestion_preview_directory[4097];
@@ -293,24 +293,24 @@ static const struct {
     const char *sgr;
 } highlight_styles[HL_COLOR_COUNT] = {
     [HL_PLAIN] = {"plain", "0"},
-    [HL_COMMENT] = {"comment", "2"},
+    [HL_COMMENT] = {"comment", "2;3"},
     [HL_STRING] = {"string", "32"},
     [HL_COMMAND] = {"command", "36"},
     [HL_VARIABLE] = {"variable", "33"},
-    [HL_KEYWORD] = {"keyword", "35"},
-    [HL_ALIAS] = {"alias", "96"},
-    [HL_FUNCTION] = {"function", "95"},
+    [HL_KEYWORD] = {"keyword", "1;35"},
+    [HL_ALIAS] = {"alias", "1;36"},
+    [HL_FUNCTION] = {"function", "96"},
     [HL_BUILTIN] = {"builtin", "1;36"},
     [HL_EXTERNAL] = {"external", "36"},
     [HL_MISSING] = {"missing", "31"},
     [HL_PATH] = {"path", "4;32"},
     [HL_MISSING_PATH] = {"missing-path", "4;31"},
     [HL_OPTION] = {"option", "34"},
-    [HL_EXPANSION] = {"expansion", "93"},
-    [HL_SUBSTITUTION] = {"substitution", "95"},
-    [HL_REDIRECTION] = {"redirection", "94"},
-    [HL_BRACKET] = {"bracket", "7;35"},
-    [HL_GIT] = {"git", "1;34"},
+    [HL_EXPANSION] = {"expansion", "33"},
+    [HL_SUBSTITUTION] = {"substitution", "35"},
+    [HL_REDIRECTION] = {"redirection", "33"},
+    [HL_BRACKET] = {"bracket", "1;33"},
+    [HL_GIT] = {"git", "1;36"},
     [HL_SYNTAX_ERROR] = {"syntax-error", "1;31"},
 };
 static char highlight_overrides[HL_COLOR_COUNT][24];
@@ -788,7 +788,7 @@ static void suggestion_redisplay(void)
     size_t matches = history_panel(items, &layout, rows, columns, searching);
     bool colors = false;
 #ifdef BINIT_HIGHLIGHT
-    colors = highlighting_enabled && !searching && rl_end > 0;
+    colors = highlighting_enabled && !searching && rl_end > 0 && panel_color();
 #endif
     if (!rl_end) colors_painted = false;
     if (!colors && !suffix && !matches && !suggestion_visible && !history_painted) return;
@@ -915,7 +915,7 @@ static bool suggestion_options(void)
     const char *completion_ignore = get_string_value("BINIT_SUGGESTION_COMPLETION_IGNORE");
     if (!strategies) strategies = "history";
     if (!unit) unit = "full";
-    if (!style) style = "dim";
+    if (!style) style = "dim-italic";
     if (!limit) limit = "4096";
     if (!ignore) ignore = "";
     if (!completion_ignore) completion_ignore = "";
@@ -945,7 +945,9 @@ static bool suggestion_options(void)
     else if (!strcmp(unit, "character")) accept = SUGGEST_CHARACTER;
     else return false;
     const char *escape;
-    if (!strcmp(style, "dim")) escape = "\033[2m";
+    if (!strcmp(style, "dim-italic")) escape = "\033[2;3m";
+    else if (!strcmp(style, "dim")) escape = "\033[2m";
+    else if (!strcmp(style, "italic")) escape = "\033[3m";
     else if (!strcmp(style, "plain")) escape = "\033[22m";
     else if (!strcmp(style, "bold")) escape = "\033[1m";
     else if (!strcmp(style, "underline")) escape = "\033[4m";

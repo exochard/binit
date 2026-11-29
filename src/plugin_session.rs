@@ -190,6 +190,7 @@ impl<'a> Session<'a> {
                     width,
                     "  ",
                     &format!("{live_label} here · {next_label} next · {trigger}"),
+                    |line| line.to_owned(),
                 )?;
             }
             if !reason.is_empty() {
@@ -197,21 +198,21 @@ impl<'a> Session<'a> {
                     .chars()
                     .map(|c| if c.is_control() { ' ' } else { c })
                     .collect();
-                wrap(output, width, "  ", &terminal_ui::err(&safe, color))?;
+                wrap(output, width, "  ", &safe, |line| {
+                    terminal_ui::err(line, color)
+                })?;
             }
             if failed || next.is_none() {
-                wrap(
-                    output,
-                    width,
-                    "  ",
-                    &terminal_ui::dim(&format!("binit report {id}"), color),
-                )?;
+                wrap(output, width, "  ", &format!("binit report {id}"), |line| {
+                    terminal_ui::dim(line, color)
+                })?;
             } else if current.is_none() || matches!(next, Some((false, _))) {
                 wrap(
                     output,
                     width,
                     "  ",
-                    &terminal_ui::dim(&format!("binit inspect {id}"), color),
+                    &format!("binit inspect {id}"),
+                    |line| terminal_ui::dim(line, color),
                 )?;
             }
         }
@@ -225,29 +226,44 @@ impl<'a> Session<'a> {
     }
 }
 
-fn wrap(output: &mut impl Write, width: usize, indent: &str, value: &str) -> std::io::Result<()> {
+/// Wraps plain `value` to `width` columns and styles each wrapped line, so
+/// escape codes never count as width or get split.
+fn wrap(
+    output: &mut impl Write,
+    width: usize,
+    indent: &str,
+    value: &str,
+    style: impl Fn(&str) -> String,
+) -> std::io::Result<()> {
+    let room = width.saturating_sub(indent.len()).max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
     let mut column = 0;
     for word in value.split_whitespace() {
         let size = word.chars().count();
-        if column > 0 && column + size + 1 > width {
-            writeln!(output)?;
+        if column > 0 && column + size + 1 > room {
+            lines.push(std::mem::take(&mut line));
             column = 0;
         }
-        if column == 0 {
-            write!(output, "{indent}")?;
-            column = indent.len();
-        } else {
-            write!(output, " ")?;
+        if column > 0 {
+            line.push(' ');
             column += 1;
         }
         for character in word.chars() {
-            if column == width {
-                write!(output, "\n{indent}")?;
-                column = indent.len();
+            if column == room {
+                lines.push(std::mem::take(&mut line));
+                column = 0;
             }
-            write!(output, "{character}")?;
+            line.push(character);
             column += 1;
         }
     }
-    writeln!(output)
+    if line.is_empty() && lines.is_empty() {
+        return writeln!(output);
+    }
+    lines.push(line);
+    for line in lines {
+        writeln!(output, "{indent}{}", style(&line))?;
+    }
+    Ok(())
 }

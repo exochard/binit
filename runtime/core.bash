@@ -1322,7 +1322,7 @@ __binit_fmt_us() {
 
 __binit_profile_show() {
     local id state load_us hook_us calls reason load_s hook_s calls_s
-    local loaded=0 waiting=0 failed=0 total_load=0 total_s
+    local loaded=0 waiting=0 failed=0 total_load=0 total_s undeclared=0 unloaded=0
     local c_bold='' c_dim='' c_ok='' c_cyan='' c_warn='' c_err='' c_rst=''
     if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && -z ${NO_COLOR-} ]]; then
         c_bold=$'\033[1m' c_dim=$'\033[2m' c_ok=$'\033[32m'
@@ -1353,6 +1353,12 @@ __binit_profile_show() {
         hook_us=${__binit_hook_us[$id]}
         calls=${__binit_hook_calls[$id]}
         reason=${__binit_reason[$id]}
+        # These two reasons are the same on every row they apply to, so the
+        # state column carries them and one note below says what to do.
+        case $state in
+            undeclared) reason=''; (( ++undeclared )) || : ;;
+            unloaded) reason=''; (( ++unloaded )) || : ;;
+        esac
         __binit_fmt_us "$load_us"; load_s=$__binit_fmt_out
         __binit_fmt_us "$hook_us"; hook_s=$__binit_fmt_out
         calls_s='-'; (( calls )) && calls_s=$calls
@@ -1370,6 +1376,14 @@ __binit_profile_show() {
             "$c_dim" "$calls_s" "$c_rst" \
             "${reason:+$c_err}" "$reason" "${reason:+$c_rst}"
     done
+    if (( undeclared )); then
+        local noun=plugins
+        (( undeclared == 1 )) && noun=plugin
+        printf '%s  %d %s without a binit plugin line in this shell%s\n' "$c_dim" "$undeclared" "$noun" "$c_rst"
+    fi
+    if (( unloaded )); then
+        printf '%s  %d unloaded: binit load ID loads one again%s\n' "$c_dim" "$unloaded" "$c_rst"
+    fi
 }
 
 __binit_report_show() {

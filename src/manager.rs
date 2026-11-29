@@ -808,7 +808,7 @@ fn update_lines(
                                 "{} {:<20}  {}  {}",
                                 terminal_ui::dim(terminal_ui::DOT, color),
                                 id,
-                                terminal_ui::accent("local", color),
+                                terminal_ui::dim("local", color),
                                 terminal_ui::dim("kept", color)
                             );
                             if check {
@@ -830,7 +830,7 @@ fn update_lines(
                                 "{} {:<20}  {}",
                                 terminal_ui::dim(terminal_ui::DOT, color),
                                 id,
-                                terminal_ui::accent("local", color)
+                                terminal_ui::dim("local", color)
                             ));
                         }
                         continue;

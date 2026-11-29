@@ -766,7 +766,13 @@ fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: boo
             let mut line = format!("{check} {name}");
             if let Some(pin_value) = pin.as_deref() {
                 let padded = format!("{pin_value:<7}");
-                let _ = write!(line, "  {}", terminal_ui::accent(&padded, color));
+                // Cyan marks a commit; a local source has none.
+                let pin_text = if pin_value == "local" {
+                    terminal_ui::dim(&padded, color)
+                } else {
+                    terminal_ui::accent(&padded, color)
+                };
+                let _ = write!(line, "  {pin_text}");
             }
             // Times under a tenth of a second are noise on every local row.
             let elapsed = elapsed.filter(|duration| *duration >= Duration::from_millis(100));

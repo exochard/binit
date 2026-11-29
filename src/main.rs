@@ -1257,18 +1257,21 @@ fn run() -> Result<()> {
                     )
                 );
                 for plugin in lock.plugins {
-                    let trigger = format!("{:<12}", terminal_ui::load_label(&plugin.load));
-                    let req = if plugin.requires.is_empty() {
-                        terminal_ui::dim(terminal_ui::DASH, color)
+                    let trigger = terminal_ui::load_label(&plugin.load);
+                    // An empty requires cell stays blank rather than a dash on every row.
+                    let tail = if plugin.requires.is_empty() {
+                        terminal_ui::dim(trigger, color)
                     } else {
-                        terminal_ui::accent(&plugin.requires.join(", "), color)
+                        format!(
+                            "{}  {}",
+                            terminal_ui::dim(&format!("{trigger:<12}"), color),
+                            terminal_ui::accent(&plugin.requires.join(", "), color)
+                        )
                     };
                     println!(
-                        "{} {:<20}  {}  {}",
+                        "{} {:<20}  {tail}",
                         terminal_ui::ok(terminal_ui::OK, color),
                         plugin.id,
-                        terminal_ui::dim(&trigger, color),
-                        req
                     );
                 }
             }

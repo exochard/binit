@@ -1340,7 +1340,8 @@ static void paint_menu(struct context *ctx)
             if (queried) {
                 if (word_cols > 0 && col + 1 <= limit) {fputc(' ', rl_outstream); col += 1;}
                 if (col + 1 + qcols <= limit) {
-                    if (color) fprintf(rl_outstream, "\033[1m/%s\033[0m", query);
+                    /* The filter in the match colour, so it reads as the source of the highlights. */
+                    if (color) fprintf(rl_outstream, "\033[2m/\033[0;1;33m%s\033[0m", query);
                     else fprintf(rl_outstream, "/%s", query);
                     col += 1 + qcols;
                 }

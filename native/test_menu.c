@@ -124,6 +124,23 @@ int main(void)
     assert(binit_short_path(shortp, sizeof shortp, "/users/alice/Projects/deep/binit/native", "/users/alice", 16) <= 16);
     assert(strcmp(shortp, "…/binit/native") == 0);
 
+    /* "é" fuzzy-matches the bytes of "ñ©"; the marks cover both whole characters. */
+    unsigned char wide[16];
+    assert(binit_match_mask("\xc3\xb1\xc2\xa9", "\xc3\xa9", BINIT_FUZZY, wide, sizeof wide));
+    assert(wide[0] == 1 && wide[1] == 1 && wide[2] == 1 && wide[3] == 1);
+    assert(binit_match_mask("caf\xc3\xa9 x", "\xc3\xa9", BINIT_LITERAL, wide, sizeof wide));
+    assert(wide[2] == 0 && wide[3] == 1 && wide[4] == 1 && wide[5] == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now + 30) > 0 && strcmp(rel, "<1m ago") == 0);
+    assert(binit_relative_time(rel, sizeof rel, now, now + 3600) == 0 && rel[0] == '\0');
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice/src", "/users/alice/", 40) > 0);
+    assert(strcmp(shortp, "~/src") == 0);
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice/src", "", 40) > 0);
+    assert(strcmp(shortp, "/users/alice/src") == 0);
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice/src", "/", 40) > 0);
+    assert(strcmp(shortp, "/users/alice/src") == 0);
+    assert(binit_short_path(shortp, sizeof shortp, "/users/alice/src", NULL, 40) > 0);
+    assert(strcmp(shortp, "/users/alice/src") == 0);
+
     puts("menu model and terminal text: PASS");
     return 0;
 }

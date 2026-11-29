@@ -102,7 +102,7 @@ class EditorTests(unittest.TestCase):
     def test_highlighting_respects_no_color_and_signal_defaults(self):
         with Session(extra="BINIT_HIGHLIGHT_EXTENDED=1\nbinit_complete editor highlighting on\n") as session:
             session.send('git status # note')
-            session.wait(lambda: b'\x1b[1;36mstatus' in session.transcript)
+            session.wait(lambda: b'\x1b[1;34mstatus' in session.transcript)
             self.assertIn(b'\x1b[2;3m# note', session.transcript)
             session.send(b'\x03')
             session.pump(.06)

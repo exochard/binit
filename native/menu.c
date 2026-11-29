@@ -74,6 +74,22 @@ static bool mark_term(const unsigned char *text, size_t length, const unsigned c
     return false;
 }
 
+/* A highlight covers whole characters: a byte match inside a UTF-8 sequence marks the sequence, so
+   no escape code lands between its bytes. */
+static void widen_to_characters(const unsigned char *text, size_t length, unsigned char *mask)
+{
+    size_t i = 0;
+    while (i < length) {
+        size_t size = text[i] < 0xc0 ? 1 : text[i] < 0xe0 ? 2 : text[i] < 0xf0 ? 3 : 4;
+        size_t end = i + 1;
+        while (end < length && end < i + size && (text[end] & 0xc0) == 0x80) ++end;
+        bool marked = false;
+        for (size_t j = i; j < end; ++j) marked |= mask[j] != 0;
+        if (marked) memset(mask + i, 1, end - i);
+        i = end;
+    }
+}
+
 bool binit_match_mask(const char *text, const char *query, enum binit_match match,
                       unsigned char *mask, size_t limit)
 {
@@ -83,16 +99,18 @@ bool binit_match_mask(const char *text, const char *query, enum binit_match matc
     if (!query || !*query) return false;
     const unsigned char *hay = (const unsigned char *)text;
     const unsigned char *term = (const unsigned char *)query;
-    if (match == BINIT_LITERAL) {
-        return mark_term(hay, length, term, strlen(query), false, mask);
-    }
     bool any = false;
-    while (*term) {
-        while (*term == ' ' || *term == '\t') ++term;
-        size_t size = strcspn((const char *)term, " \t");
-        if (size) any |= mark_term(hay, length, term, size, match == BINIT_FUZZY, mask);
-        term += size;
+    if (match == BINIT_LITERAL) {
+        any = mark_term(hay, length, term, strlen(query), false, mask);
+    } else {
+        while (*term) {
+            while (*term == ' ' || *term == '\t') ++term;
+            size_t size = strcspn((const char *)term, " \t");
+            if (size) any |= mark_term(hay, length, term, size, match == BINIT_FUZZY, mask);
+            term += size;
+        }
     }
+    if (any) widen_to_characters(hay, length, mask);
     return any;
 }
 
@@ -278,6 +296,8 @@ size_t binit_relative_time(char *output, size_t capacity, time_t now, time_t whe
     if (!output || capacity == 0) return 0;
     output[0] = '\0';
     if (when <= 0 || now <= 0) return 0;
+    /* A time ahead of the clock (skew, a copied history file) has no honest relative form. */
+    if (when > now + 60) return 0;
     long long diff = now > when ? (long long)(now - when) : 0;
     int written;
     if (diff < 60) {
@@ -333,6 +353,7 @@ int binit_short_path(char *output, size_t capacity, const char *path, const char
     const char *display = path;
     if (home && *home && strcmp(home, "/") != 0) {
         size_t home_len = strlen(home);
+        while (home_len > 1 && home[home_len - 1] == '/') --home_len;
         if (strncmp(path, home, home_len) == 0 && (path[home_len] == '\0' || path[home_len] == '/')) {
             int written = snprintf(source, sizeof source, "~%s", path + home_len);
             if (written > 0 && (size_t)written < sizeof source) display = source;

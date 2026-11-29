@@ -298,19 +298,19 @@ static const struct {
     [HL_COMMAND] = {"command", "36"},
     [HL_VARIABLE] = {"variable", "33"},
     [HL_KEYWORD] = {"keyword", "1;35"},
-    [HL_ALIAS] = {"alias", "1;36"},
-    [HL_FUNCTION] = {"function", "96"},
+    [HL_ALIAS] = {"alias", "96"},
+    [HL_FUNCTION] = {"function", "95"},
     [HL_BUILTIN] = {"builtin", "1;36"},
     [HL_EXTERNAL] = {"external", "36"},
     [HL_MISSING] = {"missing", "31"},
     [HL_PATH] = {"path", "4;32"},
     [HL_MISSING_PATH] = {"missing-path", "4;31"},
     [HL_OPTION] = {"option", "34"},
-    [HL_EXPANSION] = {"expansion", "33"},
+    [HL_EXPANSION] = {"expansion", "93"},
     [HL_SUBSTITUTION] = {"substitution", "35"},
-    [HL_REDIRECTION] = {"redirection", "33"},
+    [HL_REDIRECTION] = {"redirection", "94"},
     [HL_BRACKET] = {"bracket", "1;33"},
-    [HL_GIT] = {"git", "1;36"},
+    [HL_GIT] = {"git", "1;34"},
     [HL_SYNTAX_ERROR] = {"syntax-error", "1;31"},
 };
 static char highlight_overrides[HL_COLOR_COUNT][24];
@@ -684,7 +684,9 @@ static bool draw_ghost(const char *suffix, int available)
     bool ellipsis = size < length && available > 0 && binit_cells("\xe2\x80\xa6", 3) == 1;
     if (ellipsis) size = binit_fit(suffix, length, available - 1, &used);
     if (!size && !ellipsis) return false;
-    fprintf(rl_outstream, "%s%.*s%s\033[0m", suggestion_style, (int)size, suffix, ellipsis ? "\xe2\x80\xa6" : "");
+    /* NO_COLOR removes colour only: the ghost stays dim so it never reads as typed text. */
+    fprintf(rl_outstream, "%s%.*s%s\033[0m", panel_color() ? suggestion_style : "\033[2m", (int)size, suffix,
+            ellipsis ? "\xe2\x80\xa6" : "");
     return true;
 }
 

@@ -28,6 +28,10 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Changed
 
+- Showed per-plugin fetch progress with a braille spinner, block bar,
+  percentage, transfer size and resolved pin during `binit sync`,
+  `binit update` and `binit update --check`, and switched installer
+  progress to the same braille spinner.
 - Grouped the command guide by workflow and added terminal progress to
   install and uninstall.
 - Made bare `binit update` refresh declared local plugins along with Git pins.

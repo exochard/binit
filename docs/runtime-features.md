@@ -52,6 +52,16 @@ Use `binit plugins --session` to compare live plugin state and load rules
 with the catalog selected for the next shell. Add `--json` to get both
 generation IDs and each plugin's current and next state as JSON.
 
+When `binit sync`, `binit update`, or `binit update --check` fetches Git
+sources in an interactive terminal, slower runs display one live row per
+repository on standard error with a braille spinner, a 24-cell progress
+bar, percentage, received size, and the resolved 7-character commit pin
+(or an error reason on failure). Drawing pauses and clears while a
+foreground SSH fetch holds the terminal, drops the bar below 60 columns,
+and summarizes queued sources on short terminals. Set `BINIT_PROGRESS=0`
+to disable progress output or `NO_COLOR=1` to keep the layout without
+color; pipes, files, and `TERM=dumb` remain unchanged.
+
 Set `BINIT_LOGS=1` before `binit init` to keep the last 256 lifecycle events
 in the current shell. `binit profile --timeline` and `binit logs` show the
 same timeline. `binit logs --json` also gives the dropped event count.

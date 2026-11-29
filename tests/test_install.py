@@ -91,7 +91,7 @@ class InstallerTests(unittest.TestCase):
                                env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(shell.returncode, 0, shell.stderr)
         self.assertIn('function\n', shell.stdout, shell.stderr)
-        self.assertIn('PLUGIN', shell.stdout)
+        self.assertIn('shell profile', shell.stdout)
         state = home / '.local/share/binit'
         self.assertIn(f'state={state}', shell.stdout)
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)

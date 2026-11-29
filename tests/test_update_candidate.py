@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import pty
+import re
 import select
 import shlex
 from pathlib import Path
@@ -158,7 +159,7 @@ class UpdateCandidateTests(unittest.TestCase):
         self.assertIn('unchanged', self.binit('update', '--stage', 'tool', str(source)).stdout)
         self.assertNotEqual(self.binit('update', '--stage', 'tool', str(self.root / 'missing'),
                                        check=False).returncode, 0)
-        self.assertIn('no generation changes', self.binit('update', '--stage', 'tool').stdout)
+        self.assertIn('no changes to stage', self.binit('update', '--stage', 'tool').stdout)
         self.assertEqual(json.loads(self.binit('candidate', 'status', '--json').stdout), checked)
         self.assert_selected_generation_usable(self.first)
         self.binit('candidate', 'select')
@@ -184,10 +185,11 @@ class UpdateCandidateTests(unittest.TestCase):
                     env={**self.environment, 'BINIT_PROGRESS': enabled}, cwd=self.root, timeout=10)
                 output = os.read(master, 4096)
                 self.assertEqual(result.returncode, 0, output)
-                self.assertIn(b'checks     passed', output)
+                plain = re.sub(rb'\x1b\[[0-9;]*m', b'', output)
+                self.assertIn(b'checks  passed', plain)
                 self.assertEqual(b'Running candidate checks' in output, enabled == '1')
                 if enabled == '1':
-                    self.assertRegex(output, rb'Running candidate checks  sample 1/1\r\x1b\[2Kcandidate ')
+                    self.assertRegex(plain, rb'Running candidate checks  sample 1/1\r\x1b\[2K.*checks  passed')
             finally:
                 os.close(slave)
                 os.close(master)
@@ -202,8 +204,8 @@ class UpdateCandidateTests(unittest.TestCase):
         self.assertEqual(by_id[report['generation']]['candidate_state'], 'prepared')
         text = self.binit('candidate', 'diff', '--files').stdout
         self.assertIn('file plugins/tool/init.bash', text)
-        self.assertIn(hashlib.sha256(BASE.encode()).hexdigest(), text)
-        self.assertIn(hashlib.sha256((BASE + 'tool_version() { echo 2; }\n').encode()).hexdigest(), text)
+        self.assertIn(hashlib.sha256(BASE.encode()).hexdigest()[:7], text)
+        self.assertIn(hashlib.sha256((BASE + 'tool_version() { echo 2; }\n').encode()).hexdigest()[:7], text)
         self.assertEqual(self.current(), self.first)
 
     def test_single_restore_keeps_newer_plugins_without_reading_sources(self):

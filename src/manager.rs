@@ -332,9 +332,12 @@ fn require_catalog(entry: &Installed) -> Result<()> {
     .into())
 }
 
-/// One line per change: what happened, in which generation, and that new shells use it.
+/// One line per change: outcome first, then the short snapshot prefix.
 fn announce(change: &str, generation: &str) {
-    println!("{change} in {}; new shells use it", &generation[..12]);
+    println!(
+        "{}",
+        terminal_ui::ready_line(change, generation, terminal_ui::stdout_color())
+    );
 }
 
 pub(super) fn add(state: &Path, path: &Path, enabled: bool) -> Result<()> {
@@ -658,8 +661,15 @@ fn update_lines(
         let entry = plan.catalog[position].clone();
         let id = entry.plugin.id.clone();
         if entry.asset.is_some() {
+            let color = terminal_ui::stdout_color();
             say(format!(
-                "{id}  pinned by sha256; edit the source line and run binit sync"
+                "{} {:<20}  {}",
+                terminal_ui::dim(terminal_ui::DOT, color),
+                id,
+                terminal_ui::dim(
+                    "pinned by digest; edit the source line and run binit sync",
+                    color
+                )
             ));
             continue;
         }
@@ -682,27 +692,65 @@ fn update_lines(
             if check || ids.is_empty() {
                 let keys = package::line_keys(&entry.declaration).map_err(wrap)?;
                 let has_hook = |event| keys.get(event).is_some_and(|script| !script.is_empty());
+                let color = terminal_ui::stdout_color();
                 if has_hook("atclone") && !has_hook("atpull") {
                     say(format!(
-                        "{id}  kept prepared snapshot (atclone without atpull)"
+                        "{} {:<20}  {}",
+                        terminal_ui::dim(terminal_ui::DOT, color),
+                        id,
+                        terminal_ui::dim("kept prepared snapshot (atclone without atpull)", color)
                     ));
                     continue;
                 }
                 if check {
-                    say(format!("{id}  local source (refreshed by binit update)"));
+                    say(format!(
+                        "{} {:<20}  {}",
+                        terminal_ui::dim(terminal_ui::DOT, color),
+                        id,
+                        terminal_ui::dim("local source (refreshed by binit update)", color)
+                    ));
                     continue;
                 }
             }
             let (item, files) =
                 line_package(state, &entry.declaration, Some("atpull")).map_err(wrap)?;
             unchanged_id(&item)?;
-            say(format!("{id}  re-snapshotted"));
+            let prefix = format!("plugins/{id}/");
+            let unchanged = item == entry
+                && plan
+                    .packages
+                    .range(prefix.clone()..)
+                    .take_while(|(name, _)| name.starts_with(&prefix))
+                    .eq(&files);
+            let color = terminal_ui::stdout_color();
+            if unchanged {
+                say(format!(
+                    "{} {:<20}  {}",
+                    terminal_ui::ok(terminal_ui::OK, color),
+                    id,
+                    terminal_ui::dim("unchanged", color)
+                ));
+            } else {
+                say(format!(
+                    "{} {:<20}  {}",
+                    terminal_ui::highlight(terminal_ui::CHANGED, color),
+                    id,
+                    terminal_ui::highlight("refreshed", color)
+                ));
+            }
             changes.push((position, item, files));
             continue;
         };
         if origin.ver.as_deref().is_some_and(git::valid_commit) {
+            let color = terminal_ui::stdout_color();
             say(format!(
-                "{id}  pinned to commit; to track a branch again, remove ver= or set ver=BRANCH, then run binit sync"
+                "{} {:<20}  {}",
+                terminal_ui::dim(terminal_ui::DOT, color),
+                id,
+                terminal_ui::dim(
+                    "pinned to commit; set ver=BRANCH and run binit sync to track a branch",
+                    color
+                )
             ));
             continue;
         }
@@ -714,20 +762,41 @@ fn update_lines(
             .get(&git::normalize(&remote.url))
             .ok_or("missing prepared mirror")?;
         let commit = git::pin(mirror, &remote.url, origin.ver.as_deref(), true).map_err(wrap)?;
+        let color = terminal_ui::stdout_color();
         if commit == origin.commit {
-            say(format!("{id}  up to date"));
+            say(format!(
+                "{} {:<20}  {}  {}",
+                terminal_ui::ok(terminal_ui::OK, color),
+                id,
+                terminal_ui::accent(terminal_ui::short_id(&commit), color),
+                terminal_ui::dim("up to date", color)
+            ));
             continue;
         }
-        let moved = format!("{id}  {} -> {}", &origin.commit[..12], &commit[..12]);
+        let moved = format!(
+            "{} {:<20}  {} -> {}",
+            terminal_ui::highlight(terminal_ui::CHANGED, color),
+            id,
+            terminal_ui::dim(terminal_ui::short_id(&origin.commit), color),
+            terminal_ui::accent(terminal_ui::short_id(&commit), color)
+        );
         if check {
             let (count, log) = git::changes(mirror, &origin.commit, &commit);
             match count {
-                Some(1) => println!("{moved}  (1 commit)"),
-                Some(count) => println!("{moved}  ({count} commits)"),
+                Some(count) => println!(
+                    "{moved}  {}",
+                    terminal_ui::dim(
+                        &format!(
+                            "({})",
+                            terminal_ui::plural(count as usize, "commit", "commits")
+                        ),
+                        color
+                    )
+                ),
                 None => println!("{moved}"),
             }
             for line in log {
-                println!("{line}");
+                println!("  {}", terminal_ui::dim(&line, color));
             }
         } else {
             let (item, files) = git_package(
@@ -761,7 +830,10 @@ fn update_lines(
         println!("{line}");
     }
     if let Some(generation) = generation {
-        println!("applied {}; new shells use it", &generation[..12]);
+        println!(
+            "{}",
+            terminal_ui::ready_line("updated", &generation, terminal_ui::stdout_color())
+        );
     }
     Ok(())
 }
@@ -778,7 +850,10 @@ fn finish_update(state: &Path, plan: Plan, mode: UpdateMode) -> Result<Option<St
 fn stage_plan(state: &Path, plan: Plan, base: Option<String>) -> Result<()> {
     let generation = install_generation(plan.catalog, plan.packages, state)?;
     if base.as_deref() == Some(generation.as_str()) {
-        println!("no generation changes to stage");
+        println!(
+            "{}",
+            terminal_ui::dim("no changes to stage", terminal_ui::stdout_color())
+        );
     } else {
         candidate::save_prepared(state, generation, base, None)?;
     }
@@ -839,7 +914,16 @@ pub(super) fn stage_restore(state: &Path, id: &str, from: Option<&str>) -> Resul
     }
     plan.replace(position, item, files);
     stage_plan(state, plan, Some(base))?;
-    println!("snapshot   {id} from {source}");
+    let color = terminal_ui::stdout_color();
+    println!(
+        "{}",
+        terminal_ui::kv(
+            "restored",
+            &format!("{id} from {}", terminal_ui::short_id(&source)),
+            8,
+            color
+        )
+    );
     Ok(())
 }
 
@@ -873,17 +957,42 @@ fn update_catalog(
 
 pub(super) fn list(state: &Path) -> Result<()> {
     let plan = current(state)?;
+    let color = terminal_ui::stdout_color();
     if plan.catalog.is_empty() {
-        println!("no plugins");
+        println!("{}", terminal_ui::dim("no plugins", color));
         return Ok(());
     }
-    println!("{:<20} {:<12} LOAD", "PLUGIN", "NEXT_SHELL");
+    println!(
+        "{}",
+        terminal_ui::heading(
+            "plugins",
+            &terminal_ui::plural(plan.catalog.len(), "plugin", "plugins"),
+            color
+        )
+    );
+    println!(
+        "{}",
+        terminal_ui::dim(
+            &format!("  {:<20}  {:<10}  trigger", "plugin", "next shell"),
+            color
+        )
+    );
     for entry in plan.catalog {
+        let (mark, status) = if entry.enabled {
+            (
+                terminal_ui::ok(terminal_ui::OK, color),
+                terminal_ui::ok(&format!("{:<10}", "enabled"), color),
+            )
+        } else {
+            (
+                terminal_ui::dim(terminal_ui::DOT, color),
+                terminal_ui::dim(&format!("{:<10}", "disabled"), color),
+            )
+        };
         println!(
-            "{:<20} {:<12} {}",
+            "{mark} {:<20}  {status}  {}",
             entry.plugin.id,
-            if entry.enabled { "enabled" } else { "disabled" },
-            entry.plugin.load
+            terminal_ui::dim(terminal_ui::load_label(&entry.plugin.load), color)
         );
     }
     Ok(())
@@ -940,19 +1049,61 @@ pub(super) fn inspect(state: &Path, id: &str) -> Result<()> {
         .files
         .get(&file)
         .ok_or("plugin entry is missing from the lock")?;
+    let color = terminal_ui::stdout_color();
+    let state_word = if entry.enabled {
+        terminal_ui::ok("enabled", color)
+    } else {
+        terminal_ui::dim("disabled", color)
+    };
     println!(
-        "plugin        {id}\nnext shell    {}\nload          {}\ncommands      {}\nrequires      {}\ndepends       {}\nsource        {}\nentry sha256  {digest}",
-        if entry.enabled { "enabled" } else { "disabled" },
-        entry.plugin.load,
-        entry.plugin.commands.join(", "),
-        entry.plugin.requires.join(", "),
-        entry.plugin.depends.join(", "),
-        match (&entry.origin, entry.source.as_deref()) {
-            (Some(origin), _) => origin.url.clone(),
-            (None, Some(path)) => crate::releases::plain_text(&path.to_string_lossy()),
-            (None, None) => "legacy snapshot".to_owned(),
-        }
+        "{}  {} {} {}",
+        terminal_ui::bold(id, color),
+        state_word,
+        terminal_ui::dim(terminal_ui::DOT, color),
+        terminal_ui::dim(terminal_ui::load_label(&entry.plugin.load), color)
     );
+    let source = match (&entry.origin, entry.source.as_deref()) {
+        (Some(origin), _) => origin.url.clone(),
+        (None, Some(path)) => crate::releases::plain_text(&path.to_string_lossy()),
+        (None, None) => "local snapshot".to_owned(),
+    };
+    println!("{}", terminal_ui::kv("source", &source, 8, color));
+    println!(
+        "{}",
+        terminal_ui::kv(
+            "entry",
+            &format!(
+                "{}  {}",
+                entry.plugin.entry,
+                terminal_ui::dim(terminal_ui::short_id(digest), color)
+            ),
+            8,
+            color
+        )
+    );
+    if !entry.plugin.commands.is_empty() {
+        println!(
+            "{}",
+            terminal_ui::kv("commands", &entry.plugin.commands.join(", "), 8, color)
+        );
+    }
+    if !entry.plugin.requires.is_empty() {
+        println!(
+            "{}",
+            terminal_ui::kv(
+                "requires",
+                &terminal_ui::accent(&entry.plugin.requires.join(", "), color),
+                8,
+                color
+            )
+        );
+    }
+    if !entry.plugin.depends.is_empty() {
+        println!(
+            "{}",
+            terminal_ui::kv("depends", &entry.plugin.depends.join(", "), 8, color)
+        );
+    }
     if !entry.plugin.bin.is_empty() {
         let programs = entry
             .plugin
@@ -967,23 +1118,51 @@ pub(super) fn inspect(state: &Path, id: &str) -> Result<()> {
             })
             .collect::<Vec<_>>();
         println!(
-            "programs      {}{}",
-            programs.join(", "),
-            if entry.enabled { "" } else { " (disabled)" }
+            "{}",
+            terminal_ui::kv(
+                "programs",
+                &format!(
+                    "{}{}",
+                    programs.join(", "),
+                    if entry.enabled { "" } else { " (disabled)" }
+                ),
+                8,
+                color
+            )
         );
     }
     if let Some(origin) = &entry.origin {
         println!(
-            "ver           {}\ncommit        {}",
-            crate::releases::plain_text(origin.ver.as_deref().unwrap_or("default branch")),
-            origin.commit
+            "{}",
+            terminal_ui::kv(
+                "branch",
+                &crate::releases::plain_text(origin.ver.as_deref().unwrap_or("default")),
+                8,
+                color
+            )
+        );
+        println!(
+            "{}",
+            terminal_ui::kv(
+                "pin",
+                &terminal_ui::accent(terminal_ui::short_id(&origin.commit), color),
+                8,
+                color
+            )
         );
     }
     if let Some(asset) = &entry.asset {
+        println!("{}", terminal_ui::kv("remote", &asset.url, 8, color));
         println!(
-            "remote        {}\nsha256        {}\nformat        {}",
-            asset.url, asset.sha256, asset.format
+            "{}",
+            terminal_ui::kv(
+                "digest",
+                &terminal_ui::accent(terminal_ui::short_id(&asset.sha256), color),
+                8,
+                color
+            )
         );
+        println!("{}", terminal_ui::kv("format", &asset.format, 8, color));
     }
     Ok(())
 }
@@ -1062,7 +1241,10 @@ pub(super) fn apply(state: &Path) -> Result<()> {
     let _guard = MutationGuard::acquire(state)?;
     let plan = current(state)?;
     let generation = publish(plan.catalog, plan.packages, state)?;
-    println!("applied {generation}; new shells use it");
+    println!(
+        "{}",
+        terminal_ui::ready_line("applied", &generation, terminal_ui::stdout_color())
+    );
     Ok(())
 }
 
@@ -1351,10 +1533,15 @@ pub(super) fn sync_with_jobs(
         return Ok(());
     }
     println!(
-        "synced {} plugin line{} into {}; new shells use it",
-        lines.len(),
-        if lines.len() == 1 { "" } else { "s" },
-        &generation[..12]
+        "{}",
+        terminal_ui::ready_line(
+            &format!(
+                "synced {}",
+                terminal_ui::plural(lines.len(), "plugin", "plugins")
+            ),
+            &generation,
+            terminal_ui::stdout_color()
+        )
     );
     Ok(())
 }

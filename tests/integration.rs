@@ -994,7 +994,7 @@ fn plugin_add_update_and_inspect_use_reviewed_snapshots() {
     success(f.cli(&["add", source.to_str().unwrap()]));
     assert!(success(f.cli(&["plugins"])).contains("custom"));
     let info = success(f.cli(&["inspect", "custom"]));
-    assert!(info.contains("entry sha256  "));
+    assert!(info.contains("entry     plugin.bash  "));
     assert!(info.contains(source.to_str().unwrap()));
     f.write("custom/plugin.bash", "BINIT_CUSTOM=two\n");
     assert_eq!(
@@ -1064,7 +1064,7 @@ fn successful_changes_print_one_line_and_nothing_else() {
         let current = fs::read_to_string(f.state().join("current")).unwrap();
         assert_eq!(
             stdout(&output),
-            format!("{change} in {}; new shells use it\n", &current.trim()[..12]),
+            format!("✓ {change}  snapshot {}\n", &current.trim()[..7]),
             "{arguments:?}"
         );
     }
@@ -1979,7 +1979,7 @@ fn releases_expose_large_programs_and_keep_apply_and_removal_transactional() {
     success(h.shell_env(&line, "binit sync\n", &envs));
     assert_eq!(fs::read_to_string(&calls).unwrap(), "x");
     let info = success(h.binit(&["inspect", "tool"]));
-    assert!(info.contains(&fixture_digest(&bytes)) && info.contains("format        raw"));
+    assert!(info.contains(&fixture_digest(&bytes)[..7]) && info.contains("format    raw"));
     success(h.shell_env("", "binit sync\n", &envs));
     assert!(
         stdout(&h.shell_env("", "command -v downloaded-tool || echo absent\n", &envs))
@@ -2042,7 +2042,8 @@ fn clone_and_pull_hooks_prepare_isolated_local_sources_once() {
     assert!(stdout(&h.shell(&line, "echo generated:$GENERATED\n")).contains("generated:clone"));
     success(h.shell(&line, "binit sync\n"));
     let original = h.current();
-    assert!(success(h.binit(&["update", "--check"])).contains("generated  local source"));
+    let check_out = success(h.binit(&["update", "--check"]));
+    assert!(check_out.contains("generated") && check_out.contains("local source"));
     assert_eq!(h.current(), original);
     success(h.binit(&["update"]));
     assert!(stdout(&h.shell(&line, "echo generated:$GENERATED\n")).contains("generated:pull"));
@@ -2429,11 +2430,11 @@ fn lines_wait_for_sync_then_load_in_the_next_shell() {
     let synced = h.shell(&lines, "binit sync\n");
     let text = stdout(&synced);
     assert!(
-        text.contains("synced 3 plugin lines"),
+        text.contains("synced 3 plugins  snapshot "),
         "{text}{}",
         stderr(&synced)
     );
-    assert!(text.contains("; new shells use it"), "{text}");
+    assert!(text.contains("✓ synced 3 plugins"), "{text}");
     // The file was just written from this shell, so it need not be rewritten.
     fs::remove_file(h.declared()).unwrap();
 
@@ -2452,7 +2453,7 @@ fn lines_wait_for_sync_then_load_in_the_next_shell() {
     for (id, state) in [("hello", "loaded"), ("thing", "loaded"), ("tool", "loaded")] {
         assert!(
             text.lines()
-                .any(|l| l.split_whitespace().take(2).eq([id, state])),
+                .any(|l| l.split_whitespace().skip(1).take(2).eq([id, state])),
             "{id}: {text}"
         );
     }
@@ -2521,7 +2522,12 @@ fn removed_lines_become_undeclared_and_dependants_unavailable() {
         "{}",
         stderr(&output)
     );
-    let row = |id: &str| text.lines().find(|l| l.starts_with(id)).unwrap().to_owned();
+    let row = |id: &str| {
+        text.lines()
+            .find(|l| l.split_whitespace().nth(1) == Some(id))
+            .unwrap()
+            .to_owned()
+    };
     assert!(row("base").contains("undeclared"), "{text}");
     assert!(
         row("child").contains("unavailable")
@@ -2550,7 +2556,10 @@ fn a_dependency_must_be_declared_before_its_dependant() {
     let reversed = format!("binit plugin {child} depends=base\nbinit plugin {base}\n");
     let output = h.shell(&reversed, "binit profile\n");
     let text = stdout(&output);
-    let child_row = text.lines().find(|l| l.starts_with("child")).unwrap();
+    let child_row = text
+        .lines()
+        .find(|l| l.split_whitespace().nth(1) == Some("child"))
+        .unwrap();
     assert!(child_row.contains("unavailable"), "{text}");
 }
 
@@ -2641,7 +2650,7 @@ fn a_directory_with_plugin_toml_and_no_keys_uses_its_manifest() {
     let lines = format!("binit plugin {dir}\n");
     let synced = h.shell(&lines, "binit sync\n");
     assert!(
-        stdout(&synced).contains("synced 1 plugin line"),
+        stdout(&synced).contains("synced 1 plugin  snapshot "),
         "{}",
         stderr(&synced)
     );
@@ -2697,7 +2706,7 @@ fn staged_sync_reviews_new_declarations_before_selecting_them() {
     let staged = success(h.shell(&old_lines, &format!(
         "{staged_line}binit sync --jobs 1 --stage || exit\nprintf 'live:%s\\n' \"${{BINIT_STAGED-absent}}\"\n"
     )));
-    assert!(staged.contains("state      prepared"), "{staged}");
+    assert!(staged.contains("prepared"), "{staged}");
     assert!(staged.contains("live:absent"), "{staged}");
     assert_eq!(h.current(), selected);
     assert_eq!(fs::read(h.declared()).unwrap(), declared);
@@ -2738,7 +2747,7 @@ fn staged_sync_reviews_new_declarations_before_selecting_them() {
         &old_lines,
         &format!("{staged_line}binit sync --stage --jobs 1\n"),
     ));
-    assert!(restaged.contains("state      unchanged"), "{restaged}");
+    assert!(restaged.contains("unchanged"), "{restaged}");
     assert_eq!(
         success(h.binit(&["candidate", "status", "--json"])),
         checked
@@ -2864,7 +2873,7 @@ fn paths_with_spaces_quotes_brackets_and_newlines_survive_sync() {
     let lines = format!("binit plugin {} id=weird\n", sh_quote(&dir));
     let output = h.shell(&lines, "binit sync\n");
     assert!(
-        stdout(&output).contains("synced 1 plugin line"),
+        stdout(&output).contains("synced 1 plugin  snapshot "),
         "{}",
         stderr(&output)
     );
@@ -3019,7 +3028,7 @@ fn a_sync_that_changes_nothing_is_silent() {
     let lines = format!("binit plugin {}\n", repo.url());
     let first = h.shell(&lines, "binit sync\n");
     assert!(
-        stdout(&first).contains("synced 1 plugin line into "),
+        stdout(&first).contains("synced 1 plugin  snapshot "),
         "{}",
         stderr(&first)
     );
@@ -3037,17 +3046,20 @@ fn first_sync_pins_the_default_branch_and_the_shell_loads_the_snapshot() {
     let output = h.shell(&lines, "binit sync\n");
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stdout(&output).contains("synced 1 plugin line"),
+        stdout(&output).contains("synced 1 plugin  snapshot "),
         "{}",
         stderr(&output)
     );
     let info = success(h.binit(&["inspect", "plug"]));
     assert!(
-        info.contains(&format!("source        {}", repo.url())),
+        info.contains(&format!("source    {}", repo.url())),
         "{info}"
     );
-    assert!(info.contains("ver           default branch"), "{info}");
-    assert!(info.contains(&format!("commit        {first}")), "{info}");
+    assert!(info.contains("branch    default"), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &first[..7])),
+        "{info}"
+    );
     let mirrors: Vec<_> = fs::read_dir(h.f.state().join("sources"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -3079,11 +3091,8 @@ fn sync_keeps_pins_while_update_check_previews_and_update_applies() {
     assert_eq!(h.current(), pinned);
     let preview = success(h.binit(&["update", "--check"]));
     assert!(
-        preview.contains(&format!(
-            "plug  {} -> {}  (2 commits)",
-            &first[..12],
-            &third[..12]
-        )),
+        preview.contains(&format!("{} -> {}  (2 commits)", &first[..7], &third[..7]))
+            && preview.contains("plug"),
         "{preview}"
     );
     assert!(
@@ -3095,14 +3104,20 @@ fn sync_keeps_pins_while_update_check_previews_and_update_applies() {
     let output = h.shell(&lines, "echo \"v:$BINIT_GIT_V\"\n");
     assert!(stdout(&output).contains("v:1"));
     let applied = success(h.binit(&["update", "plug"]));
-    assert!(applied.contains("plug  "), "{applied}");
+    assert!(applied.contains("plug"), "{applied}");
     assert_ne!(h.current(), pinned);
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {third}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &third[..7])),
+        "{info}"
+    );
     let output = h.shell(&lines, "echo \"v:$BINIT_GIT_V\"\n");
     assert!(stdout(&output).contains("v:3"), "{}", stderr(&output));
     let again = success(h.binit(&["update", "--check", "plug"]));
-    assert!(again.contains("plug  up to date"), "{again}");
+    assert!(
+        again.contains("plug") && again.contains("up to date"),
+        "{again}"
+    );
     let current = h.current();
     success(h.binit(&["update"]));
     assert_eq!(h.current(), current);
@@ -3123,9 +3138,12 @@ fn ver_selects_a_tag_and_a_full_commit_never_moves() {
     success(h.shell(&lines, "binit sync\n"));
     for id in ["tagged", "exact"] {
         let info = success(h.binit(&["inspect", id]));
-        assert!(info.contains(&format!("commit        {first}")), "{info}");
+        assert!(
+            info.contains(&format!("pin       {}", &first[..7])),
+            "{info}"
+        );
     }
-    assert!(success(h.binit(&["inspect", "tagged"])).contains("ver           v1"));
+    assert!(success(h.binit(&["inspect", "tagged"])).contains("branch    v1"));
     // A pinned commit needs no remote.
     git_in(&repo.dir, &["tag", "-f", "v1"]);
     let moved = repo.commit("init.bash", "BINIT_GIT_V=3\n", "third");
@@ -3134,18 +3152,27 @@ fn ver_selects_a_tag_and_a_full_commit_never_moves() {
     fs::rename(&repo.dir, &hidden).unwrap();
     let output = h.binit(&["update", "--check", "exact"]);
     assert!(
-        stdout(&output).contains("exact  pinned to commit"),
+        stdout(&output).contains("exact") && stdout(&output).contains("pinned to commit"),
         "{}",
         stderr(&output)
     );
     fs::rename(&hidden, &repo.dir).unwrap();
     let output = success(h.binit(&["update"]));
-    assert!(output.contains("exact  pinned to commit"), "{output}");
-    assert!(output.contains("tagged  "), "{output}");
+    assert!(
+        output.contains("exact") && output.contains("pinned to commit"),
+        "{output}"
+    );
+    assert!(output.contains("tagged"), "{output}");
     let info = success(h.binit(&["inspect", "tagged"]));
-    assert!(info.contains(&format!("commit        {moved}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &moved[..7])),
+        "{info}"
+    );
     let info = success(h.binit(&["inspect", "exact"]));
-    assert!(info.contains(&format!("commit        {first}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &first[..7])),
+        "{info}"
+    );
 }
 
 #[test]
@@ -3238,7 +3265,10 @@ fn update_resnapshots_a_local_line_plugin() {
     let output = h.shell(&lines, "echo \"l:$BINIT_LOCAL\"\n");
     assert!(stdout(&output).contains("l:1"));
     let output = success(h.binit(&["update", "loc"]));
-    assert!(output.contains("loc  re-snapshotted"), "{output}");
+    assert!(
+        output.contains("loc") && output.contains("refreshed"),
+        "{output}"
+    );
     let output = h.shell(&lines, "echo \"l:$BINIT_LOCAL\"\n");
     assert!(stdout(&output).contains("l:2"), "{}", stderr(&output));
 }
@@ -3266,15 +3296,24 @@ fn update_without_ids_refreshes_local_lines_and_preserves_rollback() {
         vec!["update", "--check", "first"],
     ] {
         let report = success(h.binit(&args));
-        assert!(report.contains("first  local source"), "{report}");
+        assert!(
+            report.contains("first") && report.contains("local source"),
+            "{report}"
+        );
         assert_eq!(h.current(), original);
     }
 
     let report = success(h.shell(&lines, "binit update\n"));
-    assert!(report.contains("first  re-snapshotted"), "{report}");
-    assert!(report.contains("second  re-snapshotted"), "{report}");
     assert!(
-        report.contains("generated  kept prepared snapshot"),
+        report.contains("first") && report.contains("refreshed"),
+        "{report}"
+    );
+    assert!(
+        report.contains("second") && report.contains("refreshed"),
+        "{report}"
+    );
+    assert!(
+        report.contains("generated") && report.contains("kept prepared snapshot"),
         "{report}"
     );
     assert_ne!(h.current(), original);
@@ -3426,7 +3465,7 @@ fn stage_updates_preserve_current_snapshots_until_selection() {
         diff.contains("~ remote\n") && diff.contains("~ local\n"),
         "{diff}"
     );
-    assert!(diff.contains("revision:"), "{diff}");
+    assert!(diff.contains("revision  "), "{diff}");
     assert_eq!(h.current(), original);
     assert!(
         success(h.shell(&lines, "printf 'values:%s:%s\n' \"$REMOTE\" \"$LOCAL\"\n"))
@@ -3448,7 +3487,10 @@ fn single_restore_uses_the_saved_git_pin_and_rejects_changed_declarations() {
     fs::rename(&repo.dir, repo.dir.with_extension("offline")).unwrap();
     success(h.binit(&["candidate", "restore", "remote"]));
     let diff = success(h.binit(&["candidate", "diff"]));
-    assert!(diff.contains("revision:") && diff.contains(&pin), "{diff}");
+    assert!(
+        diff.contains("revision  ") && diff.contains(&pin[..7]),
+        "{diff}"
+    );
     assert_eq!(h.current(), current);
     assert_eq!(
         fs::read_to_string(h.f.state().join("previous")).unwrap(),
@@ -3629,8 +3671,11 @@ fn editing_other_keys_of_a_synced_line_keeps_its_commit() {
     let edited = format!("binit plugin {} load=prompt\n", repo.url());
     success(h.shell(&edited, "binit sync\n"));
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {first}")), "{info}");
-    assert!(info.contains("load          prompt"), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &first[..7])),
+        "{info}"
+    );
+    assert!(info.contains("first prompt"), "{info}");
     // The mirror may even be gone; the pin is kept and re-snapshotted.
     for entry in fs::read_dir(h.f.state().join("sources")).unwrap() {
         fs::remove_dir_all(entry.unwrap().path()).unwrap();
@@ -3638,7 +3683,10 @@ fn editing_other_keys_of_a_synced_line_keeps_its_commit() {
     let again = format!("binit plugin {} load=startup\n", repo.url());
     success(h.shell(&again, "binit sync\n"));
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {first}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &first[..7])),
+        "{info}"
+    );
 }
 
 #[test]
@@ -3672,7 +3720,10 @@ fn a_full_commit_line_updates_without_the_remote() {
     fs::remove_dir_all(&repo.dir).unwrap();
     for args in [&["update"][..], &["update", "plug"], &["update", "--check"]] {
         let output = success(h.binit(args));
-        assert!(output.contains("plug  pinned to commit"), "{output}");
+        assert!(
+            output.contains("plug") && output.contains("pinned to commit"),
+            "{output}"
+        );
     }
     assert_eq!(h.current(), before);
 }
@@ -3931,7 +3982,10 @@ fn a_dangling_remote_head_only_breaks_lines_without_ver() {
     success(h.shell(&lines, "binit sync\n"));
     let first = git_in(&repo.dir, &["rev-parse", "v1^{commit}"]);
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {first}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &first[..7])),
+        "{info}"
+    );
     let next = git_in(
         &repo.dir,
         &["commit-tree", "main^{tree}", "-p", "main", "-m", "next"],
@@ -3940,7 +3994,10 @@ fn a_dangling_remote_head_only_breaks_lines_without_ver() {
     git_in(&repo.dir, &["tag", "-f", "v1", &next]);
     success(h.binit(&["update", "plug"]));
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {next}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &next[..7])),
+        "{info}"
+    );
     let before = h.current();
     declare_lines(&h, &[&[&repo.url()]]);
     failure(
@@ -3968,8 +4025,8 @@ fn a_new_id_resolves_fresh_and_never_borrows_a_pin_from_the_same_repository() {
     success(h.shell(&(line("c") + &line("b")), "binit sync\n"));
     let c = success(h.binit(&["inspect", "c"]));
     let b = success(h.binit(&["inspect", "b"]));
-    assert!(c.contains(&format!("commit        {third}")), "{c}");
-    assert!(b.contains(&format!("commit        {first}")), "{b}");
+    assert!(c.contains(&format!("pin       {}", &third[..7])), "{c}");
+    assert!(b.contains(&format!("pin       {}", &first[..7])), "{b}");
     assert_ne!(second, third);
 }
 
@@ -3984,20 +4041,32 @@ fn only_a_different_ver_or_id_resolves_again_while_other_keys_keep_the_pin() {
     // Other keys change freely and keep the pin.
     success(h.shell(&line(&format!(" ver={first} load=prompt")), "binit sync\n"));
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {first}")), "{info}");
-    assert!(info.contains("load          prompt"), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &first[..7])),
+        "{info}"
+    );
+    assert!(info.contains("first prompt"), "{info}");
     // Removing ver= is a different ver: the current commit is resolved.
     success(h.shell(&line(""), "binit sync\n"));
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {second}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &second[..7])),
+        "{info}"
+    );
     // A branch pin stays while an unrelated key changes.
     let third = repo.commit("init.bash", "BINIT_GIT_V=3\n", "third");
     success(h.shell(&line(" load=startup"), "binit sync\n"));
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {second}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &second[..7])),
+        "{info}"
+    );
     success(h.binit(&["update", "plug"]));
     let info = success(h.binit(&["inspect", "plug"]));
-    assert!(info.contains(&format!("commit        {third}")), "{info}");
+    assert!(
+        info.contains(&format!("pin       {}", &third[..7])),
+        "{info}"
+    );
 }
 
 #[test]
@@ -4013,7 +4082,7 @@ fn spelling_the_same_source_differently_keeps_the_pin_without_the_remote() {
         success(h.shell(&line(&respelled), "binit sync\n"));
         let info = success(h.binit(&["inspect", "plug"]));
         assert!(
-            info.contains(&format!("commit        {first}")),
+            info.contains(&format!("pin       {}", &first[..7])),
             "{suffix} {info}"
         );
     }
@@ -4058,12 +4127,12 @@ fn wait_plugins_from_a_manifest_stay_pending_until_dispatched() {
         r#"
 source "$BINIT_TEST_INIT"
 [[ ${__binit_state[slow]} == pending && -z ${BINIT_SLOW-} && $__binit_wait_pending == 1 ]] || exit 2
-binit profile | awk '$1 == "slow" {print "before:" $2}'
+binit profile | awk '$2 == "slow" {print "before:" $3}'
 false
 __binit_wait_dispatch
 [[ $? == 0 ]] || exit 3
 [[ ${__binit_state[slow]} == loaded && $BINIT_SLOW == loaded && $__binit_wait_pending == 0 ]] || exit 4
-binit profile | awk '$1 == "slow" {print "after:" $2}'
+binit profile | awk '$2 == "slow" {print "after:" $3}'
 "#,
     ));
     assert!(text.contains("before:pending"), "{text}");
@@ -4080,7 +4149,7 @@ fn wait_lines_load_by_the_first_prompt_without_the_native_module() {
     );
     let sync = h.shell(&lines, "binit sync\n");
     assert!(
-        stdout(&sync).contains("synced 2 plugin lines"),
+        stdout(&sync).contains("synced 2 plugins  snapshot "),
         "{}{}",
         stdout(&sync),
         stderr(&sync)
@@ -4091,7 +4160,7 @@ fn wait_lines_load_by_the_first_prompt_without_the_native_module() {
     for id in ["one", "two"] {
         assert!(
             text.lines()
-                .any(|l| l.split_whitespace().take(2).eq([id, "loaded"])),
+                .any(|l| l.split_whitespace().skip(1).take(2).eq([id, "loaded"])),
             "{id}: {text}"
         );
     }
@@ -4155,7 +4224,7 @@ fn bin_lines_expose_commands_with_arguments_status_and_rename() {
     assert!(text.contains("no-other"), "{text}");
     let inspect = success(h.binit(&["inspect", "tools"]));
     assert!(
-        inspect.contains("programs      mytool (bin/mytool), renamed (other.sh)"),
+        inspect.contains("programs  mytool (bin/mytool), renamed (other.sh)"),
         "{inspect}"
     );
 }
@@ -4269,10 +4338,7 @@ fn disabling_a_catalog_plugin_removes_its_command() {
     let run = "ctool || echo no-ctool\n";
     assert!(stdout(&h.shell("", run)).contains("ctool-ran"));
     let inspect = success(h.binit(&["inspect", "cat"]));
-    assert!(
-        inspect.contains("programs      ctool (tool.sh)"),
-        "{inspect}"
-    );
+    assert!(inspect.contains("programs  ctool (tool.sh)"), "{inspect}");
     success(h.binit(&["disable", "cat"]));
     assert!(!generation_dir(&h).join("bin").exists());
     assert!(stdout(&h.shell("", run)).contains("no-ctool"));
@@ -4335,10 +4401,7 @@ fn review_output_prints_package_and_project_names_without_terminal_controls() {
     f.write("named/files/a\u{1b}]0;PWNED\u{7}x", "#!/bin/sh\n");
     success(f.cli(&["add", f.root().join("named").to_str().unwrap()]));
     let shown = success(f.cli(&["inspect", "named"]));
-    assert!(
-        shown.contains("programs      tool (a?]0;PWNED?x)"),
-        "{shown:?}"
-    );
+    assert!(shown.contains("programs  tool (a?]0;PWNED?x)"), "{shown:?}");
     // A hostile project directory name and a bidirectional override in the label print plainly.
     let directory = f.root().join("proj\u{1b}]0;T\u{7}dir");
     f.write(

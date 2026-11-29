@@ -302,7 +302,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertEqual(joined.count('Fetched 3 plugins'), 1, joined)
         for name, pin in (('alpha', pin_a[:7]), ('beta', pin_b[:7]), ('gamma', pin_c[:7])):
             self.assertRegex(joined, rf'✓ {name}\s+{pin}\b')
-        self.assertIn('synced 3 plugin lines into', joined)
+        self.assertIn('synced 3 plugins  snapshot ', joined)
         fetches = self.fetch_argv()
         self.assertEqual(len(fetches), 3, fetches)
         for argv in fetches:
@@ -317,7 +317,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertFalse(check_screen.cursor.hidden)
         self.assertIn('Fetched 3 plugins', check_text)
         self.assertRegex(check_text, rf'✓ alpha\s+{new_pin_a[:7]}\b')
-        self.assertIn(f'alpha  {pin_a[:12]} -> {new_pin_a[:12]}', check_text)
+        self.assertRegex(check_text, rf'alpha\s+{pin_a[:7]} -> {new_pin_a[:7]}')
 
         code, update_raw, _ = self.run_pty(['update'], delay=0.45)
         self.assertEqual(code, 0, update_raw.decode(errors='replace'))
@@ -390,9 +390,9 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assert_quiet_fetches('pipe')
 
         for label, extra, separate in (
-            ('BINIT_PROGRESS=0', {'BINIT_PROGRESS': '0'}, False),
+            ('BINIT_PROGRESS=0', {'BINIT_PROGRESS': '0', 'NO_COLOR': '1'}, False),
             ('TERM=dumb', {'TERM': 'dumb'}, False),
-            ('non-terminal stderr', {}, True),
+            ('non-terminal stderr', {'NO_COLOR': '1'}, True),
         ):
             with self.subTest(mode=label):
                 shutil.rmtree(self.state)
@@ -407,7 +407,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
                 normalized_out = pty_out.replace(b'\r\n', b'\n')
                 self.assertEqual(normalized_out, baseline.stdout, label)
                 self.assertEqual(err_out, b'', label)
-                for forbidden in (b'\x1b', b'Fetching', b'Fetched', '█'.encode(), '✓'.encode()):
+                for forbidden in (b'\x1b', b'Fetching', b'Fetched', '█'.encode(), *BRAILLE_BYTES):
                     self.assertNotIn(forbidden, pty_out + err_out, label)
                 self.assert_quiet_fetches(label)
 
@@ -529,7 +529,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertFalse(short_screen.cursor.hidden)
         self.assertIn('✓', short_text)
         self.assertNotIn('Fetching', short_text, 'a live frame was left on screen')
-        self.assertIn('synced 6 plugin lines into', short_text)
+        self.assertIn('synced 6 plugins  snapshot ', short_text)
 
     def test_ssh_lock_pauses_drawing_and_resumes(self):
         url_one, pin_one = self.make_repo('local-one')

@@ -179,7 +179,11 @@ pub(super) fn command(args: &[String]) -> Result<()> {
     if tag.is_some_and(|wanted| wanted != "latest" && wanted != release.tag_name) {
         return Err("release metadata tag does not match the requested tag".into());
     }
-    println!("release  {} {}", repo, release.tag_name);
+    let color = terminal_ui::stdout_color();
+    println!(
+        "{}",
+        terminal_ui::heading("release", &format!("{repo} {}", release.tag_name), color)
+    );
     let mut count = 0;
     for asset in release.assets {
         if pattern.is_some_and(|pattern| !matches(pattern, &asset.name)) {
@@ -195,16 +199,16 @@ pub(super) fn command(args: &[String]) -> Result<()> {
             .filter(|value| acquire::sha256_ok(value))
             .unwrap_or("not provided");
         println!(
-            "{}\t{} bytes\t{}\tSHA256: {}",
+            "{}\t{}\t{}\tsha256 {}",
             asset.name,
-            asset.size,
+            terminal_ui::format_size(asset.size),
             platform(&asset.name),
             digest
         );
         count += 1;
     }
     if count == 0 {
-        println!("no matching assets");
+        println!("{}", terminal_ui::dim("no matching assets", color));
     }
     Ok(())
 }

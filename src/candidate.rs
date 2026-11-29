@@ -136,9 +136,13 @@ fn describe_change(
         |entry: &manager::Installed| entry.origin.as_ref().map(|origin| origin.commit.clone());
     if commit(old) != commit(new) {
         changes.push(format!(
-            "revision: {} -> {}",
-            commit(old).as_deref().unwrap_or("-"),
-            commit(new).as_deref().unwrap_or("-")
+            "revision  {} -> {}",
+            commit(old)
+                .as_deref()
+                .map_or(terminal_ui::DASH, terminal_ui::short_id),
+            commit(new)
+                .as_deref()
+                .map_or(terminal_ui::DASH, terminal_ui::short_id)
         ));
     }
     if old.source != new.source
@@ -202,8 +206,8 @@ fn diff(state: &Path, files: bool) -> Result<()> {
             if before != after {
                 rows.push(format!(
                     "  file {path}  {} -> {}",
-                    before.map_or("-", String::as_str),
-                    after.map_or("-", String::as_str)
+                    before.map_or(terminal_ui::DASH, |v| terminal_ui::short_id(v)),
+                    after.map_or(terminal_ui::DASH, |v| terminal_ui::short_id(v))
                 ));
             }
         }
@@ -217,25 +221,51 @@ fn diff(state: &Path, files: bool) -> Result<()> {
         };
         if order(base) != order(&candidate) {
             rows.push(format!(
-                "load order: {} -> {}",
+                "load order  {} -> {}",
                 order(base).join(", "),
                 order(&candidate).join(", ")
             ));
         }
     }
+    let color = terminal_ui::stdout_color();
+    let base_short = record
+        .base_generation
+        .as_deref()
+        .map_or(terminal_ui::DASH, terminal_ui::short_id);
+    let staged_short = terminal_ui::short_id(&record.generation);
     println!(
-        "base       {}",
-        record.base_generation.as_deref().unwrap_or("-")
+        "{}",
+        terminal_ui::heading(
+            "staged changes",
+            &format!("{base_short} -> {staged_short}"),
+            color
+        )
     );
-    println!("candidate  {}", record.generation);
     if current != record.base_generation && current.as_deref() != Some(&record.generation) {
-        println!("state      stale base");
+        println!(
+            "{}",
+            terminal_ui::kv(
+                "state",
+                &terminal_ui::highlight("stale base", color),
+                6,
+                color
+            )
+        );
     }
     if rows.is_empty() {
-        println!("no plugin changes");
+        println!("  {}", terminal_ui::dim("no plugin changes", color));
     } else {
         for row in rows {
-            println!("{}", releases::plain_text(&row));
+            let clean = releases::plain_text(&row);
+            if clean.starts_with("+ ") {
+                println!("{}", terminal_ui::ok(&clean, color));
+            } else if clean.starts_with("- ") {
+                println!("{}", terminal_ui::err(&clean, color));
+            } else if clean.starts_with("~ ") {
+                println!("{}", terminal_ui::highlight(&clean, color));
+            } else {
+                println!("{}", terminal_ui::dim(&clean, color));
+            }
         }
     }
     Ok(())
@@ -284,6 +314,7 @@ fn history(state: &Path, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(&rows)?);
     } else {
+        let color = terminal_ui::stdout_color();
         for row in rows {
             let mut labels = Vec::new();
             if row["current"] == true {
@@ -298,10 +329,11 @@ fn history(state: &Path, json: bool) -> Result<()> {
             if let Some(status) = row["candidate_state"].as_str() {
                 labels.push(status);
             }
+            let id = terminal_ui::short_id(row["generation"].as_str().unwrap_or_default());
             println!(
                 "{}  {}",
-                row["generation"].as_str().unwrap_or_default(),
-                labels.join(" ")
+                terminal_ui::accent(id, color),
+                terminal_ui::dim(&labels.join(" "), color)
             );
         }
     }
@@ -373,8 +405,20 @@ pub(super) fn save_prepared(
                 && existing.prepared_by == prepared_by
         })
     {
-        println!("candidate  {generation}");
-        println!("state      unchanged");
+        let color = terminal_ui::stdout_color();
+        println!(
+            "{} {}  {}",
+            terminal_ui::dim(terminal_ui::DOT, color),
+            terminal_ui::bold("staged", color),
+            terminal_ui::dim(
+                &format!(
+                    "snapshot {} {} unchanged",
+                    terminal_ui::short_id(&generation),
+                    terminal_ui::DOT
+                ),
+                color
+            )
+        );
         return Ok(());
     }
     let candidate = Candidate {
@@ -387,8 +431,20 @@ pub(super) fn save_prepared(
         check: None,
     };
     save(state, &candidate)?;
-    println!("candidate  {}", candidate.generation);
-    println!("state      prepared");
+    let color = terminal_ui::stdout_color();
+    println!(
+        "{} {}  {}",
+        terminal_ui::ok(terminal_ui::OK, color),
+        terminal_ui::bold("staged", color),
+        terminal_ui::dim(
+            &format!(
+                "snapshot {} {} prepared",
+                terminal_ui::short_id(&candidate.generation),
+                terminal_ui::DOT
+            ),
+            color
+        )
+    );
     Ok(())
 }
 
@@ -518,16 +574,33 @@ fn check_candidate(state: &Path, plan: &Path) -> Result<()> {
         .ok_or("missing check run")?
         .receipt_sha256 = Some(hash(&bytes));
     save(&state, &candidate)?;
-    println!("candidate  {}", candidate.generation);
+    let color = terminal_ui::stdout_color();
     let passed = checked.passed();
-    let outcome = if passed {
-        "passed"
+    let (glyph, outcome_styled) = if passed {
+        (
+            terminal_ui::ok(terminal_ui::OK, color),
+            terminal_ui::ok("passed", color),
+        )
     } else if checked.interrupted() {
-        "cancelled"
+        (
+            terminal_ui::highlight(terminal_ui::DOT, color),
+            terminal_ui::highlight("cancelled", color),
+        )
     } else {
-        "failed"
+        (
+            terminal_ui::err(terminal_ui::FAIL, color),
+            terminal_ui::err("failed", color),
+        )
     };
-    println!("checks     {outcome}");
+    println!(
+        "{glyph} {}  {}  {}",
+        terminal_ui::bold("checks", color),
+        outcome_styled,
+        terminal_ui::dim(
+            &format!("snapshot {}", terminal_ui::short_id(&candidate.generation)),
+            color
+        )
+    );
     if !passed {
         return Err(checked.failure_reason().into());
     }
@@ -598,7 +671,14 @@ fn select_candidate(state: &Path, review: Option<&Reviewed>) -> Result<()> {
     if current.as_deref() != Some(&candidate.generation) {
         select_generation(&state, &candidate.generation)?;
     }
-    println!("selected {}; new shells use it", candidate.generation);
+    println!(
+        "{}",
+        terminal_ui::ready_line(
+            "selected",
+            &candidate.generation,
+            terminal_ui::stdout_color()
+        )
+    );
     Ok(())
 }
 
@@ -621,8 +701,20 @@ pub(super) fn command(state: &Path, args: &[String]) -> Result<()> {
         }
         [action] if action == "status" => {
             let candidate = load(state)?;
-            println!("candidate  {}", candidate.generation);
-            println!("state      {}", state_label(state, &candidate)?);
+            let color = terminal_ui::stdout_color();
+            println!(
+                "{}",
+                terminal_ui::kv(
+                    "staged",
+                    &terminal_ui::accent(terminal_ui::short_id(&candidate.generation), color),
+                    6,
+                    color
+                )
+            );
+            println!(
+                "{}",
+                terminal_ui::kv("state", state_label(state, &candidate)?, 6, color)
+            );
             Ok(())
         }
         [action, flag] if action == "status" && flag == "--json" => {

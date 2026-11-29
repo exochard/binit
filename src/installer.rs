@@ -372,17 +372,17 @@ pub(super) fn command(uninstall: bool, args: &[OsString]) -> Result<()> {
     drop(progress);
     let (status, output) = result?;
     let terminal = io::stdout().is_terminal() && io::stderr().is_terminal();
+    let color = terminal_ui::color(terminal);
+    let badge = format!(
+        "{} {}",
+        terminal_ui::ok(terminal_ui::OK, color),
+        terminal_ui::bold(&status.to_ascii_lowercase(), color)
+    );
     if uninstall {
-        println!(
-            "{}",
-            terminal_ui::styled(status, "1;32", terminal_ui::color(terminal))
-        );
+        println!("{badge}");
     } else {
         if terminal_ui::ansi(terminal) {
-            eprintln!(
-                "{}",
-                terminal_ui::styled(status, "1;32", terminal_ui::color(terminal))
-            );
+            eprintln!("{badge}");
         }
         println!("{output}");
     }

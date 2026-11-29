@@ -1,4 +1,4 @@
-use crate::{Result, terminal_ui::styled, valid_digest, valid_name};
+use crate::{Result, terminal_ui, valid_digest, valid_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
@@ -87,63 +87,68 @@ impl<'a> Session<'a> {
             .collect();
         let width = width.max(24);
         let wide = width >= 74;
-        writeln!(output, "{}", styled("Plugins", "1", color))?;
-        match next_generation {
-            None => wrap(
-                output,
-                width,
-                "",
-                "No generation is selected for the next shell.",
-            )?,
-            Some(id) if id != self.generation => wrap(
-                output,
-                width,
-                "",
-                "This shell and the next shell use different generations.",
-            )?,
-            Some(_) => {}
-        }
+        let meta = match next_generation {
+            None => "no next snapshot selected".to_owned(),
+            Some(id) if id != self.generation => format!(
+                "{} {} different snapshots ({} -> {})",
+                terminal_ui::plural(names.len(), "plugin", "plugins"),
+                terminal_ui::DOT,
+                terminal_ui::short_id(self.generation),
+                terminal_ui::short_id(id),
+            ),
+            Some(id) => format!(
+                "{} {} snapshot {}",
+                terminal_ui::plural(names.len(), "plugin", "plugins"),
+                terminal_ui::DOT,
+                terminal_ui::short_id(id),
+            ),
+        };
+        writeln!(output, "{}", terminal_ui::heading("plugins", &meta, color))?;
         if names.is_empty() {
-            writeln!(output, "No plugins")?;
+            writeln!(output, "  {}", terminal_ui::dim("no plugins", color))?;
             return Ok(());
         }
         if wide {
             let header = format!(
-                "{:<23} {:<13} {:<12} LOAD",
-                "PLUGIN", "THIS SHELL", "NEXT SHELL"
+                "  {:<21} {:<13} {:<12} trigger",
+                "plugin", "this shell", "next shell"
             );
-            writeln!(output, "{}", styled(&header, "1", color))?;
+            writeln!(output, "{}", terminal_ui::dim(&header, color))?;
         }
         for id in names {
             let current = self.plugins.get(id).copied();
             let next = installed.get(id).copied();
             let (state, live_load, reason) = current.unwrap_or(("", "", ""));
             let live_label = match state {
-                "" => "Absent",
-                "loaded" => "Loaded",
-                "loading" => "Loading",
-                "pending" => "Waiting",
-                "failed" => "Failed",
-                "unavailable" => "Unavailable",
-                "blocked" => "Blocked",
-                "disabled" => "Disabled",
-                "undeclared" => "Undeclared",
-                "unloaded" => "Unloaded",
-                "checking" => "Checking",
-                _ => "Unknown",
+                "" => "absent",
+                "loaded" => "loaded",
+                "loading" => "loading",
+                "pending" => "waiting",
+                "failed" => "failed",
+                "unavailable" => "unavailable",
+                "blocked" => "blocked",
+                "disabled" => "disabled",
+                "undeclared" => "undeclared",
+                "unloaded" => "unloaded",
+                "checking" => "checking",
+                _ => "unknown",
             };
             let next_label = match next {
-                None if next_generation.is_none() => "No selection",
-                Some((true, _)) => "Enabled",
-                Some((false, _)) => "Disabled",
-                None => "Removed",
+                None if next_generation.is_none() => "none",
+                Some((true, _)) => "enabled",
+                Some((false, _)) => "disabled",
+                None => "removed",
             };
             let next_load = next.map_or("", |(_, load)| load);
             let trigger =
                 if !live_load.is_empty() && !next_load.is_empty() && live_load != next_load {
-                    format!("{} / {}", load_label(live_load), load_label(next_load))
+                    format!(
+                        "{} / {}",
+                        terminal_ui::load_label(live_load),
+                        terminal_ui::load_label(next_load)
+                    )
                 } else {
-                    load_label(if live_load.is_empty() {
+                    terminal_ui::load_label(if live_load.is_empty() {
                         next_load
                     } else {
                         live_load
@@ -151,18 +156,35 @@ impl<'a> Session<'a> {
                     .into()
                 };
             let failed = matches!(state, "failed" | "unavailable" | "blocked");
-            if wide && id.len() <= 23 && 51 + trigger.len() <= width {
-                let head = format!("{id:<23} {live_label:<13} {next_label:<12} {trigger}");
-                let face = if failed {
-                    "33"
-                } else if state == "loaded" {
-                    "36"
-                } else {
-                    ""
-                };
-                writeln!(output, "{}", styled(&head, face, color && !face.is_empty()))?;
+            let glyph = if failed {
+                terminal_ui::err(terminal_ui::FAIL, color)
+            } else if state == "loaded" {
+                terminal_ui::ok(terminal_ui::OK, color)
             } else {
-                wrap(output, width, "", id)?;
+                terminal_ui::dim(terminal_ui::DOT, color)
+            };
+            if wide && id.len() <= 21 && 51 + trigger.len() <= width {
+                let live_col = format!("{live_label:<13}");
+                let live_styled = if failed {
+                    terminal_ui::err(&live_col, color)
+                } else if state == "loaded" {
+                    terminal_ui::ok(&live_col, color)
+                } else {
+                    terminal_ui::dim(&live_col, color)
+                };
+                let next_col = format!("{next_label:<12}");
+                let next_styled = if next_label == "removed" {
+                    terminal_ui::highlight(&next_col, color)
+                } else {
+                    terminal_ui::dim(&next_col, color)
+                };
+                writeln!(
+                    output,
+                    "{glyph} {id:<21} {live_styled} {next_styled} {}",
+                    terminal_ui::accent(&trigger, color)
+                )?;
+            } else {
+                writeln!(output, "{glyph} {}", terminal_ui::bold(id, color))?;
                 wrap(
                     output,
                     width,
@@ -175,36 +197,31 @@ impl<'a> Session<'a> {
                     .chars()
                     .map(|c| if c.is_control() { ' ' } else { c })
                     .collect();
-                wrap(output, width, "  ", &safe)?;
+                wrap(output, width, "  ", &terminal_ui::err(&safe, color))?;
             }
             if failed || next.is_none() {
-                wrap(output, width, "  ", &format!("binit report {id}"))?;
+                wrap(
+                    output,
+                    width,
+                    "  ",
+                    &terminal_ui::dim(&format!("binit report {id}"), color),
+                )?;
             } else if current.is_none() || matches!(next, Some((false, _))) {
-                wrap(output, width, "  ", &format!("binit inspect {id}"))?;
+                wrap(
+                    output,
+                    width,
+                    "  ",
+                    &terminal_ui::dim(&format!("binit inspect {id}"), color),
+                )?;
             }
         }
         writeln!(output)?;
-        wrap(
+        writeln!(
             output,
-            width,
-            "",
-            "Details  binit report ID · binit inspect ID",
+            "{}",
+            terminal_ui::dim("details  binit report ID · binit inspect ID", color)
         )?;
         Ok(())
-    }
-}
-
-fn load_label(load: &str) -> &str {
-    match load {
-        "startup" => "Startup",
-        "prompt" => "First prompt",
-        "wait" => "After prompt",
-        "completion" => "First Tab",
-        "command" => "First use",
-        "timed" => "Timer",
-        "event" => "Event",
-        "watch" => "File change",
-        _ => "Unknown",
     }
 }
 

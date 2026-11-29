@@ -256,23 +256,35 @@ fn reports(root: &Path) -> Result<Vec<serde_json::Value>> {
 }
 
 fn print_report(report: &serde_json::Value) {
-    println!("timing      instrumented bash wall time");
+    let color = terminal_ui::stdout_color();
+    println!(
+        "{}",
+        terminal_ui::kv("timing", "instrumented bash wall time", 10, color)
+    );
     if let Some(phases) = report["trace"]["phases"].as_array() {
         for phase in phases.iter().filter(|phase| phase["process"] == 0) {
             let wall = phase["wall_us"].as_u64().unwrap_or(0);
             let attributed = phase["attributed_us"].as_u64().unwrap_or(0);
-            println!(
-                "phase       {}  wall_us={}  attributed_us={}  opaque_us={}",
+            let opaque = wall.saturating_sub(attributed);
+            let summary = format!(
+                "{}  wall {}  attributed {}  opaque {}",
                 phase["name"].as_str().unwrap_or("unknown"),
-                wall,
-                attributed,
-                wall.saturating_sub(attributed)
+                terminal_ui::format_micros(wall),
+                terminal_ui::format_micros(attributed),
+                terminal_ui::format_micros(opaque),
             );
+            println!("{}", terminal_ui::kv("phase", &summary, 10, color));
         }
     }
     println!(
-        "{:>10} {:>10}  {:<16} {:<24} SOURCE:LINE",
-        "SELF_US", "TOTAL_US", "PLUGIN", "FUNCTION"
+        "{}",
+        terminal_ui::dim(
+            &format!(
+                "{:>10} {:>10}  {:<16} {:<24} source",
+                "self", "total", "plugin", "function"
+            ),
+            color
+        )
     );
     if let Some(causes) = report["trace"]["causes"].as_array() {
         let mut causes = causes
@@ -281,11 +293,19 @@ fn print_report(report: &serde_json::Value) {
             .collect::<Vec<_>>();
         causes.sort_by_key(|cause| std::cmp::Reverse(cause["exclusive_us"].as_u64().unwrap_or(0)));
         for cause in causes.into_iter().take(20) {
+            let self_us = cause["exclusive_us"].as_u64().unwrap_or(0);
+            let total_us = cause["inclusive_us"].as_u64().unwrap_or(0);
+            let self_str = format!("{:>10}", terminal_ui::format_micros(self_us));
+            let total_str = format!("{:>10}", terminal_ui::format_micros(total_us));
+            let self_styled = if self_us >= 50_000 {
+                terminal_ui::highlight(&self_str, color)
+            } else {
+                terminal_ui::accent(&self_str, color)
+            };
             println!(
-                "{:>10} {:>10}  {:<16} {:<24} {}:{}",
-                cause["exclusive_us"],
-                cause["inclusive_us"],
-                cause["plugin"].as_str().unwrap_or("-"),
+                "{self_styled} {}  {:<16} {:<24} {}:{}",
+                terminal_ui::dim(&total_str, color),
+                cause["plugin"].as_str().unwrap_or(terminal_ui::DASH),
                 cause["function"]
                     .as_str()
                     .unwrap_or("<shell>")
@@ -297,13 +317,17 @@ fn print_report(report: &serde_json::Value) {
     }
     if let Some(conflicts) = report["namespace"]["conflicts"].as_array() {
         for conflict in conflicts {
-            println!(
-                "conflict    {} blocked by {}; existing owner {}",
+            let text = format!(
+                "{} blocked by {}; existing owner {}",
                 conflict["plugin"].as_str().unwrap_or("unknown"),
                 conflict["symbol"].as_str().unwrap_or("unknown"),
                 conflict["existing_owner"]
                     .as_str()
                     .unwrap_or("caller or unknown")
+            );
+            println!(
+                "{}",
+                terminal_ui::kv("conflict", &terminal_ui::err(&text, color), 10, color)
             );
         }
     }
@@ -350,22 +374,38 @@ pub(super) fn command(state: &Path, args: &[String]) -> Result<()> {
             )?
         );
     } else {
+        let color = terminal_ui::stdout_color();
+        let (glyph, verdict) = if receipt.passed() {
+            (
+                terminal_ui::ok(terminal_ui::OK, color),
+                terminal_ui::ok("checks passed", color),
+            )
+        } else {
+            (
+                terminal_ui::err(terminal_ui::FAIL, color),
+                terminal_ui::err("checks failed or evidence incomplete", color),
+            )
+        };
         println!(
-            "diagnosis   {}",
-            if receipt.passed() {
-                "checks passed"
-            } else {
-                "checks failed or evidence incomplete"
-            }
+            "{glyph} {}  {}  {}",
+            terminal_ui::bold("diagnosis", color),
+            verdict,
+            terminal_ui::dim(
+                &format!(
+                    "snapshot {} {} run {}",
+                    terminal_ui::short_id(&generation),
+                    terminal_ui::DOT,
+                    terminal_ui::short_id(&id)
+                ),
+                color
+            )
         );
-        println!("generation  {generation}");
         if !trace {
-            println!("tracing     off");
+            println!("{}", terminal_ui::kv("tracing", "off", 10, color));
         }
         for report in &reports {
             print_report(report);
         }
-        println!("run         {id}");
     }
     if !receipt.passed() {
         return Err(receipt.failure_reason().into());

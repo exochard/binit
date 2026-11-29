@@ -1190,7 +1190,11 @@ fn run() -> Result<()> {
         ("apply", 1) => manager::apply(&state)?,
         ("prepare", 2) => {
             let _guard = manager::MutationGuard::acquire(&state)?;
-            println!("prepared {}", prepare(Path::new(&args[1]), &state)?);
+            let generation = prepare(Path::new(&args[1]), &state)?;
+            println!(
+                "{}",
+                terminal_ui::ready_line("prepared", &generation, terminal_ui::stdout_color())
+            );
         }
         ("sync", 1) => manager::sync_with_jobs(&state, jobs, from_shell, false)?,
         ("sync", 2) if args[1] == "--stage" => {
@@ -1234,15 +1238,39 @@ fn run() -> Result<()> {
         ("status", 1) => {
             let id = pointer(&state, "current")?;
             let lock = verify_generation(&state, &id)?;
-            println!("generation  {id}");
-            println!("{:20} {:12} REQUIRES", "PLUGIN", "LOAD");
-            for plugin in lock.plugins {
+            let color = terminal_ui::stdout_color();
+            let meta = format!(
+                "{} {} snapshot {}",
+                terminal_ui::plural(lock.plugins.len(), "plugin", "plugins"),
+                terminal_ui::DOT,
+                terminal_ui::short_id(&id),
+            );
+            println!("{}", terminal_ui::heading("active shell", &meta, color));
+            if lock.plugins.is_empty() {
+                println!("  {}", terminal_ui::dim("no plugins", color));
+            } else {
                 println!(
-                    "{:20} {:12} {}",
-                    plugin.id,
-                    plugin.load,
-                    plugin.requires.join(", ")
+                    "{}",
+                    terminal_ui::dim(
+                        &format!("  {:<20}  {:<12}  requires", "plugin", "trigger"),
+                        color
+                    )
                 );
+                for plugin in lock.plugins {
+                    let trigger = format!("{:<12}", terminal_ui::load_label(&plugin.load));
+                    let req = if plugin.requires.is_empty() {
+                        terminal_ui::dim(terminal_ui::DASH, color)
+                    } else {
+                        terminal_ui::accent(&plugin.requires.join(", "), color)
+                    };
+                    println!(
+                        "{} {:<20}  {}  {}",
+                        terminal_ui::ok(terminal_ui::OK, color),
+                        plugin.id,
+                        terminal_ui::dim(&trigger, color),
+                        req
+                    );
+                }
             }
         }
         ("rollback", 1) => {
@@ -1252,7 +1280,10 @@ fn run() -> Result<()> {
             let current = pointer(&state, "current")?;
             atomic_write(&state.join("previous"), current.as_bytes())?;
             atomic_write(&state.join("current"), previous.as_bytes())?;
-            println!("activated {previous}; new shells use it");
+            println!(
+                "{}",
+                terminal_ui::ready_line("rolled back", &previous, terminal_ui::stdout_color())
+            );
         }
         ("trust", 2) => trust(&state, Path::new(&args[1]), None)?,
         ("trust", 4) if args[2] == "--sha256" => {
@@ -1260,7 +1291,7 @@ fn run() -> Result<()> {
         }
         ("project", 2) => project(&state, Path::new(&args[1]), false)?,
         ("project", 3) if args[2] == "--framed" => project(&state, Path::new(&args[1]), true)?,
-        _ => return Err("unknown command or argument count; see binit --help".into()),
+        _ => return Err("unknown command; run binit --help".into()),
     }
     Ok(())
 }
@@ -1276,7 +1307,12 @@ fn plain_error(error: &str) -> String {
 }
 fn main() {
     if let Err(error) = run() {
-        eprintln!("binit: {}", plain_error(&error.to_string()));
+        let color = terminal_ui::stderr_color();
+        eprintln!(
+            "{} {}",
+            terminal_ui::err_bold("binit:", color),
+            plain_error(&error.to_string())
+        );
         std::process::exit(1);
     }
 }

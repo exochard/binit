@@ -70,8 +70,11 @@ fn startup_plugins_can_activate_native_editor_features() {
         .unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(
-        text.lines()
-            .any(|line| line.split_whitespace().take(2).eq(["editor", "loaded"])),
+        text.lines().any(|line| line
+            .split_whitespace()
+            .skip(1)
+            .take(2)
+            .eq(["editor", "loaded"])),
         "{text}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

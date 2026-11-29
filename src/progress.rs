@@ -572,22 +572,6 @@ fn render_loop(
     }
 }
 
-fn format_size(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let value = bytes as f64;
-    if value >= GIB {
-        format!("{:.1} GiB", value / GIB)
-    } else if value >= MIB {
-        format!("{:.1} MiB", value / MIB)
-    } else if value >= KIB {
-        format!("{:.0} KiB", value / KIB)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
 fn format_name(name: &str, col_width: usize) -> String {
     let count = name.chars().count();
     if count > col_width {
@@ -647,7 +631,12 @@ fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: boo
         RowState::Receiving { percent, bytes, .. } => {
             let size = bytes
                 .filter(|&count| count > 0)
-                .map(|count| format!("  {}", terminal_ui::styled(&format_size(count), "2", color)))
+                .map(|count| {
+                    format!(
+                        "  {}",
+                        terminal_ui::dim(&terminal_ui::format_size(count), color)
+                    )
+                })
                 .unwrap_or_default();
             if show_bar {
                 format!(
@@ -680,21 +669,21 @@ fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: boo
                 .map(|value| terminal_ui::styled(value, "36", color))
                 .unwrap_or_default();
             let detail = match (bytes.filter(|&count| count > 0), elapsed) {
-                (Some(count), Some(duration)) => terminal_ui::styled(
+                (Some(count), Some(duration)) => terminal_ui::dim(
                     &format!(
-                        "  {:>8}  {:.1}s",
-                        format_size(count),
-                        duration.as_secs_f64()
+                        "  {:>8}  {}",
+                        terminal_ui::format_size(count),
+                        terminal_ui::format_elapsed(*duration)
                     ),
-                    "2",
                     color,
                 ),
                 (Some(count), None) => {
-                    terminal_ui::styled(&format!("  {:>8}", format_size(count)), "2", color)
+                    terminal_ui::dim(&format!("  {:>8}", terminal_ui::format_size(count)), color)
                 }
-                (None, Some(duration)) => {
-                    terminal_ui::styled(&format!("  {:.1}s", duration.as_secs_f64()), "2", color)
-                }
+                (None, Some(duration)) => terminal_ui::dim(
+                    &format!("  {}", terminal_ui::format_elapsed(*duration)),
+                    color,
+                ),
                 (None, None) => String::new(),
             };
             if pin_part.is_empty() {
@@ -727,14 +716,17 @@ fn render_frame(
     let header = if finished {
         format!(
             "{}{}",
-            terminal_ui::styled(&format!("Fetched {total} {noun}"), "1", color),
-            terminal_ui::styled(&format!("  {:.1}s", elapsed.as_secs_f64()), "2", color)
+            terminal_ui::bold(&format!("Fetched {total} {noun}"), color),
+            terminal_ui::dim(
+                &format!("  {}", terminal_ui::format_elapsed(elapsed)),
+                color
+            )
         )
     } else {
         format!(
             "{}{}",
-            terminal_ui::styled(&format!("Fetching {total} {noun}"), "1", color),
-            terminal_ui::styled(&format!("  {done} done"), "2", color)
+            terminal_ui::bold(&format!("Fetching {total} {noun}"), color),
+            terminal_ui::dim(&format!("  {done} done"), color)
         )
     };
 

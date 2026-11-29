@@ -61,12 +61,18 @@ __binit_log_show() {
     fi
     local __binit_log_first=0 __binit_log_index __binit_log_offset __binit_log_duration
     local __binit_log_stage __binit_log_id __binit_log_trigger __binit_log_outcome __binit_log_reason
+    local __binit_log_off_s __binit_log_dur_s __binit_log_tenths
+    local __binit_c_dim='' __binit_c_cyan='' __binit_c_ok='' __binit_c_err='' __binit_c_rst=''
+    if [[ $# == 0 && -t 1 && -n ${TERM-} && ${TERM-} != dumb && -z ${NO_COLOR-} ]]; then
+        __binit_c_dim=$'\033[2m' __binit_c_cyan=$'\033[36m' __binit_c_ok=$'\033[32m'
+        __binit_c_err=$'\033[31m' __binit_c_rst=$'\033[0m'
+    fi
     if (( __binit_log_next > 256 )); then __binit_log_first=$((__binit_log_next - 256)); fi
     if [[ $# == 1 ]]; then
         printf '{"schema":1,"clock":"%s","dropped":%d,"events":[' "$__binit_log_source" "$__binit_log_first"
     else
-        printf '%10s %10s  %-12s %-16s %-12s %-12s %s\n' OFFSET_US ELAPSED_US STAGE PLUGIN TRIGGER OUTCOME REASON
-        if (( __binit_log_first )); then printf '%s earlier events omitted\n' "$__binit_log_first"; fi
+        printf '%s%9s %9s  %-12s %-18s %-10s %-10s %s%s\n' "$__binit_c_dim" offset elapsed stage plugin trigger outcome reason "$__binit_c_rst"
+        if (( __binit_log_first )); then printf '%s%s earlier events omitted%s\n' "$__binit_c_dim" "$__binit_log_first" "$__binit_c_rst"; fi
     fi
     for ((__binit_log_index=__binit_log_first; __binit_log_index<__binit_log_next; ++__binit_log_index)); do
         IFS=' ' builtin read -r __binit_log_offset __binit_log_duration __binit_log_stage __binit_log_id \
@@ -78,9 +84,42 @@ __binit_log_show() {
                 "$__binit_log_index" "$__binit_log_offset" "$__binit_log_duration" "$__binit_log_stage" \
                 "$__binit_log_id" "$__binit_log_trigger" "$__binit_log_outcome" "$__binit_log_reason"
         else
-            if (( __binit_log_duration < 0 )); then __binit_log_duration=-; fi
-            printf '%10s %10s  %-12s %-16s %-12s %-12s %s\n' "$__binit_log_offset" "$__binit_log_duration" \
-                "$__binit_log_stage" "$__binit_log_id" "$__binit_log_trigger" "$__binit_log_outcome" "$__binit_log_reason"
+            if (( __binit_log_offset <= 0 )); then __binit_log_off_s='0 us'
+            elif (( __binit_log_offset < 1000 )); then __binit_log_off_s="${__binit_log_offset} us"
+            elif (( __binit_log_offset < 9950 )); then
+                __binit_log_tenths=$(( (__binit_log_offset + 50) / 100 ))
+                printf -v __binit_log_off_s '%d.%d ms' "$(( __binit_log_tenths / 10 ))" "$(( __binit_log_tenths % 10 ))"
+            elif (( __binit_log_offset < 999500 )); then
+                printf -v __binit_log_off_s '%d ms' "$(( (__binit_log_offset + 500) / 1000 ))"
+            else
+                __binit_log_tenths=$(( (__binit_log_offset + 50000) / 100000 ))
+                printf -v __binit_log_off_s '%d.%d s' "$(( __binit_log_tenths / 10 ))" "$(( __binit_log_tenths % 10 ))"
+            fi
+            if (( __binit_log_duration < 0 )); then __binit_log_dur_s='-'
+            elif (( __binit_log_duration < 1000 )); then __binit_log_dur_s="${__binit_log_duration} us"
+            elif (( __binit_log_duration < 9950 )); then
+                __binit_log_tenths=$(( (__binit_log_duration + 50) / 100 ))
+                printf -v __binit_log_dur_s '%d.%d ms' "$(( __binit_log_tenths / 10 ))" "$(( __binit_log_tenths % 10 ))"
+            elif (( __binit_log_duration < 999500 )); then
+                printf -v __binit_log_dur_s '%d ms' "$(( (__binit_log_duration + 500) / 1000 ))"
+            else
+                __binit_log_tenths=$(( (__binit_log_duration + 50000) / 100000 ))
+                printf -v __binit_log_dur_s '%d.%d s' "$(( __binit_log_tenths / 10 ))" "$(( __binit_log_tenths % 10 ))"
+            fi
+            local __binit_c_out=$__binit_c_dim
+            case $__binit_log_outcome in
+                loaded|ok) __binit_c_out=$__binit_c_ok ;;
+                failed|unavailable|blocked) __binit_c_out=$__binit_c_err ;;
+            esac
+            local __binit_show_reason=$__binit_log_reason
+            [[ $__binit_show_reason == none ]] && __binit_show_reason=''
+            printf '%s%9s%s %s%9s%s  %-12s %-18s %s%-10s%s %s%-10s%s %s\n' \
+                "$__binit_c_dim" "$__binit_log_off_s" "$__binit_c_rst" \
+                "$__binit_c_cyan" "$__binit_log_dur_s" "$__binit_c_rst" \
+                "$__binit_log_stage" "$__binit_log_id" \
+                "$__binit_c_dim" "$__binit_log_trigger" "$__binit_c_rst" \
+                "$__binit_c_out" "$__binit_log_outcome" "$__binit_c_rst" \
+                "$__binit_show_reason"
         fi
     done
     if [[ $# == 1 ]]; then printf ']}\n'; fi

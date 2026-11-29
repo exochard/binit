@@ -79,8 +79,9 @@ class DemoEntry(unittest.TestCase):
             os.write(descriptor, b'binit profile; [[ -o vi ]] && printf "\\036VI\\036"; bind -v; printf "\\036DONE\\036"\n')
             until(b'\x1eDONE\x1e')
             text = data.decode(errors='replace').replace('\r', '')
+            plain = re.sub(r'\x1b\[[0-9;]*m', '', text)
             for name in PLUGINS:
-                self.assertRegex(text, re.compile(r'^' + name + r'\s+loaded\b', re.M))
+                self.assertRegex(plain, re.compile(r'^✓ ' + name + r'\s+loaded\b', re.M))
             self.assertIn('\x1eVI\x1e', text)
             self.assertIn('set completion-ignore-case on', text)
             os.write(descriptor, b'exit\n')

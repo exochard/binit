@@ -449,7 +449,7 @@ fn release_discovery_uses_bounded_metadata_and_lists_matching_assets() {
     let output = success(command.output().unwrap());
     assert!(output.contains("release  example/tool v1.2.3"), "{output}");
     assert!(
-        output.contains("tool-linux-amd64.tar.gz\t123 bytes\tlinux/x86_64"),
+        output.contains("tool-linux-amd64.tar.gz\t123 B\tlinux/x86_64"),
         "{output}"
     );
     assert!(output.contains(&digest), "{output}");

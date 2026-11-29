@@ -201,9 +201,9 @@ const GUIDE: &str = concat!(
     "\n",
     "candidate\n",
     "  candidate diff          review staged changes\n",
-    "  candidate check PLAN    run candidate checks\n",
-    "  candidate select        use checked generation\n",
-    "  rollback                use the previous generation\n",
+    "  candidate check PLAN    run staged checks\n",
+    "  candidate select        use checked snapshot\n",
+    "  rollback                use previous snapshot\n",
     "\n",
     "current shell\n",
     "  profile                 show plugin state and load time\n",
@@ -221,19 +221,39 @@ fn print_guide() {
     let width = terminal_ui::width(terminal, libc::STDOUT_FILENO);
     let style = terminal_ui::color(terminal);
     for line in GUIDE.lines() {
-        if width < 60
-            && let Some((command, description)) =
-                line.strip_prefix("  ").and_then(|row| row.split_once("  "))
+        if let Some((command, description)) =
+            line.strip_prefix("  ").and_then(|row| row.split_once("  "))
         {
             let command = command.trim_end();
             let description = description.trim_start();
-            if command.len() + description.len() + 4 <= width {
-                println!("  {command}  {description}");
+            if width < 60 {
+                if command.len() + description.len() + 4 <= width {
+                    println!(
+                        "  {}  {}",
+                        terminal_ui::bold(command, style),
+                        terminal_ui::dim(description, style)
+                    );
+                } else {
+                    println!(
+                        "  {}\n    {}",
+                        terminal_ui::bold(command, style),
+                        terminal_ui::dim(description, style)
+                    );
+                }
             } else {
-                println!("  {command}\n    {description}");
+                let padded = format!("{command:<22}");
+                println!(
+                    "  {}  {}",
+                    terminal_ui::bold(&padded, style),
+                    terminal_ui::dim(description, style)
+                );
             }
         } else if style && matches!(line, "plugins" | "candidate" | "current shell") {
-            println!("{}", terminal_ui::styled(line, "1", style));
+            println!("{}", terminal_ui::accent_bold(line, style));
+        } else if style && line.starts_with("usage:") {
+            println!("{}", terminal_ui::bold(line, style));
+        } else if style && (line.starts_with("all commands") || line.starts_with("command help")) {
+            println!("{}", terminal_ui::dim(line, style));
         } else {
             println!("{line}");
         }

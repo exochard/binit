@@ -854,11 +854,7 @@ binit() {
     elif [[ ${1-} == profile && ${2-} == --timeline ]]; then
         __binit_log_show "${@:3}"
     elif [[ ${1-} == profile ]]; then
-        local id
-        printf '%-20s %-12s %10s %10s %8s  %s\n' PLUGIN STATE LOAD_US HOOK_US CALLS REASON
-        for id in "${__binit_ids[@]}"; do
-            printf '%-20s %-12s %10s %10s %8s  %s\n' "$id" "${__binit_state[$id]}" "${__binit_load_us[$id]}" "${__binit_hook_us[$id]}" "${__binit_hook_calls[$id]}" "${__binit_reason[$id]}"
-        done
+        __binit_profile_show
     elif [[ ${1-} == on || ${1-} == off ]]; then
         if (( $# != 4 )) || [[ ! $2 =~ ^(before-load|after-load)$ || ! $3 =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,63}$ || ! -v __binit_state[$3] || ! $4 =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$ ]] || ! declare -F -- "$4" >/dev/null; then
             printf 'usage: binit on|off before-load|after-load ID FUNCTION\n' >&2
@@ -889,16 +885,7 @@ binit() {
         __binit_dispatch
     elif [[ ${1-} == report ]]; then
         if (( $# != 2 )) || [[ ! $2 =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,63}$ || ! -v __binit_state[$2] ]]; then printf 'usage: binit report ID\n' >&2; return 2; fi
-        local __binit_report_key
-        printf 'plugin %s\nstate %s\n' "$2" "${__binit_state[$2]}"
-        for __binit_report_key in "${!__binit_owned_functions[@]}"; do [[ $__binit_report_key == "$2:"* ]] && printf 'function %s\n' "${__binit_report_key#*:}"; done
-        for __binit_report_key in "${!__binit_owned_aliases[@]}"; do [[ $__binit_report_key == "$2:"* ]] && printf 'alias %s\n' "${__binit_report_key#*:}"; done
-        for __binit_report_key in "${!__binit_segment_owner[@]}"; do [[ ${__binit_segment_owner[$__binit_report_key]} == "$2" ]] && printf 'segment %s\n' "$__binit_report_key"; done
-        for __binit_report_key in "${!__binit_hook_owner[@]}"; do [[ ${__binit_hook_owner[$__binit_report_key]} == "$2" ]] && printf 'hook %s\n' "$__binit_report_key"; done
-        for __binit_report_key in "${!__binit_completion_owner[@]}"; do [[ ${__binit_completion_owner[$__binit_report_key]} == "$2" && -v __binit_completion_spec[$__binit_report_key] ]] && printf 'completion %s\n' "$__binit_report_key"; done
-        if [[ -v __binit_audit_status[$2] ]]; then
-            __binit_audit_report "$2"
-        fi
+        __binit_report_show "$2"
         return 0
     elif [[ ${1-} == unload ]]; then
         if (( $# != 2 )) || [[ ! $2 =~ ^[a-zA-Z][a-zA-Z0-9_-]{0,63}$ || ! -v __binit_state[$2] ]]; then printf 'usage: binit unload ID\n' >&2; return 2; fi
@@ -1313,5 +1300,96 @@ __binit_activate_shell() {
             builtin binit_complete on >/dev/null 2>&1 || :
             builtin binit_complete editor keys on >/dev/null 2>&1 || :
         fi
+    fi
+}
+
+__binit_fmt_us() {
+    local us=$1 tenths
+    if (( us <= 0 )); then
+        __binit_fmt_out='-'
+    elif (( us < 1000 )); then
+        __binit_fmt_out="${us} us"
+    elif (( us < 9950 )); then
+        tenths=$(( (us + 50) / 100 ))
+        printf -v __binit_fmt_out '%d.%d ms' "$(( tenths / 10 ))" "$(( tenths % 10 ))"
+    elif (( us < 999500 )); then
+        printf -v __binit_fmt_out '%d ms' "$(( (us + 500) / 1000 ))"
+    else
+        tenths=$(( (us + 50000) / 100000 ))
+        printf -v __binit_fmt_out '%d.%d s' "$(( tenths / 10 ))" "$(( tenths % 10 ))"
+    fi
+}
+
+__binit_profile_show() {
+    local id state load_us hook_us calls reason load_s hook_s calls_s
+    local loaded=0 waiting=0 failed=0 total_load=0 total_s
+    local c_bold='' c_dim='' c_ok='' c_cyan='' c_warn='' c_err='' c_rst=''
+    if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && -z ${NO_COLOR-} ]]; then
+        c_bold=$'\033[1m' c_dim=$'\033[2m' c_ok=$'\033[32m'
+        c_cyan=$'\033[36m' c_warn=$'\033[33m' c_err=$'\033[31m' c_rst=$'\033[0m'
+    fi
+    for id in "${__binit_ids[@]}"; do
+        state=${__binit_state[$id]}
+        load_us=${__binit_load_us[$id]}
+        (( total_load += load_us )) || :
+        case $state in
+            loaded) (( ++loaded )) || : ;;
+            failed|unavailable|blocked) (( ++failed )) || : ;;
+            *) (( ++waiting )) || : ;;
+        esac
+    done
+    local __binit_fmt_out=''
+    __binit_fmt_us "$total_load"
+    total_s=$__binit_fmt_out
+    local summary="${loaded} loaded"
+    (( waiting )) && summary+=" · ${waiting} waiting"
+    (( failed )) && summary+=" · ${failed} failed"
+    (( total_load )) && summary+=" · ${total_s} load"
+    printf '%s%s%s  %s%s%s\n' "$c_bold" "shell profile" "$c_rst" "$c_dim" "$summary" "$c_rst"
+    printf '%s  %-20s %-11s %9s %9s %6s  %s%s\n' "$c_dim" plugin state load hooks calls reason "$c_rst"
+    for id in "${__binit_ids[@]}"; do
+        state=${__binit_state[$id]}
+        load_us=${__binit_load_us[$id]}
+        hook_us=${__binit_hook_us[$id]}
+        calls=${__binit_hook_calls[$id]}
+        reason=${__binit_reason[$id]}
+        __binit_fmt_us "$load_us"; load_s=$__binit_fmt_out
+        __binit_fmt_us "$hook_us"; hook_s=$__binit_fmt_out
+        calls_s='-'; (( calls )) && calls_s=$calls
+        local glyph='·' c_glyph=$c_dim c_state=$c_dim c_hook=$c_dim
+        case $state in
+            loaded) glyph='✓'; c_glyph=$c_ok; c_state=$c_ok ;;
+            failed|unavailable|blocked) glyph='✗'; c_glyph=$c_err; c_state=$c_err ;;
+        esac
+        (( hook_us >= 50000 )) && c_hook=$c_warn
+        printf '%s%s%s %-20s %s%-11s%s %s%9s%s %s%9s%s %s%6s%s  %s%s%s\n' \
+            "$c_glyph" "$glyph" "$c_rst" "$id" \
+            "$c_state" "$state" "$c_rst" \
+            "$c_cyan" "$load_s" "$c_rst" \
+            "$c_hook" "$hook_s" "$c_rst" \
+            "$c_dim" "$calls_s" "$c_rst" \
+            "${reason:+$c_err}" "$reason" "${reason:+$c_rst}"
+    done
+}
+
+__binit_report_show() {
+    local id=$1 key state=${__binit_state[$1]}
+    local c_bold='' c_dim='' c_ok='' c_err='' c_rst=''
+    if [[ -t 1 && -n ${TERM-} && ${TERM-} != dumb && -z ${NO_COLOR-} ]]; then
+        c_bold=$'\033[1m' c_dim=$'\033[2m' c_ok=$'\033[32m' c_err=$'\033[31m' c_rst=$'\033[0m'
+    fi
+    local c_state=$c_dim
+    case $state in
+        loaded) c_state=$c_ok ;;
+        failed|unavailable|blocked) c_state=$c_err ;;
+    esac
+    printf '%splugin%s %s%s%s\n%sstate%s %s%s%s\n' "$c_dim" "$c_rst" "$c_bold" "$id" "$c_rst" "$c_dim" "$c_rst" "$c_state" "$state" "$c_rst"
+    for key in "${!__binit_owned_functions[@]}"; do [[ $key == "$id:"* ]] && printf 'function %s\n' "${key#*:}"; done
+    for key in "${!__binit_owned_aliases[@]}"; do [[ $key == "$id:"* ]] && printf 'alias %s\n' "${key#*:}"; done
+    for key in "${!__binit_segment_owner[@]}"; do [[ ${__binit_segment_owner[$key]} == "$id" ]] && printf 'segment %s\n' "$key"; done
+    for key in "${!__binit_hook_owner[@]}"; do [[ ${__binit_hook_owner[$key]} == "$id" ]] && printf 'hook %s\n' "$key"; done
+    for key in "${!__binit_completion_owner[@]}"; do [[ ${__binit_completion_owner[$key]} == "$id" && -v __binit_completion_spec[$key] ]] && printf 'completion %s\n' "$key"; done
+    if [[ -v __binit_audit_status[$id] ]]; then
+        __binit_audit_report "$id"
     fi
 }

@@ -41,7 +41,7 @@ class PublicationTests(unittest.TestCase):
             status = subprocess.run([str(BINARY), 'status', '--state', str(state)],
                                     capture_output=True, text=True, timeout=15)
             self.assertEqual(status.returncode, 0, status.stderr)
-            self.assertIn(before.strip(), status.stdout)
+            self.assertIn(before.strip()[:7], status.stdout)
 
 
 if __name__ == '__main__':

@@ -400,6 +400,9 @@ struct PrefetchTask {
     refresh: bool,
     ver: Option<String>,
     kept_pin: Option<String>,
+    /// False when lines sharing this remote ask for different revisions, so
+    /// the row cannot name a single pin.
+    single_pin: bool,
 }
 
 fn progress_sink(reporter: Option<&progress::RowReporter>) -> Option<git::ProgressSink> {
@@ -411,14 +414,14 @@ fn progress_sink(reporter: Option<&progress::RowReporter>) -> Option<git::Progre
 }
 
 fn preview_pin(mirror: &Path, remote: &git::Remote, task: &PrefetchTask) -> Option<String> {
+    if !task.single_pin {
+        return None;
+    }
     if let Some(commit) = &task.kept_pin {
         return Some(commit.chars().take(7).collect());
     }
-    if let Some(ver) = task.ver.as_deref()
-        && git::valid_commit(ver)
-    {
-        return Some(ver.chars().take(7).collect());
-    }
+    // `fresh` keeps this to local lookups, including the check that a
+    // declared commit is on a branch or tag of the remote.
     git::pin(mirror, &remote.url, task.ver.as_deref(), true)
         .ok()
         .map(|commit| commit.chars().take(7).collect())
@@ -441,7 +444,9 @@ fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -
             .ok_or("Git origin on a local line")?;
         let key = git::normalize(&remote.url);
         if let Some(&index) = indices.get(&key) {
-            tasks[index].refresh |= request.refresh;
+            let task = &mut tasks[index];
+            task.refresh |= request.refresh;
+            task.single_pin &= task.ver == request.ver && task.kept_pin == request.kept_pin;
         } else {
             let display_name = git::display_name(&request.source, &remote);
             indices.insert(key.clone(), tasks.len());
@@ -452,6 +457,7 @@ fn prefetch_mirrors(state: &Path, requests: Vec<PrefetchRequest>, jobs: usize) -
                 refresh: request.refresh,
                 ver: request.ver,
                 kept_pin: request.kept_pin,
+                single_pin: true,
             });
         }
     }

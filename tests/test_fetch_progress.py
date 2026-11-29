@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BINARY = Path(os.environ.get('BINIT_TEST_BINARY', ROOT / 'target/release/binit')).resolve()
 REAL_GIT = shutil.which('git') or '/usr/bin/git'
 SGR_PATTERN = re.compile(rb'\x1b\[[0-9;]*m')
+CSI_PATTERN = re.compile(rb'\x1b\[[0-9;?]*[A-Za-z]')
 BRAILLE_BYTES = tuple(ch.encode() for ch in '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏')
 
 
@@ -58,8 +59,13 @@ class FetchProgressTests(unittest.TestCase):
         self.bin_dir = self.root / 'bin'
         self.bin_dir.mkdir()
         self._write_git_wrapper()
+        self.pids = self.root / 'git-pids'
+        self.argv_log = self.root / 'git-fetch-argv'
+        self.addCleanup(self._stop_leftover_git)
         self.base_env = dict(
             os.environ,
+            TEST_GIT_PIDS=str(self.pids),
+            TEST_GIT_ARGV_LOG=str(self.argv_log),
             HOME=str(self.home),
             XDG_DATA_HOME=str(self.home / '.local/share'),
             XDG_CONFIG_HOME=str(self.home / '.config'),
@@ -89,6 +95,14 @@ has_progress = '--progress' in args
 delay = float(os.environ.get('TEST_GIT_DELAY', '0'))
 ssh_target = os.environ.get('TEST_GIT_SSH_TARGET', '')
 ssh_url = next((arg for arg in args if arg.startswith('ssh://')), None)
+fail_match = os.environ.get('TEST_GIT_FAIL_MATCH', '')
+fail = is_main_fetch and fail_match and any(fail_match in arg for arg in args)
+
+with open(os.environ['TEST_GIT_PIDS'], 'a') as pids:
+    pids.write(f'{{os.getpid()}}\\n')
+if is_main_fetch:
+    with open(os.environ['TEST_GIT_ARGV_LOG'], 'a') as log:
+        log.write(' '.join(args) + '\\n')
 
 if ssh_url and ssh_target and is_fetch:
     if is_main_fetch:
@@ -116,9 +130,40 @@ if is_main_fetch and delay > 0:
     else:
         time.sleep(delay)
 
+if fail:
+    # A transfer that breaks after the meters started.
+    sys.stderr.write('fatal: early EOF\\n')
+    sys.exit(128)
+
 os.execv(REAL_GIT, [REAL_GIT, *args])
 """)
         wrapper.chmod(0o755)
+
+    def _stop_leftover_git(self):
+        """Stop wrapped git commands that outlived an interrupted binit."""
+        if not self.pids.exists():
+            return
+        marker = f'TEST_GIT_PIDS={self.pids}'.encode()
+        for line in self.pids.read_text().split():
+            try:
+                environ = Path(f'/proc/{line}/environ').read_bytes()
+            except OSError:
+                continue
+            # A recorded PID may have exited and been reused; only signal
+            # processes that still carry this test's environment.
+            if marker in environ.split(b'\0'):
+                try:
+                    os.kill(int(line), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def fetch_argv(self):
+        """Arguments of each main fetch since the last call."""
+        if not self.argv_log.exists():
+            return []
+        lines = self.argv_log.read_text().splitlines()
+        self.argv_log.unlink()
+        return [line.split() for line in lines]
 
     def make_repo(self, name, body=':\n'):
         repo = self.repos / name
@@ -253,10 +298,16 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         screen, lines = screen_lines(raw, 80, 24)
         joined = '\n'.join(lines)
         self.assertFalse(screen.cursor.hidden, 'cursor should be visible after sync')
-        self.assertIn('Fetched 3 plugins', joined)
+        self.assertNotIn('Fetching', joined, 'a live frame was left on screen')
+        self.assertEqual(joined.count('Fetched 3 plugins'), 1, joined)
         for name, pin in (('alpha', pin_a[:7]), ('beta', pin_b[:7]), ('gamma', pin_c[:7])):
             self.assertRegex(joined, rf'✓ {name}\s+{pin}\b')
         self.assertIn('synced 3 plugin lines into', joined)
+        fetches = self.fetch_argv()
+        self.assertEqual(len(fetches), 3, fetches)
+        for argv in fetches:
+            self.assertIn('--progress', argv)
+            self.assertNotIn('--quiet', argv)
 
         new_pin_a = self.commit_change('alpha', 'alpha_v2() { :; }\n')
         code, check_raw, _ = self.run_pty(['update', '--check'], delay=0.45)
@@ -276,20 +327,49 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertIn('Fetched 3 plugins', update_text)
         self.assertRegex(update_text, rf'✓ alpha\s+{new_pin_a[:7]}\b')
 
-    def test_failing_source_shows_cross_and_preserves_error_message(self):
+    def test_failing_source_shows_cross_and_reason(self):
         url_ok, pin_ok = self.make_repo('good-plugin')
         missing = f'file://{self.repos / "missing-plugin"}'
         self.declare([[url_ok], [missing]])
 
-        code, raw, _ = self.run_pty(['sync'], delay=0.45, extra_env={'TEST_GIT_EMIT_PROGRESS': '0'})
+        code, raw, _ = self.run_pty(['sync'], cols=200, delay=0.45, extra_env={'LC_ALL': 'C'})
         self.assertNotEqual(code, 0)
-        screen, lines = screen_lines(raw, 80, 24)
+        screen, lines = screen_lines(raw, 200, 24)
         text = '\n'.join(lines)
         self.assertFalse(screen.cursor.hidden, 'cursor should be visible after failure')
         self.assertRegex(text, rf'✓ good-plugin\s+{pin_ok[:7]}\b')
-        self.assertRegex(text, r'✗ missing-plugin\s+\S')
-        raw_text = raw.decode(errors='replace')
-        self.assertIn(f'binit: plugin line {missing}: git fetch failed', raw_text)
+        self.assertRegex(text, r'✗ missing-plugin\s+.*does not appear to be a git repository')
+        self.assertIn(f'binit: plugin line {missing}: git fetch failed', text.replace('\n', ''))
+
+    def test_failure_after_progress_keeps_the_plain_error_message(self):
+        url, _ = self.make_repo('broken-plugin')
+        self.declare([[url]])
+        expected = f'binit: plugin line {url}: git fetch failed (exit status: 128): fatal: early EOF'
+        fail = {'LC_ALL': 'C', 'TEST_GIT_FAIL_MATCH': 'broken-plugin'}
+
+        code, raw, _ = self.run_pty(['sync'], cols=200, delay=0.45, extra_env=fail)
+        self.assertNotEqual(code, 0)
+        self.assertTrue('█'.encode() in raw, 'the meters should have drawn before the failure')
+        screen, lines = screen_lines(raw, 200, 24)
+        self.assertRegex('\n'.join(lines), r'✗ broken-plugin\s+early EOF')
+        errors = [
+            line for line in CSI_PATTERN.sub(b'', raw).decode(errors='replace').splitlines()
+            if line.startswith('binit: plugin line')
+        ]
+        self.assertEqual(errors, [expected])
+
+        shutil.rmtree(self.state)
+        self.declare([[url]])
+        env = dict(self.base_env, TEST_GIT_DELAY='0.45', **fail)
+        env['PATH'] = f"{self.bin_dir}:{env.get('PATH', '')}"
+        piped = subprocess.run(
+            [str(BINARY), 'sync', '--state', str(self.state)],
+            capture_output=True,
+            env=env,
+            timeout=20,
+        )
+        self.assertNotEqual(piped.returncode, 0)
+        self.assertEqual(piped.stderr.decode(errors='replace').splitlines(), [expected])
 
     def test_disabled_progress_produces_byte_identical_output(self):
         url_a, _ = self.make_repo('plain-alpha')
@@ -307,6 +387,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         self.assertEqual(baseline.returncode, 0, baseline.stderr.decode(errors='replace'))
         self.assertEqual(baseline.stderr, b'')
         self.assertNotIn(b'\x1b', baseline.stdout)
+        self.assert_quiet_fetches('pipe')
 
         for label, extra, separate in (
             ('BINIT_PROGRESS=0', {'BINIT_PROGRESS': '0'}, False),
@@ -328,6 +409,13 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
                 self.assertEqual(err_out, b'', label)
                 for forbidden in (b'\x1b', b'Fetching', b'Fetched', '█'.encode(), '✓'.encode()):
                     self.assertNotIn(forbidden, pty_out + err_out, label)
+                self.assert_quiet_fetches(label)
+
+    def assert_quiet_fetches(self, label):
+        fetches = self.fetch_argv()
+        self.assertEqual(len(fetches), 1, (label, fetches))
+        self.assertIn('--quiet', fetches[0], label)
+        self.assertNotIn('--progress', fetches[0], label)
 
     def test_no_color_keeps_layout_and_emits_no_sgr_codes(self):
         url_a, pin_a = self.make_repo('nocolor-one')
@@ -423,7 +511,8 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         screen, lines = screen_lines(raw, 50, 24)
         text = '\n'.join(lines)
         self.assertFalse(screen.cursor.hidden)
-        self.assertIn('Fetched 2 plugins', text)
+        self.assertNotIn('Fetching', text, 'a live frame was left on screen')
+        self.assertEqual(text.count('Fetched 2 plugins'), 1, text)
         self.assertIn(pin_long[:7], text)
         self.assertIn(pin_short[:7], text)
 
@@ -439,6 +528,7 @@ os.execv(REAL_GIT, [REAL_GIT, *args])
         short_text = '\n'.join(short_lines)
         self.assertFalse(short_screen.cursor.hidden)
         self.assertIn('✓', short_text)
+        self.assertNotIn('Fetching', short_text, 'a live frame was left on screen')
         self.assertIn('synced 6 plugin lines into', short_text)
 
     def test_ssh_lock_pauses_drawing_and_resumes(self):

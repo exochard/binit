@@ -182,16 +182,74 @@ static void remove_poll_hook(void);
 static void detach_poll_hook(void);
 
 #ifdef BINIT_HIGHLIGHT
+extern int expand_aliases;
+extern int find_reserved_word(char *);
+
+/* Whether an alias leaves the next typed word in command position or opens a construct that the typed
+   words continue, as alias then='if true; then' does. Such a line cannot be read without expanding
+   the alias, so it stays uncolored; any other alias reads as a command whose arguments follow. */
+static bool alias_reshapes(const alias_t *alias)
+{
+    static const char *const openers[] = {"!", "[[", "case", "coproc", "do", "elif", "else", "for",
+                                          "function", "if", "in", "select", "then", "time", "until", "while", "{"};
+    for (int depth = 0; alias && depth < 8; ++depth) {
+        const char *value = alias->value;
+        size_t length = strlen(value), segment = 0;
+        while (length && strchr(" \t\n", value[length - 1])) --length;
+        if (!length) return true;
+        char quote = 0;
+        for (size_t i = 0; i < length; ++i) {
+            if (quote) {
+                if (value[i] == quote) quote = 0;
+                else if (value[i] == '\\' && quote == '"') ++i;
+            } else if (value[i] == '\\') {
+                ++i;
+            } else if (value[i] == '\'' || value[i] == '"') {
+                quote = value[i];
+            } else if (strchr(";|&\n(", value[i])) {
+                segment = i + 1;
+            }
+        }
+        if (quote || strchr("|&;({\\", value[length - 1])) return true;
+        size_t start = length;
+        while (start > segment && !strchr(" \t", value[start - 1])) --start;
+        for (size_t i = 0; i < sizeof openers / sizeof *openers; ++i)
+            if (strlen(openers[i]) == length - start && !memcmp(value + start, openers[i], length - start)) return true;
+        while (segment < length && strchr(" \t", value[segment])) ++segment;
+        size_t head = strcspn(value + segment, " \t");
+        char name[257];
+        if (!head || head >= sizeof name) return false;
+        memcpy(name, value + segment, head);
+        name[head] = '\0';
+        const alias_t *next = find_alias(name);
+        if (!next || next == alias) return false;
+        alias = next;
+    }
+    return true;
+}
+
 static bool alias_context_unknown(const char *line)
 {
     while (*line == ' ' || *line == '\t') ++line;
     size_t length = 0;
     while (line[length] && !strchr(" \t\n;|&()<>", line[length])) ++length;
-    if (!length || length > 256) return false;
+    if (!length || length > 256 || !expand_aliases) return false;
     char name[257];
     memcpy(name, line, length);
     name[length] = '\0';
-    return find_alias(name) != NULL;
+    const alias_t *alias = find_alias(name);
+    return alias && alias_reshapes(alias);
+}
+
+/* The text an alias expands to, for the highlighter to read the words a command really receives. */
+static const char *highlight_alias_value(const char *word, size_t length)
+{
+    char name[257];
+    if (!expand_aliases || !length || length >= sizeof name) return NULL;
+    memcpy(name, word, length);
+    name[length] = '\0';
+    const alias_t *alias = find_alias(name);
+    return alias ? alias->value : NULL;
 }
 #endif
 
@@ -285,8 +343,6 @@ static void move_to(int *row, int to_row, int to_column)
 #ifdef BINIT_HIGHLIGHT
 static bool highlighting_extended, highlighting_errors;
 static bool highlight_custom_styles;
-extern int expand_aliases;
-extern int find_reserved_word(char *);
 
 static const struct {
     const char *name;
@@ -465,35 +521,25 @@ static uint8_t highlight_command(char *name, bool quoted)
     return builtin ? HL_BUILTIN : HL_COMMAND;
 }
 
-static bool simple_alias(const alias_t *alias)
+/* The lookup kind for each role: a command, a file read, an argument, the argument being typed and a
+   file written. */
+static char highlight_kind(enum binit_highlight_role role)
 {
-    const char command_chars[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-";
-    const char value_chars[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./- =";
-    for (int depth = 0; alias && depth < 8; ++depth) {
-        size_t length = strnlen(alias->value, 257);
-        if (!length || length > 256 || (alias->flags & AL_EXPANDNEXT) ||
-            strspn(alias->value, value_chars) != length) return false;
-        const char *head = alias->value + strspn(alias->value, " ");
-        size_t size = strcspn(head, " ");
-        if (!size || strspn(head, command_chars) != size) return false;
-        char name[257];
-        memcpy(name, head, size);
-        name[size] = '\0';
-        if (find_reserved_word(name) >= 0) return false;
-        const alias_t *next = find_alias(name);
-        if (!next || next == alias) return true;
-        alias = next;
-    }
-    return false;
+    static const char kinds[] = {[HL_COMMAND_NAME] = 'c', [HL_PATH_NAME] = 'p', [HL_ARGUMENT_NAME] = 'a',
+                                 [HL_PARTIAL_NAME] = 'q', [HL_OUTPUT_NAME] = 'o'};
+    return kinds[role];
 }
 
-static uint8_t highlight_path_color(char result)
+/* Only a file that a command reads, or a written file whose directory is missing, is an error; an
+   argument that names no file is an ordinary word. 'r' marks the start of an existing name and 'w' a
+   new file in an existing directory. */
+static uint8_t highlight_path_color(char kind, char result)
 {
     switch (result) {
         case 'e': return HL_EXTERNAL;
         case 'm': return HL_MISSING;
-        case 'p': return HL_PATH;
-        case 'n': return HL_MISSING_PATH;
+        case 'p': case 'r': return HL_PATH;
+        case 'n': return kind == 'p' || kind == 'o' ? HL_MISSING_PATH : HL_PLAIN;
         default: return HL_PLAIN;
     }
 }
@@ -518,9 +564,10 @@ static void highlight_live(uint8_t *colors, const struct binit_highlight_tokens 
         bool quoted;
         if (!highlight_literal(scope, name, &quoted)) continue;
         bool command = scope.role == HL_COMMAND_NAME;
+        char kind = highlight_kind(scope.role);
         uint8_t color = command ? highlight_command(name, quoted) : HL_PLAIN;
         if (color != HL_COMMAND && command) {
-            if (i == 0 && color == HL_ALIAS && !simple_alias(find_alias(name))) {
+            if (i == 0 && color == HL_ALIAS && alias_reshapes(find_alias(name))) {
                 memset(colors, HL_PLAIN, (size_t)rl_end);
                 request->size = 0;
             }
@@ -528,8 +575,8 @@ static void highlight_live(uint8_t *colors, const struct binit_highlight_tokens 
             if (!request->size) return;
         } else {
             size_t at = request->size + 1u;
-            if (usable && highlight_field(request, command ? 'c' : 'p', name)) {
-                kinds[request->count] = command ? 'c' : 'p';
+            if (usable && highlight_field(request, kind, name)) {
+                kinds[request->count] = kind;
                 names[request->count] = request->frame + at;
                 pending[request->count++] = scope;
             }
@@ -555,7 +602,7 @@ static void highlight_live(uint8_t *colors, const struct binit_highlight_tokens 
     for (size_t i = 0; i < request->count; ++i) {
         uint8_t color = HL_PLAIN;
         if (resolved) {
-            color = highlight_path_color(highlight_result[i]);
+            color = highlight_path_color(kinds[i], highlight_result[i]);
         } else {
             for (size_t j = 0; j < highlight_shown_count; ++j) {
                 if (highlight_shown[j].start == pending[i].start && highlight_shown[j].kind == kinds[i] &&
@@ -626,7 +673,8 @@ static bool paint_colors(const struct binit_layout *layout, int columns, int *ro
     if ((size_t)rl_end > sizeof colors) return false;
     if (highlighting_extended) {
         struct binit_highlight_tokens tokens;
-        if (!binit_highlight_extended(rl_line_buffer, (size_t)rl_end, (size_t)rl_point, colors, &tokens)) return false;
+        if (!binit_highlight_extended(rl_line_buffer, (size_t)rl_end, (size_t)rl_point, colors, &tokens,
+                                      highlight_alias_value)) return false;
         if (tokens.count) highlight_live(colors, &tokens);
     } else if (alias_context_unknown(rl_line_buffer)) memset(colors, 0, (size_t)rl_end);
     else if (!binit_highlight(rl_line_buffer, (size_t)rl_end, colors)) return false;

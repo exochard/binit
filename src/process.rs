@@ -193,7 +193,7 @@ impl Drop for OwnedGroup {
 const PROMPT_OUTPUT_LIMIT: usize = 512;
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(1);
 const HIGHLIGHT_CONTEXT_LIMIT: usize = 16_384;
-const HIGHLIGHT_TOKEN_LIMIT: usize = 24;
+const HIGHLIGHT_TOKEN_LIMIT: usize = 64;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn prompt_permissions(command: &mut Command) {
@@ -531,6 +531,36 @@ fn accessible_executable(path: &Path) -> bool {
     })
 }
 
+fn existence(target: &Path) -> u8 {
+    match target.try_exists() {
+        Ok(true) => b'p',
+        Ok(false) => b'n',
+        Err(_) => b'?',
+    }
+}
+
+/// Whether a partly typed path is the start of an entry in its directory. Reading stops after a
+/// bounded number of entries so a huge directory cannot hold the answer.
+fn begins_a_name(target: &Path) -> bool {
+    const ENTRY_LIMIT: usize = 8192;
+    let bytes = target.as_os_str().as_bytes();
+    let (directory, prefix) = match bytes.iter().rposition(|&byte| byte == b'/') {
+        Some(0) => (Path::new("/"), &bytes[1..]),
+        Some(at) => (Path::new(OsStr::from_bytes(&bytes[..at])), &bytes[at + 1..]),
+        None => (Path::new("."), bytes),
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return false;
+    };
+    entries
+        .take(ENTRY_LIMIT)
+        .flatten()
+        .any(|entry| entry.file_name().as_bytes().starts_with(prefix))
+}
+
 pub(super) fn resolve_highlight_paths() -> Result<()> {
     let mut frame = Vec::new();
     io::stdin()
@@ -578,10 +608,19 @@ pub(super) fn resolve_highlight_paths() -> Result<()> {
                 };
                 if found { b'e' } else { b'm' }
             }
-            b'p' => match target.try_exists() {
-                Ok(true) => b'p',
-                Ok(false) => b'n',
-                Err(_) => b'?',
+            b'p' | b'a' => existence(target),
+            b'o' => match existence(target) {
+                b'n' if target
+                    .parent()
+                    .is_none_or(|parent| parent.as_os_str().is_empty() || parent.is_dir()) =>
+                {
+                    b'w'
+                }
+                result => result,
+            },
+            b'q' => match existence(target) {
+                b'n' if begins_a_name(target) => b'r',
+                result => result,
             },
             _ => return Ok(()),
         };

@@ -33,6 +33,11 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Changed
 
+- Extended highlighting underlines every argument that names an existing
+  file, and the word being typed while it begins one. It reads aliases
+  through to their expansion, colors the command after `sudo`, `env`,
+  `time` and similar commands, and colors test operators, arithmetic
+  delimiters, `$'...'` strings, descriptor duplication and function names.
 - Unified CLI, shell runtime, progress, and native editor styling onto a
   shared palette and formatting module (`NO_COLOR` and dumb terminals
   suppress ANSI color codes; `--json` output is unchanged).
@@ -58,6 +63,12 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
   1,000 distinct matches, newest first.
 
 ### Fixed
+
+- Stopped extended highlighting from marking URLs, Git refs and other
+  arguments that name no file as missing paths. A file that `>` creates is
+  red only when its directory is missing.
+- Kept colors on lines that start with an alias containing pipes, quotes or
+  expansions.
 
 - Preserved queued input during a native prompt wait and restored terminal
   state on cancellation.

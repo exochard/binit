@@ -11,9 +11,12 @@ enum binit_highlight_color {
 };
 
 #define BINIT_HIGHLIGHT_LIMIT 4096u
-#define BINIT_HIGHLIGHT_TOKENS 24u
+#define BINIT_HIGHLIGHT_TOKENS 64u
 
-enum binit_highlight_role { HL_COMMAND_NAME, HL_PATH_NAME };
+/* What a looked-up word is: a command, a file the command reads (missing is an error), an argument
+   (underlined only when it exists), the argument under the cursor (also underlined while it is the
+   start of an existing name) or a file the command writes (missing is fine while its directory exists). */
+enum binit_highlight_role { HL_COMMAND_NAME, HL_PATH_NAME, HL_ARGUMENT_NAME, HL_PARTIAL_NAME, HL_OUTPUT_NAME };
 
 struct binit_highlight_token {
     uint16_t start, end;
@@ -26,8 +29,11 @@ struct binit_highlight_tokens {
 };
 
 int binit_highlight(const char *line, size_t length, uint8_t *colors);
-int binit_highlight_extended(const char *line, size_t length, size_t cursor,
-                            uint8_t *colors, struct binit_highlight_tokens *tokens);
+/* The text an alias expands to, or NULL when the word is no alias. */
+typedef const char *(*binit_highlight_alias_fn)(const char *word, size_t length);
+
+int binit_highlight_extended(const char *line, size_t length, size_t cursor, uint8_t *colors,
+                            struct binit_highlight_tokens *tokens, binit_highlight_alias_fn alias);
 void binit_highlight_clear(void);
 void binit_highlight_errors(const char *line, size_t length, uint8_t *colors);
 #endif

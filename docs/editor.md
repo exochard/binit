@@ -91,17 +91,28 @@ statement is colored while it is typed: in `for f in a b; do echo "$f"` the
 keywords, the variable and the command are colored before `done` exists, a word
 in command position after `then`, `do`, `;`, `|` or `&&` is colored as a
 command, and an unterminated quote is shown as a string to the end of the line.
-Initial command aliases are rendered without colors because their expansion may
-change the parse context. Syntax highlighting is experimental.
+A line that starts with an alias is colored as the command it expands to. An
+alias that ends in a separator or an opening keyword, such as
+`alias then='if true; then'`, leaves the line uncolored, because the typed
+words continue inside its expansion. Syntax highlighting is experimental.
 
 Set `BINIT_HIGHLIGHT_EXTENDED=1` for alias, function and builtin styles,
-literal command and path checks, options, parameter expansions, substitution
-and redirection delimiters, bracket pairing, and recognized Git subcommands.
-An initial alias to a simple command keeps its argument colors. When the alias
-contains shell syntax, only the alias name is colored. Name and path checks
-run after the next idle interval, for up to 24 literal tokens and at most
-one second per request. Input cancels the request. Results are style codes
-for the matching tokens, with no shell evaluation.
+literal command and path checks, options, parameter expansions, substitution,
+arithmetic and redirection delimiters, test operators, function names,
+bracket pairing, and recognized Git subcommands. Aliases are read through to
+the words they expand to: after `alias g=git`, `g status` colors `status` as
+a Git subcommand. `sudo`, `env`, `command`, `exec`, `nice`, `time`, `timeout`,
+`xargs` and similar commands skip their own options and color the command
+they run.
+
+Name and path checks run after the next idle interval, for up to 64 literal
+words and at most one second per request. A command that is not found is red.
+An argument that names an existing file is underlined and any other argument
+stays plain, so a URL or `origin/main` is never marked. The word being typed
+is also underlined while it begins an existing name. A file read by `<` is
+red when it is missing; a file written by `>` is red only when its directory
+is missing. Input cancels the request. Results are style codes for the
+matching words, with no shell evaluation.
 
 The extended mode defaults to `0`. `BINIT_HIGHLIGHT_STYLES` defaults to an
 empty override list. Set terminal styles with a value such as

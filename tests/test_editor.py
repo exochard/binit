@@ -55,7 +55,8 @@ class EditorTests(unittest.TestCase):
                 self.assertEqual(session.capture()[1], 'echo naïve example')
 
     def test_previous_command_strategy_prefers_the_matching_predecessor(self):
-        extra = ("BINIT_SUGGESTION_STRATEGIES=previous,history\n"
+        # The repeated entry must stay twice whatever HISTCONTROL the caller exports.
+        extra = ("BINIT_SUGGESTION_STRATEGIES=previous,history\nHISTCONTROL=\n"
                  "history -s 'echo context'\nhistory -s 'git cherry-pick'\n"
                  "history -s 'echo unrelated'\nhistory -s 'git checkout'\n"
                  "history -s 'echo context'\nbinit_complete editor suggestions on\n")
@@ -305,16 +306,25 @@ class EditorTests(unittest.TestCase):
             "binit_complete editor highlighting on\n"
         )
         for mode in ('emacs', 'vi'):
-            for line, painted in (
-                    ('ls', b'\x1b[92mls'),
-                    ('binit-no-such-command-781', b'\x1b[91mbinit-no-such-command-781'),
-                    ('echo ./present ./absent', b'\x1b[95m./absent')):
+            # An argument is underlined when it names a file and stays plain otherwise; only a file
+            # read, or a file written into a missing directory, is marked missing.
+            for line, painted, plain in (
+                    ('ls', b'\x1b[92mls', None),
+                    ('binit-no-such-command-781', b'\x1b[91mbinit-no-such-command-781', None),
+                    ('echo ./present ./absent present', b'\x1b[94mpresent', b'./absent'),
+                    ('cat < ./absent', b'\x1b[95m./absent', None),
+                    ('echo x > ./new.txt; echo x > ./absent/new.txt', b'\x1b[95m./absent/new.txt', b'./new.txt'),
+                    ('cat pres', b'\x1b[94mpres', None)):
                 with self.subTest(line=line, mode=mode), Session(extra=extra, framework=True, mode=mode) as session:
                     (session.directory / 'present').touch()
                     session.send(line)
                     session.wait(lambda: painted in session.transcript)
                     if 'present' in line:
                         self.assertIn(b'\x1b[94m./present', session.transcript)
+                    if plain:
+                        session.pump(.2)
+                        styled = re.compile(rb'\x1b\[(?!0m)[0-9;]*m' + re.escape(plain))
+                        self.assertIsNone(styled.search(bytes(session.transcript)))
                     self.assertEqual(session.capture()[1], line)
                     session.send(b'\x03')
                     session.wait(lambda: session.screen.cursor.x == len(PROMPT) and
@@ -365,7 +375,7 @@ class EditorTests(unittest.TestCase):
                  "binit_complete editor highlighting on\n")
         for mode in ('emacs', 'vi'):
             for line, painted in (('binit-no-such-cmd', b'\x1b[91mbinit-no-such-cmd'),
-                                  ('echo ./absent', b'\x1b[95m./absent')):
+                                  ('cat < ./absent', b'\x1b[95m./absent')):
                 with self.subTest(mode=mode, line=line), Session(extra=extra, framework=True, mode=mode) as session:
                     settle(session)
                     session.send(line)

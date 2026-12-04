@@ -17,6 +17,43 @@ static void expect(const char *line, const char *digits)
         }
 }
 
+static const char *alias_fixture(const char *word, size_t length)
+{
+    if (length == 1 && word[0] == 'g') return "git";
+    if (length == 5 && !memcmp(word, "pacup", 5)) return "sudo pacman -Syu";
+    if (length == 3 && !memcmp(word, "duh", 3)) return "du -sh * | sort -h";
+    if (length == 2 && !memcmp(word, "ls", 2)) return "ls --color=auto";
+    if (length == 4 && !memcmp(word, "dots", 4)) return "git --git-dir=$HOME/.dotfiles --work-tree=$HOME";
+    return NULL;
+}
+
+/* Colors are written one character each, 0-9 then a-j; tokens as role letter, start and end. */
+static void expect_extended(const char *line, size_t cursor, const char *digits, const char *tokens)
+{
+    static const char roles[] = "cpaqo", scale[] = "0123456789abcdefghij";
+    uint8_t colors[4096];
+    struct binit_highlight_tokens found;
+    size_t length = strlen(line);
+    assert(strlen(digits) == length);
+    binit_highlight_clear();
+    assert(binit_highlight_extended(line, length, cursor, colors, &found, alias_fixture));
+    for (size_t n = 0; n < length; ++n)
+        if (scale[colors[n]] != digits[n]) {
+            fprintf(stderr, "%s: byte %zu is %c, want %c\n", line, n, scale[colors[n]], digits[n]);
+            assert(0);
+        }
+    char listed[512] = "";
+    for (size_t i = 0; i < found.count; ++i) {
+        size_t used = strlen(listed);
+        snprintf(listed + used, sizeof listed - used, "%s%c%u-%u", i ? " " : "", roles[found.items[i].role],
+                 found.items[i].start, found.items[i].end);
+    }
+    if (strcmp(listed, tokens) != 0) {
+        fprintf(stderr, "%s: tokens %s, want %s\n", line, listed, tokens);
+        assert(0);
+    }
+}
+
 static void expect_incremental(const char *prefix, const char *line)
 {
     uint8_t first[4096], second[4096];
@@ -51,7 +88,8 @@ int main(void)
     }
     expect("for f in a b; do echo \"$f\"", "5550" "4" "0" "55" "000000" "55" "0" "3333" "0" "2242");
     expect("while true; do sleep 1", "55555" "0" "3333" "00" "55" "0" "33333" "00");
-    expect("if [[ -n $HOME ]]; then ls", "55" "00000000" "4444" "00000" "5555" "0" "33");
+    expect("if [[ -n $HOME ]]; then ls", "55" "0" "55" "00000" "4444" "0" "55" "00" "5555" "0" "33");
+    expect("echo $'a\\n' $\"b\"", "3333" "0" "222222" "0" "0222");
     expect("if true; then ec", "55" "0" "3333" "00" "5555" "0" "33");
     expect("echo \"open", "3333" "0" "22222");
     expect("echo 'open", "3333" "0" "22222");
@@ -67,6 +105,30 @@ int main(void)
     expect_error("echo 'open", (size_t)-1);
     expect_error("echo \"| |\"", (size_t)-1);
     expect_error("cat <<EOF\nbody\n", (size_t)-1);
+    /* Precommands name the command after their options and values. */
+    expect_extended("sudo -u root systemctl status", 29, "3333" "0" "dd" "000000" "333333333" "0000000",
+                    "c0-4 a8-12 c13-22 q23-29");
+    expect_extended("env -u X FOO=1 make", 0, "333" "0" "dd" "000" "444" "000" "3333", "c0-3 a7-8 c15-19");
+    expect_extended("timeout 5 git log", 0, "3333333" "000" "333" "0" "iii", "c0-7 c10-13");
+    expect_extended("command -v ls", 0, "3333333" "0" "dd" "0" "33", "c0-7 c11-13");
+    /* Aliases are read through to the words they expand to. */
+    expect_extended("g status", 0, "3" "0" "iiiiii", "c0-1");
+    expect_extended("pacup foo", 0, "33333" "0000", "c0-5 a6-9");
+    expect_extended("dots status", 0, "3333" "0" "iiiiii", "c0-4");
+    expect_extended("git --git-dir=$H log", 0, "333" "0" "dddddddddddd" "0" "iii", "c0-3");
+    expect_extended("duh dir", 0, "333" "0000", "c0-3 a4-7");
+    expect_extended("ls -la /tmp", 0, "33" "0" "ddd" "00000", "c0-2 a7-11");
+    /* Redirections: a read file, a written file and a duplicated descriptor. */
+    expect_extended("cat < in.txt", 0, "333" "0" "g" "0000000", "c0-3 p6-12");
+    expect_extended("echo hi > new.txt", 0, "3333" "0000" "g" "00000000", "c0-4 a5-7 o10-17");
+    expect_extended("echo a 2>&1", 0, "3333" "000" "ggg" "g", "c0-4 a5-6");
+    expect_extended("cat <<EOF", 9, "333" "0" "gg" "000", "c0-3");
+    /* Tests, arithmetic and functions. */
+    expect_extended("[[ -f a.txt ]]", 4, "55" "0" "dd" "0000000" "55", "a6-11");
+    expect_extended("echo $((x+1))", 0, "3333" "0" "fff" "4" "00" "ff", "c0-4");
+    expect_extended("f() { :; }", 0, "7" "00000" "3" "000", "c6-7");
+    /* The word being typed is looked up as the start of a name. */
+    expect_extended("cat fi", 6, "333" "000", "c0-3 q4-6");
     binit_highlight_clear();
     return 0;
 }

@@ -65,7 +65,8 @@ Tab opens a menu of Bash's own completions. Arrows, hjkl, Tab and Shift-Tab
 move through it, `/` filters, Enter inserts and Esc cancels. Directories end
 in `/` and files take their `LS_COLORS`. When nothing begins with the typed
 word, Tab looks for it inside names instead: `cat report` finds
-`2026-report.pdf`. As you type, the
+`2026-report.pdf`. On a pattern such as `*.log`, Tab lists the matching
+files and `*` inserts all of them. As you type, the
 newest matching history entry appears as a dim suggestion; Right, Ctrl-F or
 End accepts it. Ctrl-R searches history and Enter inserts the match without
 running it. Ctrl-Backspace deletes the previous word.

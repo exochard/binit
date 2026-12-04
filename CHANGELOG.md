@@ -6,6 +6,9 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Added
 
+- Tab on a pattern such as `*.log` lists the files it matches; `*` in that
+  menu inserts all of them. A pattern without matches is retried with a
+  trailing `*`.
 - Added a fallback to the completion menu: when no candidate begins with the
   typed word, Tab opens the menu filtered by that text as a substring, then
   as letters in order.

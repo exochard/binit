@@ -41,6 +41,12 @@ does. When no candidate begins with the typed word, the module completes an
 empty word in its place, keeping any directory part, and opens the menu
 filtered by the typed text: as a substring first, then as letters in order.
 Esc then restores the typed word.
+
+A word holding an unquoted pattern, such as `*.log`, lists the files Bash
+would expand it to, following `nocaseglob`, `dotglob`, `extglob` and
+`globstar`. A pattern that matches nothing is tried again with `*` after it,
+as Bash's `glob-complete-word` does. Enter puts the chosen file in place of
+the pattern and `*` puts every match, each quoted as one word.
 Resizing closes the menu while preserving input. Terminal control characters
 in candidates are escaped for display; insertion retains the original value.
 Readline handles pasted text after the menu closes.

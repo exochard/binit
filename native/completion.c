@@ -92,6 +92,9 @@ struct context {
     int typed_point;
     /* Readline's bell style, silenced while the first attempt may find nothing. */
     char bell_style[16];
+    /* A menu of the files a typed pattern matches; `*` inserts every one. */
+    char **glob_matches;
+    bool glob, insert_all;
 };
 
 struct binding {
@@ -1566,10 +1569,12 @@ static void paint_menu(struct context *ctx)
         static const char *const menu_browse[] = {"tab next  hjkl move  / filter  enter insert  esc close",
                                                   "tab next  / filter  esc close", "/ filter  esc close"};
         static const char *const menu_filter[] = {"enter insert  esc close", "esc close"};
+        static const char *const glob_browse[] = {"tab next  hjkl move  * all  / filter  enter insert  esc close",
+                                                  "* all  / filter  esc close", "* all  esc close"};
         const char *const *tiers = ctx->history_cycling ? (ctx->filtering ? scoped_search : scoped_browse) :
                                    ctx->history ? (ctx->filtering ? history_search : history_browse) :
-                                   (ctx->filtering ? menu_filter : menu_browse);
-        size_t count = tiers == menu_browse ? 3 : 2;
+                                   ctx->filtering ? menu_filter : ctx->glob ? glob_browse : menu_browse;
+        size_t count = tiers == menu_browse || tiers == glob_browse ? 3 : 2;
         const char *keys = tiers[count - 1];
         for (size_t i = 0; i < count; ++i)
             if (strlen(tiers[i]) <= (size_t)ctx->columns - 1) {keys = tiers[i]; break;}
@@ -1746,6 +1751,10 @@ static int picker(struct context *ctx)
             ctx->history_scope = (ctx->history_scope + 1) % (HISTORY_SESSION + 1);
             refresh_history_results(ctx, true);
         } else if (!ctx->filtering && key == '/') ctx->filtering = true;
+        else if (ctx->glob && !ctx->filtering && key == '*') {
+            ctx->insert_all = true;
+            break;
+        }
         else if (ctx->history && history_delete_enabled && !ctx->filtering && key == 'x' && ctx->menu.count)
             select_history_delete(ctx);
         else if (ctx->filtering && (key == 127 || key == 8)) {
@@ -2353,6 +2362,7 @@ static void completion_cleanup(void *data)
     binit_menu_free(&ctx->menu);
     free(ctx->kinds);
     free(ctx->typed_line);
+    if (ctx->glob_matches) strvec_dispose(ctx->glob_matches);
     free(ctx->delete_text);
     free(ctx->line);
     free(ctx);
@@ -2498,6 +2508,80 @@ static void retry_by_substring(struct context *ctx, int key)
     restore_typed_line(ctx);
 }
 
+extern char **shell_glob_filename(const char *, int);
+extern char *glob_error_return;
+extern int unquoted_glob_pattern_p(char *);
+extern int disallow_filename_globbing;
+
+/* Replaces the text from start to end with the files, each quoted as one word, as one undo step. */
+static void insert_files(int start, int end, char *const *files, size_t count)
+{
+    rl_begin_undo_group();
+    rl_delete_text(start, end);
+    rl_point = start;
+    for (size_t i = 0; i < count; ++i) {
+        char *quoted = sh_backslash_quote(files[i], NULL, 0);
+        if (i) rl_insert_text(" ");
+        rl_insert_text(quoted ? quoted : files[i]);
+        free(quoted);
+    }
+    rl_end_undo_group();
+}
+
+/* Tab on a word holding an unquoted pattern, such as `*.txt`, lists the files Bash would expand it to,
+   following nocaseglob, dotglob, extglob and globstar. Enter puts the chosen file in place of the
+   pattern and `*` puts all of them. Returns false when the word is no pattern or matches nothing. */
+static bool glob_menu(struct context *ctx)
+{
+    if (disallow_filename_globbing) return false;
+    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
+    int start = ctx->point, end = ctx->point;
+    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
+    while (ctx->line[end] && !strchr(breaks, ctx->line[end])) ++end;
+    if (end == start || end - start > 4095) return false;
+    char word[4096];
+    memcpy(word, ctx->line + start, (size_t)(end - start));
+    word[end - start] = '\0';
+    if (strpbrk(word, "'\"$`") || !unquoted_glob_pattern_p(word)) return false;
+    // As Bash's glob-complete-word does, a pattern that matches nothing is tried again with `*` after it.
+    char **matches = NULL;
+    size_t count = 0;
+    for (int attempt = 0; attempt < 2 && !count; ++attempt) {
+        char pattern[4097];
+        snprintf(pattern, sizeof pattern, "%s%s", word, attempt ? "*" : "");
+        char *expanded = pattern[0] == '~' ? tilde_expand(pattern) : NULL;
+        if (matches) strvec_dispose(matches);
+        matches = shell_glob_filename(expanded ? expanded : pattern, 0);
+        free(expanded);
+        // Bash answers a pattern that matches nothing with its error marker as well.
+        if (matches == &glob_error_return) matches = NULL;
+        while (matches && matches[count]) ++count;
+    }
+    if (!count || count > BINIT_MENU_LIMIT) {
+        if (matches) strvec_dispose(matches);
+        return false;
+    }
+    ctx->glob_matches = matches;
+    if (count == 1) {
+        insert_files(start, end, matches, 1);
+        return true;
+    }
+    if (binit_menu_init(&ctx->menu, (const char *const *)matches, count) != 0) return false;
+    ctx->filenames = ctx->glob = ctx->captured = true;
+    size_t shown = strlen(word) < sizeof ctx->word - 1u ? strlen(word) : sizeof ctx->word - 1u;
+    while (shown && shown < strlen(word) && ((unsigned char)word[shown] & 0xc0u) == 0x80u) --shown;
+    memcpy(ctx->word, word, shown);
+    ctx->word[shown] = '\0';
+    int selected = enabled ? picker(ctx) : 0;
+    rl_point = ctx->point;
+    if (ctx->insert_all) {
+        insert_files(start, end, matches, count);
+    } else if (selected > 0) {
+        insert_files(start, end, matches + selected - 1, 1);
+    }
+    return true;
+}
+
 static int native_complete(int count, int key)
 {
 restart:;
@@ -2521,6 +2605,16 @@ restart:;
     active = ctx;
     begin_unwind_frame("binit-completion");
     add_unwind_protect(completion_cleanup, ctx);
+    if (glob_menu(ctx)) {
+        bool resume = ctx->bare_escape && !ctx->resized;
+        replay_input(ctx, NULL, 0);
+        run_unwind_frame("binit-completion");
+        if (resume) {
+            rl_redisplay();
+            if (resume_after_escape()) {count = 1; key = '\t'; goto restart;}
+        }
+        return 0;
+    }
     rl_completion_display_matches_hook = capture;
     rl_completion_query_items = 0;
     rl_variable_bind("show-all-if-ambiguous", "on");

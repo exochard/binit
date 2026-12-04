@@ -336,6 +336,24 @@ class CompletionTests(unittest.TestCase):
             self.assertFalse(session.panel)
             self.assertEqual(session.capture()[1], 'printf "%s" zzzq')
 
+    def test_tab_on_a_pattern_lists_the_files_it_matches(self):
+        with Session(values=3) as session:
+            (session.directory / "beta.md").touch()
+            session.open('printf "%s" *.t')
+            self.assertIn("alpha 00.txt", session.text)
+            self.assertNotIn("beta.md", session.text)
+            session.send(b"\t\r")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], 'printf "%s" alpha\\ 01.txt')
+        with Session(values=3) as session:
+            session.open('printf "%s" alpha*', " --keep")
+            session.send(b"*")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(shlex.split(session.capture()[1])[2:],
+                             ["alpha 00.txt", "alpha 01.txt", "alpha 02.txt", "--keep"])
+            session.send(b"\x1f")
+            self.assertEqual(session.capture()[1], 'printf "%s" alpha* --keep')
+
     def test_cancellation_restores_line_and_point(self):
         with Session() as session:
             session.send(b"demo_cmd va --keep\x02\x02\x02\x02\x02\x02\x02")

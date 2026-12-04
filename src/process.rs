@@ -192,6 +192,8 @@ impl Drop for OwnedGroup {
 
 const PROMPT_OUTPUT_LIMIT: usize = 512;
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Manual page lookups; the shell gives up on them after 1.5 s.
+const MANUAL_TIMEOUT: Duration = Duration::from_millis(1400);
 const HIGHLIGHT_CONTEXT_LIMIT: usize = 16_384;
 const HIGHLIGHT_TOKEN_LIMIT: usize = 64;
 const OPTION_LIST_LIMIT: usize = 64 * 1024;
@@ -284,7 +286,7 @@ fn prompt_permissions(command: &mut Command) {
 fn prompt_output(
     mut output: ChildStdout,
     pid: u32,
-    started: Instant,
+    deadline: Instant,
     cancel_fd: RawFd,
     limit: usize,
 ) -> io::Result<Option<Vec<u8>>> {
@@ -307,8 +309,7 @@ fn prompt_output(
     };
     let mut eof = false;
     let mut exited = false;
-    while started.elapsed() < PROMPT_TIMEOUT
-        && (cancel_fd >= 0 || INTERRUPTED.load(Ordering::Relaxed) == 0)
+    while Instant::now() < deadline && (cancel_fd >= 0 || INTERRUPTED.load(Ordering::Relaxed) == 0)
     {
         let mut poll = [
             libc::pollfd {
@@ -405,11 +406,11 @@ pub(super) fn run_prompt_worker(arguments: &[OsString]) -> Result<()> {
         .env_remove("SHELLOPTS")
         .env_remove("BASHOPTS")
         .stdin(Stdio::null());
-    run_local_worker(command, started, PROMPT_OUTPUT_LIMIT)
+    run_local_worker(command, started + PROMPT_TIMEOUT, PROMPT_OUTPUT_LIMIT)
 }
 
-fn run_local_worker(command: Command, started: Instant, limit: usize) -> Result<()> {
-    if let Some(bytes) = capture_prompt(command, started, libc::STDIN_FILENO, limit)? {
+fn run_local_worker(command: Command, deadline: Instant, limit: usize) -> Result<()> {
+    if let Some(bytes) = capture_prompt(command, deadline, libc::STDIN_FILENO, limit)? {
         io::stdout().write_all(&bytes)?;
     }
     Ok(())
@@ -417,7 +418,7 @@ fn run_local_worker(command: Command, started: Instant, limit: usize) -> Result<
 
 fn capture_prompt(
     mut command: Command,
-    started: Instant,
+    deadline: Instant,
     cancel_fd: RawFd,
     limit: usize,
 ) -> Result<Option<Vec<u8>>> {
@@ -431,7 +432,7 @@ fn capture_prompt(
     let result = prompt_output(
         child.stdout.take().expect("piped stdout"),
         child.id(),
-        started,
+        deadline,
         cancel_fd,
         limit,
     );
@@ -453,7 +454,7 @@ pub(super) fn run_git_branch(directory: &OsStr) -> Result<()> {
             .arg(directory)
             .args(arguments)
             .stdin(Stdio::null());
-        let bytes = capture_prompt(git, started, -1, OUTPUT_LIMIT)?;
+        let bytes = capture_prompt(git, started + PROMPT_TIMEOUT, -1, OUTPUT_LIMIT)?;
         if INTERRUPTED.load(Ordering::Relaxed) != 0 {
             return Err(io::Error::from(io::ErrorKind::Interrupted).into());
         }
@@ -522,10 +523,9 @@ pub(super) fn run_highlight_worker() -> Result<()> {
     // An option list is far longer than one byte per looked-up word, and a large manual page can
     // take most of a second to render. The shell waits 1.5 s for these, so they get 0.4 s more.
     if bytes.starts_with(b"O\0") || bytes.starts_with(b"W\0") {
-        let later = started + Duration::from_millis(400);
-        return run_local_worker(command, later, OPTION_LIST_LIMIT);
+        return run_local_worker(command, started + MANUAL_TIMEOUT, OPTION_LIST_LIMIT);
     }
-    run_local_worker(command, started, PROMPT_OUTPUT_LIMIT)
+    run_local_worker(command, started + PROMPT_TIMEOUT, PROMPT_OUTPUT_LIMIT)
 }
 
 fn accessible_executable(path: &Path) -> bool {
@@ -876,12 +876,16 @@ pub(super) fn resolve_highlight_paths() -> Result<()> {
         return Ok(());
     };
     let home = Path::new(OsStr::from_bytes(home));
+    // A reply to O or W starts with its letter, so the shell can tell an answer without entries from
+    // a lookup that timed out and printed nothing.
     if search == b"W" {
+        io::stdout().write_all(b"W\n")?;
         io::stdout().write_all(&manual_summaries(fields, path, home))?;
         return Ok(());
     }
     if search == b"O" {
         // Each name is a manual page to try in order, such as git-commit before git.
+        io::stdout().write_all(b"O\n")?;
         for name in fields {
             let options = manual_options(name, path, home);
             if !options.is_empty() {

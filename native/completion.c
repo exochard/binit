@@ -2377,13 +2377,24 @@ static void disable_keys(void)
 static bool expand_abbreviation(int end)
 {
     const char *line = rl_line_buffer;
-    if (!line || end < 1 || end > rl_end) return false;
+    // Only the first line of a command at the top-level prompt: a continuation, a here-document
+    // body or `read -e` input is text, not a command.
+    if (!line || end < 1 || end > rl_end || !interactive_shell || executing_builtin || running_trap ||
+        parse_and_execute_level || get_current_prompt_level() != 1) return false;
     int begin = end;
     while (begin > 0 && !strchr(" \t\n;|&()<>'\"`$\\{}=", line[begin - 1])) --begin;
     if (begin == end || end - begin > 64) return false;
     int before = begin;
     while (before > 0 && (line[before - 1] == ' ' || line[before - 1] == '\t')) --before;
-    if (before > 0 && !strchr(";|&(\n", line[before - 1])) return false;
+    if (before > 0) {
+        char separator = line[before - 1], previous = before > 1 ? line[before - 2] : '\0';
+        int escapes = 0;
+        while (before - 2 - escapes >= 0 && line[before - 2 - escapes] == '\\') ++escapes;
+        // Not after `>&` or `<&`, which take a descriptor or file, nor inside `((` arithmetic.
+        if (!strchr(";|&(\n", separator) || escapes % 2 || (separator == '&' && strchr("<>", previous)) ||
+            (separator == '(' && previous == '('))
+            return false;
+    }
     bool single = false, twin = false;
     for (int i = 0; i < begin; ++i) {
         if (line[i] == '\\' && !single) ++i;
@@ -2426,6 +2437,7 @@ static int enable_abbreviations(void)
     if ((rl_readline_state & RL_STATE_INITIALIZED) == 0 || !term || strcmp(term, "dumb") == 0) return EXECUTION_FAILURE;
     static const char *const names[] = {"emacs-standard", "vi-insert", "vi-command"};
     static const int keys[] = {' ', '\r', '\n'};
+    size_t taken = 0;
     for (size_t i = 0; i < 3; ++i) {
         Keymap map = rl_get_keymap_by_name(names[i]);
         for (size_t j = 0; map && j < 3; ++j) {
@@ -2434,7 +2446,12 @@ static int enable_abbreviations(void)
             if ((i == 2 && keys[j] == ' ') || map[keys[j]].type != ISFUNC || map[keys[j]].function != original) continue;
             history_bind(&abbreviation_keys[i][j], map, keys[j], original,
                          keys[j] == ' ' ? abbreviation_space : abbreviation_accept);
+            ++taken;
         }
+    }
+    if (!taken) {
+        builtin_error("abbreviations: the space and return keys have custom bindings");
+        return EXECUTION_FAILURE;
     }
     abbreviations_enabled = true;
     return EXECUTION_SUCCESS;
@@ -2777,7 +2794,7 @@ static bool command_words(const struct context *ctx, int start, struct command_w
     }
     // The options of each precommand that take the next word as their value.
     static const struct {const char *name, *valued;} precommands[] = {
-        {"builtin", ""}, {"command", ""}, {"doas", "Cu"}, {"env", "CSu"}, {"exec", "a"},
+        {"builtin", ""}, {"command", ""}, {"doas", "uC"}, {"env", "CSu"}, {"exec", "a"},
         {"nice", "n"}, {"nohup", ""}, {"sudo", "CDghpRrTtUu"}, {"time", ""}};
     const char *valued = NULL;
     size_t at = 0, literal = COMMAND_WORDS;
@@ -2926,7 +2943,13 @@ static const char *command_options(const struct context *ctx, int start)
     const char *path = get_string_value("PATH"), *home = get_string_value("HOME");
     const char *fields[] = {"O", path ? path : "", home ? home : "", pages[0], pages[1], pages[2]};
     char *reply = worker_reply(fields, 3u + count, 3u + count);
+    // An answer starts with "O\n"; a lookup that timed out says nothing and is asked again later.
+    if (reply && strncmp(reply, "O\n", 2) != 0) {
+        free(reply);
+        reply = NULL;
+    }
     if (!reply) return NULL;
+    memmove(reply, reply + 2, strlen(reply + 2) + 1u);
     size_t slot = option_cache_next++ % OPTION_CACHE;
     free(option_cache[slot].list);
     snprintf(option_cache[slot].key, sizeof option_cache[slot].key, "%s", key);
@@ -3087,8 +3110,10 @@ static void describe_summaries(struct context *ctx, const char *command)
         fields[0] = "W";
         fields[1] = path ? path : "";
         fields[2] = home ? home : "";
-        char *list = worker_reply(fields, count, 4);
-        // A key press or failure leaves the names unknown, to be asked again.
+        char *reply = worker_reply(fields, count, 4);
+        // An answer starts with "W\n". A key press, a timeout or a failure leaves the names unknown, to
+        // be asked again.
+        const char *list = reply && !strncmp(reply, "W\n", 2) ? reply + 2 : NULL;
         size_t answered = 0;
         for (size_t i = 3; list && i < count; ++i) {
             char text[256];
@@ -3097,7 +3122,7 @@ static void describe_summaries(struct context *ctx, const char *command)
             cache_summary(fields[i], summary);
         }
         if (list && command && !answered) cache_summary(family, NULL);
-        free(list);
+        free(reply);
     }
     const char **descriptions = calloc(ctx->menu.total, sizeof *descriptions);
     size_t found = 0;

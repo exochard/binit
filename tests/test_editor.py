@@ -101,11 +101,16 @@ class EditorTests(unittest.TestCase):
             with self.subTest(mode=mode), Session(extra=extra, mode=mode, values=0) as session:
                 for keys, line in (('gco main', 'git checkout main'), ('echo gco x', 'echo gco x'),
                                    ("'gco' x", "'gco' x"), ('\\gco x', '\\gco x'),
-                                   ('true | gco x', 'true | git checkout x'), ('gcox ', 'gcox ')):
+                                   ('true | gco x', 'true | git checkout x'), ('gcox ', 'gcox '),
+                                   ('echo x >&gco ', 'echo x >&gco '), ('echo a\\;gco x', 'echo a\\;gco x'),
+                                   ('echo $(( gco ', 'echo $(( gco ')):
                     session.send(keys)
                     self.assertEqual(session.capture()[1], line)
                     session.send(b'\x15')
                     session.pump(.05)
+                # A here-document body is text, not a command.
+                session.send(b'cat <<EOF\rgco x\rEOF\r')
+                session.wait(lambda: re.search(r'(?m)^gco x *$', session.text))
                 session.send(b'gst\r')
                 session.wait(lambda: 'RAN:status' in session.text)
                 session.send(b'history 2\r')

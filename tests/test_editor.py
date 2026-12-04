@@ -66,6 +66,44 @@ class EditorTests(unittest.TestCase):
             session.send(b'\x06')
             self.assertEqual(session.capture()[1], 'git cherry-pick')
 
+    def test_path_strategy_suggests_the_rest_of_file_and_command_names(self):
+        manager = shlex.quote(str(terminal.BINARY.resolve()))
+        extra = (f"__binit_manager={manager}\nPATH=$PWD/bin:$PATH\nHISTCONTROL=\n"
+                 "history -s 'cat fixture.old'\nbinit_complete editor suggestions on\n")
+        for mode in ('emacs', 'vi'):
+            with self.subTest(mode=mode), Session(extra=extra, mode=mode, values=0) as session:
+                (session.directory / 'fixture.txt').touch()
+                (session.directory / 'two words.txt').touch()
+                (session.directory / 'folder').mkdir()
+                tool = session.directory / 'bin' / 'binit-demo-tool'
+                tool.parent.mkdir()
+                tool.write_text('#!/bin/sh\n')
+                tool.chmod(0o700)
+                settle(session)
+                for typed, shown, accepted in (
+                        ('cat fix', 'cat fixture.old', 'cat fixture.old'),
+                        ('less fix', 'less fixture.txt', 'less fixture.txt'),
+                        ('cd fol', 'cd folder/', 'cd folder/'),
+                        ('cat two', 'cat two\\ words.txt', 'cat two\\ words.txt'),
+                        ('binit-demo-t', 'binit-demo-tool', 'binit-demo-tool')):
+                    session.send(typed)
+                    session.wait(lambda: shown in session.text)
+                    session.send(b'\x1b[C')
+                    self.assertEqual(session.capture()[1], accepted)
+                    session.send(b'\x15')
+                    session.pump(.05)
+
+    def test_word_keys_accept_a_suggestion_one_word_at_a_time(self):
+        extra = "HISTCONTROL=\nhistory -s 'git commit --amend'\nbinit_complete editor suggestions on\n"
+        for mode, keys in (('emacs', (b'\x1bf', b'\x1b[1;5C')), ('vi', (b'\x1b[1;5C', b'\x1b[1;3C'))):
+            with self.subTest(mode=mode), Session(extra=extra, mode=mode) as session:
+                session.send('git c')
+                session.wait(lambda: 'git commit --amend' in session.text)
+                session.send(keys[0])
+                self.assertEqual(session.capture()[1], 'git commit')
+                session.send(keys[1])
+                self.assertEqual(session.capture()[1], 'git commit --amend')
+
     def test_completion_suggestion_uses_only_an_isolated_registered_provider(self):
         python = shlex.quote(sys.executable)
         provider = shlex.quote("import sys; sys.stdout.buffer.write(b'answer\\0')")

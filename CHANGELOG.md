@@ -6,6 +6,11 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Added
 
+- Added the `path` suggestion strategy, on by default after `history`. When
+  history has no match, the rest of a file or command name that the last
+  word begins appears as the suggestion, looked up in a separate process.
+- Added word-at-a-time acceptance of suggestions with Ctrl-Right, Alt-Right
+  and, in Emacs mode, Alt-F.
 - Added `binit install` and `binit uninstall`. The executable handles setup
   and reads installation receipts from earlier releases.
 - Added a command guide and per-command help in initialized shells.

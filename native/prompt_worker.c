@@ -34,10 +34,16 @@ static char *directory, *generation;
 static struct stat cwd;
 static rl_getc_func_t *previous_getc;
 static int prompt_getc(FILE *stream);
-static int path_connection = -1;
-static bool path_cancelled;
-static char path_data[BINIT_HIGHLIGHT_TOKENS + 1u];
-static size_t path_used;
+/* One-shot lookups answered by the manager's sandboxed path worker: highlight lookups and suggestions
+   each have their own connection so neither waits for the other. A reply holds one byte per looked-up
+   word or the rest of a suggested name. */
+#define PATH_REPLY_LIMIT (BINIT_HIGHLIGHT_TOKENS > 1024u ? BINIT_HIGHLIGHT_TOKENS : 1024u)
+static struct path_channel {
+    int connection;
+    bool cancelled;
+    size_t used;
+    char data[PATH_REPLY_LIMIT + 1u];
+} path_channels[2] = {{.connection = -1}, {.connection = -1}};
 
 static const char *value(const char *name)
 {
@@ -47,7 +53,10 @@ static const char *value(const char *name)
 
 static void update_input_hook(void)
 {
-    if ((connection >= 0 && !cancelled) || (path_connection >= 0 && !path_cancelled)) {
+    bool waiting = connection >= 0 && !cancelled;
+    for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i)
+        waiting |= path_channels[i].connection >= 0 && !path_channels[i].cancelled;
+    if (waiting) {
         if (rl_getc_function != prompt_getc) {
             previous_getc = rl_getc_function;
             rl_getc_function = prompt_getc;
@@ -102,9 +111,12 @@ void binit_prompt_worker_input(void)
             cancelled = true;
         }
     }
-    if (path_connection >= 0 && !path_cancelled) {
-        (void)shutdown(path_connection, SHUT_WR);
-        path_cancelled = true;
+    for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i) {
+        struct path_channel *channel = &path_channels[i];
+        if (channel->connection >= 0 && !channel->cancelled) {
+            (void)shutdown(channel->connection, SHUT_WR);
+            channel->cancelled = true;
+        }
     }
     update_input_hook();
     errno = saved_errno;
@@ -170,44 +182,51 @@ fail:
     return -1;
 }
 
-void binit_path_worker_close(void)
+void binit_path_worker_close(enum binit_path_channel index)
 {
-    if (path_connection >= 0) close(path_connection);
-    path_connection = -1;
-    path_used = 0;
-    path_cancelled = false;
+    struct path_channel *channel = &path_channels[index];
+    if (channel->connection >= 0) close(channel->connection);
+    channel->connection = -1;
+    channel->used = 0;
+    channel->cancelled = false;
     update_input_hook();
 }
 
-int binit_path_worker_start(const char *manager, const char *request, size_t size)
+int binit_path_worker_start(enum binit_path_channel index, const char *manager, const char *request, size_t size)
 {
-    if (!manager || manager[0] != '/' || path_connection >= 0 || !rl_getc_function)
+    struct path_channel *channel = &path_channels[index];
+    if (!manager || manager[0] != '/' || channel->connection >= 0 || !rl_getc_function)
         return -1;
     char *argv[] = {(char *)manager, "__highlight-worker", NULL};
     char *empty_environment[] = {NULL};
-    path_connection = launch(argv, empty_environment);
-    if (path_connection < 0) return -1;
-    if (send(path_connection, request, size, MSG_NOSIGNAL) != (ssize_t)size) {
-        binit_path_worker_close();
+    channel->connection = launch(argv, empty_environment);
+    if (channel->connection < 0) return -1;
+    if (send(channel->connection, request, size, MSG_NOSIGNAL) != (ssize_t)size) {
+        binit_path_worker_close(index);
         return -1;
     }
     update_input_hook();
     return 0;
 }
 
-/* Returns 0 while the supervisor is still running, or -1 for an unusable result. */
-int binit_path_worker_take(char *result, size_t size)
+/* Returns 0 while the supervisor is still running, -1 for an unusable result, or 1 with the reply's
+   length in *length. */
+int binit_path_worker_take(enum binit_path_channel index, char *result, size_t size, size_t *length)
 {
-    if (path_connection < 0 || size >= sizeof(path_data)) return -1;
+    struct path_channel *channel = &path_channels[index];
+    if (channel->connection < 0 || size > PATH_REPLY_LIMIT) return -1;
     for (;;) {
-        ssize_t count = read(path_connection, path_data + path_used, sizeof(path_data) - path_used);
+        ssize_t count = read(channel->connection, channel->data + channel->used, sizeof channel->data - channel->used);
         if (count > 0) {
-            path_used += (size_t)count;
-            if (path_used >= sizeof(path_data)) break;
+            channel->used += (size_t)count;
+            if (channel->used > size) break;
         } else if (count == 0) {
-            bool valid = !path_cancelled && path_used == size;
-            if (valid) memcpy(result, path_data, size);
-            binit_path_worker_close();
+            bool valid = !channel->cancelled;
+            if (valid) {
+                memcpy(result, channel->data, channel->used);
+                *length = channel->used;
+            }
+            binit_path_worker_close(index);
             return valid ? 1 : -1;
         } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return 0;
@@ -215,7 +234,7 @@ int binit_path_worker_take(char *result, size_t size)
             break;
         }
     }
-    binit_path_worker_close();
+    binit_path_worker_close(index);
     return -1;
 }
 

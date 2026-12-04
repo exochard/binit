@@ -561,6 +561,112 @@ fn begins_a_name(target: &Path) -> bool {
         .any(|entry| entry.file_name().as_bytes().starts_with(prefix))
 }
 
+/// Characters a suggested name escapes with a backslash so the line reads it as one literal word.
+const SHELL_SPECIAL: &[u8] = b" \t'\"\\$`!*?[](){}<>|&;#~=";
+
+/// The typed word without its backslash escapes.
+fn unescape_word(word: &[u8]) -> Option<Vec<u8>> {
+    let mut plain = Vec::with_capacity(word.len());
+    let mut bytes = word.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == b'\\' {
+            plain.push(*bytes.next()?);
+        } else {
+            plain.push(byte);
+        }
+    }
+    Some(plain)
+}
+
+/// The rest of a file or command name that a typed word begins, escaped for the line: a single match,
+/// or else the shortest name, alphabetically first among equals. A directory ends in `/`; a word that
+/// already names a file or command gets nothing. Hidden names are offered only after a typed dot.
+fn suggest_name(command: bool, word: &[u8], path: &[u8], home: &Path) -> Option<Vec<u8>> {
+    const ENTRY_LIMIT: usize = 8192;
+    let typed = unescape_word(word)?;
+    let mut best: Option<(Vec<u8>, bool)> = None;
+    let mut consider = |name: &[u8], directory: bool| {
+        let better = match &best {
+            None => true,
+            Some((current, _)) => (name.len(), name) < (current.len(), current.as_slice()),
+        };
+        if better {
+            best = Some((name.to_vec(), directory));
+        }
+    };
+    let prefix: &[u8];
+    if command && !typed.contains(&b'/') {
+        prefix = &typed;
+        for directory in path.split(|&byte| byte == b':') {
+            // An empty entry means the current directory; it is never searched while typing.
+            if directory.is_empty() || !directory.starts_with(b"/") {
+                continue;
+            }
+            let directory = Path::new(OsStr::from_bytes(directory));
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.take(ENTRY_LIMIT).flatten() {
+                let name = entry.file_name();
+                let name = name.as_bytes();
+                if name.starts_with(prefix)
+                    && accessible_executable(&directory.join(entry.file_name()))
+                {
+                    if name.len() == prefix.len() {
+                        return None;
+                    }
+                    consider(name, false);
+                }
+            }
+        }
+    } else {
+        let split = typed.iter().rposition(|&byte| byte == b'/');
+        let (folder, base) = match split {
+            Some(at) => (&typed[..=at], &typed[at + 1..]),
+            None => (&b""[..], &typed[..]),
+        };
+        prefix = base;
+        let directory = if folder.is_empty() {
+            Path::new(".").to_path_buf()
+        } else if let Some(rest) = folder.strip_prefix(b"~/") {
+            if !home.is_absolute() {
+                return None;
+            }
+            home.join(OsStr::from_bytes(rest))
+        } else {
+            Path::new(OsStr::from_bytes(folder)).to_path_buf()
+        };
+        let entries = std::fs::read_dir(&directory).ok()?;
+        for entry in entries.take(ENTRY_LIMIT).flatten() {
+            let name = entry.file_name();
+            let name = name.as_bytes();
+            if !name.starts_with(prefix) || (name.starts_with(b".") && !prefix.starts_with(b".")) {
+                continue;
+            }
+            let folder = std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.is_dir());
+            if name.len() == prefix.len() && !folder {
+                return None;
+            }
+            consider(name, folder);
+        }
+    }
+    let (name, directory) = best?;
+    let mut suffix = Vec::new();
+    for &byte in &name[prefix.len()..] {
+        if byte < b' ' || byte == 0x7f {
+            return None;
+        }
+        if SHELL_SPECIAL.contains(&byte) {
+            suffix.push(b'\\');
+        }
+        suffix.push(byte);
+    }
+    if directory {
+        suffix.push(b'/');
+    }
+    (!suffix.is_empty() && suffix.len() <= 1024).then_some(suffix)
+}
+
 pub(super) fn resolve_highlight_paths() -> Result<()> {
     let mut frame = Vec::new();
     io::stdin()
@@ -576,6 +682,14 @@ pub(super) fn resolve_highlight_paths() -> Result<()> {
         return Ok(());
     };
     let home = Path::new(OsStr::from_bytes(home));
+    if search == b"S" {
+        let suffix = fields
+            .next()
+            .and_then(|item| item.split_first())
+            .and_then(|(&kind, word)| suggest_name(kind == b'x', word, path, home));
+        io::stdout().write_all(&suffix.unwrap_or_default())?;
+        return Ok(());
+    }
     let mut results = Vec::new();
     for item in fields {
         let Some((&kind, name)) = item.split_first() else {

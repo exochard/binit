@@ -139,9 +139,9 @@ static bool poll_explicit;
 static long last_poll;
 static rl_hook_func_t *previous_event_hook;
 static bool suggestions_enabled;
-enum suggestion_strategy { SUGGEST_HISTORY = 1, SUGGEST_PREVIOUS, SUGGEST_COMPLETION, SUGGEST_DIRECTORY };
+enum suggestion_strategy { SUGGEST_HISTORY = 1, SUGGEST_PREVIOUS, SUGGEST_COMPLETION, SUGGEST_DIRECTORY, SUGGEST_PATH };
 enum suggestion_unit { SUGGEST_FULL, SUGGEST_WORD, SUGGEST_CHARACTER };
-static enum suggestion_strategy suggestion_strategies[4] = {SUGGEST_HISTORY};
+static enum suggestion_strategy suggestion_strategies[5] = {SUGGEST_HISTORY};
 static size_t suggestion_strategy_count = 1;
 static enum suggestion_unit suggestion_accept;
 static int suggestion_limit = 4096;
@@ -150,6 +150,12 @@ static char suggestion_ignore[1025], suggestion_completion_ignore[1025];
 static char suggestion_preview_line[4097], suggestion_preview_value[1025];
 static char suggestion_preview_directory[4097];
 static bool suggestion_preview_enabled;
+/* The rest of a file or command name that the last word begins, answered by the path worker for the
+   line and directory it was asked about. */
+static struct {
+    char line[4097], directory[4097], value[1025];
+    bool enabled, pending;
+} path_suggestion;
 static bool suggestion_poll;
 static bool highlighting_enabled;
 static bool highlighting_poll;
@@ -157,6 +163,24 @@ static bool suggestion_visible, ghost_on_blank_row;
 static int ghost_column;
 static bool redisplay_running;
 static rl_voidfunc_t *previous_redisplay;
+
+/* Readline runs the event hook only after its keyboard timeout, 0.1 s by default, passes without input.
+   While a lookup is pending the hook runs every 10 ms, so the answer replaces the provisional color or
+   shows the suggestion within a frame or two; Readline's own timeout returns once nothing is pending. */
+#define FAST_POLL_US 10000
+static int saved_keyboard_timeout = -1;
+static bool fast_poll_highlight, fast_poll_suggestion;
+
+static void update_fast_poll(void)
+{
+    bool on = fast_poll_highlight || fast_poll_suggestion;
+    if (on && saved_keyboard_timeout < 0) {
+        saved_keyboard_timeout = rl_set_keyboard_input_timeout(FAST_POLL_US);
+    } else if (!on && saved_keyboard_timeout >= 0) {
+        rl_set_keyboard_input_timeout(saved_keyboard_timeout);
+        saved_keyboard_timeout = -1;
+    }
+}
 
 static rl_voidfunc_t **editor_display_slot(void)
 {
@@ -179,6 +203,7 @@ static bool panel_color(void);
 static void write_highlighted(const char *, const char *, enum binit_match, const char *, bool);
 static void install_poll_hook(void);
 static void remove_poll_hook(void);
+static void path_suggestion_reset(void);
 static void detach_poll_hook(void);
 
 #ifdef BINIT_HIGHLIGHT
@@ -297,6 +322,10 @@ static const char *history_suggestion(void)
             const char *cwd = get_string_value("PWD");
             suffix = cwd && suggestion_preview_value[0] && strcmp(suggestion_preview_directory, cwd) == 0 &&
                 strcmp(suggestion_preview_line, rl_line_buffer) == 0 ? suggestion_preview_value : NULL;
+        } else if (strategy == SUGGEST_PATH) {
+            const char *cwd = get_string_value("PWD");
+            suffix = cwd && path_suggestion.value[0] && strcmp(path_suggestion.directory, cwd) == 0 &&
+                strcmp(path_suggestion.line, rl_line_buffer) == 0 ? path_suggestion.value : NULL;
         } else {
             suffix = history_prefix(strategy == SUGGEST_PREVIOUS, strategy == SUGGEST_DIRECTORY);
         }
@@ -443,26 +472,16 @@ bad_style:
     return false;
 }
 
-/* Readline runs the event hook only after its keyboard timeout, 0.1 s by default, passes without input.
-   While a lookup is pending the hook runs every 10 ms, so the answer replaces the provisional color
-   within a frame or two; Readline's own timeout returns once nothing is pending. */
-#define HIGHLIGHT_POLL_US 10000
-static int highlight_saved_timeout = -1;
-
 static void set_highlighting_poll(bool on)
 {
     highlighting_poll = on;
-    if (on && highlight_saved_timeout < 0) {
-        highlight_saved_timeout = rl_set_keyboard_input_timeout(HIGHLIGHT_POLL_US);
-    } else if (!on && highlight_saved_timeout >= 0) {
-        rl_set_keyboard_input_timeout(highlight_saved_timeout);
-        highlight_saved_timeout = -1;
-    }
+    fast_poll_highlight = on;
+    update_fast_poll();
 }
 
 static void highlight_work_reset(void)
 {
-    binit_path_worker_close();
+    binit_path_worker_close(BINIT_PATH_HIGHLIGHT);
     highlight_wanted.size = highlight_pending.size = highlight_resolved.size = 0;
     highlight_shown_count = 0;
     if (highlighting_poll && !suggestion_poll && !poll_explicit) remove_poll_hook();
@@ -871,12 +890,13 @@ static void remove_editor_display(void)
     previous_redisplay = NULL;
 }
 
-/* Inserts the whole suggestion when one is shown at the end of the input; otherwise the key keeps its meaning. */
-static int accept_or(rl_command_func_t *fallback, int count, int key)
+/* Inserts the suggestion shown at the end of the input, whole or up to the end of its next word; otherwise
+   the key keeps its meaning. */
+static int accept_unit_or(enum suggestion_unit unit, rl_command_func_t *fallback, int count, int key)
 {
     const char *suffix = suggestion_visible ? history_suggestion() : NULL;
     if (suffix) {
-        if (suggestion_accept == SUGGEST_FULL || fallback == rl_end_of_line)
+        if (unit == SUGGEST_FULL)
             return rl_insert_text(suffix) < 0 ? 1 : 0;
         char text[1025];
         size_t size = 0, length = strlen(suffix);
@@ -889,15 +909,23 @@ static int accept_or(rl_command_func_t *fallback, int count, int key)
             bool word = iswalnum((wint_t)decoded) != 0;
             if (saw_word && !word) break;
             size += width;
-            if (suggestion_accept == SUGGEST_CHARACTER) break;
+            if (unit == SUGGEST_CHARACTER) break;
             saw_word |= word;
         }
         memcpy(text, suffix, size);
         text[size] = '\0';
         return rl_insert_text(text) < 0 ? 1 : 0;
     }
-    return fallback(count, key);
+    return fallback ? fallback(count, key) : 0;
 }
+
+static int accept_or(rl_command_func_t *fallback, int count, int key)
+{
+    return accept_unit_or(fallback == rl_end_of_line ? SUGGEST_FULL : suggestion_accept, fallback, count, key);
+}
+
+/* Alt-F, Ctrl-Right and Alt-Right take the suggestion one word at a time, as Right takes it whole. */
+static int accept_word_or_forward_word(int count, int key) {return accept_unit_or(SUGGEST_WORD, rl_forward_word, count, key);}
 
 static int accept_or_forward_char(int count, int key) {return accept_or(rl_forward_char, count, key);}
 static int accept_or_end_of_line(int count, int key) {return accept_or(rl_end_of_line, count, key);}
@@ -920,6 +948,12 @@ static const struct {
     {"\005", rl_end_of_line, accept_or_end_of_line, EMACS_KEYMAP},
     /* Stock vi-insert binds Ctrl-F to self-insert. */
     {"\006", rl_insert, accept_or_self_insert, VI_KEYMAP},
+    /* Word keys: Escape-f stays a vi command, and an unbound key is taken only where nothing else uses it. */
+    {"\033f", rl_forward_word, accept_word_or_forward_word, EMACS_KEYMAP},
+    {"\033[1;5C", rl_forward_word, accept_word_or_forward_word, EMACS_KEYMAP | VI_KEYMAP},
+    {"\033[1;5C", NULL, accept_word_or_forward_word, EMACS_KEYMAP | VI_KEYMAP},
+    {"\033[1;3C", rl_forward_word, accept_word_or_forward_word, EMACS_KEYMAP | VI_KEYMAP},
+    {"\033[1;3C", NULL, accept_word_or_forward_word, EMACS_KEYMAP | VI_KEYMAP},
 };
 static const char *const accept_keymaps[] = {"emacs-standard", "vi-insert"};
 static bool accept_owned[2][sizeof accept_keys / sizeof *accept_keys];
@@ -942,6 +976,8 @@ static void disable_suggestions(void)
     suggestion_poll = false;
     suggestion_preview_enabled = false;
     suggestion_preview_line[0] = suggestion_preview_value[0] = '\0';
+    path_suggestion_reset();
+    path_suggestion.enabled = false;
     if (!highlighting_enabled && !history_enabled) remove_editor_display();
     for (size_t i = 0; i < 2; ++i) {
         Keymap map = rl_get_keymap_by_name(accept_keymaps[i]);
@@ -963,15 +999,15 @@ static bool suggestion_options(void)
     const char *limit = get_string_value("BINIT_SUGGESTION_LIMIT");
     const char *ignore = get_string_value("BINIT_SUGGESTION_IGNORE");
     const char *completion_ignore = get_string_value("BINIT_SUGGESTION_COMPLETION_IGNORE");
-    if (!strategies) strategies = "history";
+    if (!strategies) strategies = "history,path";
     if (!unit) unit = "full";
     if (!style) style = "dim-italic";
     if (!limit) limit = "4096";
     if (!ignore) ignore = "";
     if (!completion_ignore) completion_ignore = "";
-    enum suggestion_strategy order[4];
+    enum suggestion_strategy order[5];
     size_t count = 0;
-    bool preview = false;
+    bool preview = false, path = false;
     for (const char *p = strategies; *p;) {
         size_t length = strcspn(p, ",");
         enum suggestion_strategy item;
@@ -979,11 +1015,13 @@ static bool suggestion_options(void)
         else if (length == 8 && !strncmp(p, "previous", length)) item = SUGGEST_PREVIOUS;
         else if (length == 10 && !strncmp(p, "completion", length)) item = SUGGEST_COMPLETION;
         else if (length == 9 && !strncmp(p, "directory", length)) item = SUGGEST_DIRECTORY;
+        else if (length == 4 && !strncmp(p, "path", length)) item = SUGGEST_PATH;
         else return false;
-        if (count == 4 || (p[length] && !p[length + 1])) return false;
+        if (count == 5 || (p[length] && !p[length + 1])) return false;
         for (size_t j = 0; j < count; ++j) if (order[j] == item) return false;
         order[count++] = item;
         preview |= item == SUGGEST_COMPLETION;
+        path |= item == SUGGEST_PATH;
         p += length + (p[length] ? 1 : 0);
     }
     if (count == 0 || !*limit || strlen(limit) > 4 || strspn(limit, "0123456789") != strlen(limit) ||
@@ -1005,6 +1043,7 @@ static bool suggestion_options(void)
     memcpy(suggestion_strategies, order, count * sizeof *order);
     suggestion_strategy_count = count;
     suggestion_preview_enabled = preview;
+    path_suggestion.enabled = path;
     suggestion_accept = accept;
     suggestion_style = escape;
     suggestion_limit = atoi(limit);
@@ -1015,7 +1054,8 @@ static bool suggestion_options(void)
 
 static void suggestion_update_poll(void)
 {
-    bool needed = suggestions_enabled && suggestion_preview_enabled && binit_worker_has_provider();
+    bool needed = suggestions_enabled &&
+        ((suggestion_preview_enabled && binit_worker_has_provider()) || path_suggestion.enabled);
     if (needed) install_poll_hook();
     if (!needed && suggestion_poll && !poll_explicit && !highlighting_poll) remove_poll_hook();
     suggestion_poll = needed;
@@ -1031,7 +1071,11 @@ static int enable_suggestions(void)
         Keymap map = rl_get_keymap_by_name(accept_keymaps[i]);
         if (!map) continue;
         for (size_t j = 0; j < sizeof accept_keys / sizeof *accept_keys; ++j) {
-            if (!(accept_keys[j].keymaps & (1u << i)) || bound_function(map, accept_keys[j].sequence) != accept_keys[j].original) continue;
+            int type;
+            rl_command_func_t *current = rl_function_of_keyseq_len(accept_keys[j].sequence, strlen(accept_keys[j].sequence),
+                                                                   map, &type);
+            // A NULL original takes only a key that is truly unbound, never a macro or a prefix.
+            if (!(accept_keys[j].keymaps & (1u << i)) || type != ISFUNC || current != accept_keys[j].original) continue;
             rl_bind_keyseq_in_map(accept_keys[j].sequence, accept_keys[j].wrapper, map);
             accept_owned[i][j] = true;
         }
@@ -2602,14 +2646,131 @@ static void refresh_completion_suggestion(void)
         suggestion_redisplay();
 }
 
+/* Commands whose next word is another command, for the command suggestion after them. */
+static bool runs_next_word(const char *word, size_t length)
+{
+    static const char *const names[] = {"!", "builtin", "command", "do", "doas", "else", "env", "exec", "if",
+                                        "nice", "nohup", "sudo", "then", "time", "until", "watch", "while", "xargs"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
+        if (strlen(names[i]) == length && !memcmp(names[i], word, length)) return true;
+    return false;
+}
+
+/* The unquoted word that ends the line, and whether it stands where a command is named: first on the
+   line, after a separator, or after a command such as sudo that runs the next word. */
+static bool suggestion_word(const char *line, size_t end, size_t *start, bool *command)
+{
+    size_t i = end;
+    while (i > 0) {
+        if (strchr(" \t\n;|&(<>=", line[i - 1])) {
+            size_t slashes = 0;
+            while (i - 1 > slashes && line[i - 2 - slashes] == '\\') ++slashes;
+            if (!(slashes % 2)) break;
+        }
+        --i;
+    }
+    if (i == end || line[i] == '-' || (line[i] == '~' && (i + 1 == end || line[i + 1] != '/')) ||
+        (i > 0 && line[i - 1] == '=')) return false;
+    for (size_t j = i; j < end; ++j)
+        if (strchr("'\"$`*?[{!", line[j]) || (unsigned char)line[j] < ' ') return false;
+    size_t before = i;
+    while (before > 0 && (line[before - 1] == ' ' || line[before - 1] == '\t')) --before;
+    *start = i;
+    *command = before == 0 || strchr(";|&(\n", line[before - 1]);
+    if (!*command && before == i) return false;
+    if (!*command) {
+        size_t word = before;
+        while (word > 0 && !strchr(" \t\n;|&(", line[word - 1])) --word;
+        *command = runs_next_word(line + word, before - word);
+    }
+    return true;
+}
+
+static void path_suggestion_reset(void)
+{
+    binit_path_worker_close(BINIT_PATH_SUGGESTION);
+    path_suggestion.pending = false;
+    path_suggestion.line[0] = path_suggestion.directory[0] = path_suggestion.value[0] = '\0';
+    fast_poll_suggestion = false;
+    update_fast_poll();
+}
+
+static void take_path_suggestion(void)
+{
+    if (!path_suggestion.pending) return;
+    char reply[1025];
+    size_t length = 0;
+    int status = binit_path_worker_take(BINIT_PATH_SUGGESTION, reply, sizeof reply - 1u, &length);
+    if (!status) return;
+    path_suggestion.pending = false;
+    fast_poll_suggestion = false;
+    update_fast_poll();
+    const char *cwd = get_string_value("PWD");
+    if (status < 0 || !length || !cwd || strcmp(path_suggestion.directory, cwd) != 0 ||
+        strcmp(path_suggestion.line, rl_line_buffer) != 0) return;
+    reply[length] = '\0';
+    if (strlen(reply) != length || binit_cells(reply, length) < 0) return;
+    memcpy(path_suggestion.value, reply, length + 1u);
+    if (rl_redisplay_function == suggestion_redisplay) suggestion_redisplay();
+}
+
+/* Asks the path worker for the rest of the last word once the editor is idle. Typing cancels the
+   request and the next idle moment asks about the new line. */
+static void refresh_path_suggestion(void)
+{
+    take_path_suggestion();
+    if (!path_suggestion.enabled || path_suggestion.pending || !suggestion_eligible() ||
+        RL_ISSTATE(RL_STATE_ISEARCH | RL_STATE_NSEARCH | RL_STATE_COMPLETING) ||
+        rl_get_keymap() == vi_movement_keymap) return;
+    const char *cwd = get_string_value("PWD"), *manager = get_string_value("__binit_manager");
+    if (!cwd || !manager || manager[0] != '/' || strnlen(cwd, sizeof path_suggestion.directory) >= sizeof path_suggestion.directory ||
+        (strcmp(path_suggestion.directory, cwd) == 0 && strcmp(path_suggestion.line, rl_line_buffer) == 0)) return;
+    memcpy(path_suggestion.line, rl_line_buffer, (size_t)rl_end + 1);
+    memcpy(path_suggestion.directory, cwd, strlen(cwd) + 1);
+    path_suggestion.value[0] = '\0';
+    for (size_t i = 0; i < suggestion_strategy_count; ++i) {
+        enum suggestion_strategy strategy = suggestion_strategies[i];
+        if (strategy == SUGGEST_PATH) break;
+        if (strategy != SUGGEST_COMPLETION && history_prefix(strategy == SUGGEST_PREVIOUS, strategy == SUGGEST_DIRECTORY))
+            return;
+    }
+    size_t start;
+    bool command;
+    if (!suggestion_word(rl_line_buffer, (size_t)rl_end, &start, &command)) return;
+    static char frame[2u + 16384u];
+    const char *path = get_string_value("PATH"), *home = get_string_value("HOME");
+    const char *fields[] = {"S", path ? path : "", home ? home : ""};
+    size_t size = 2;
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; ++i) {
+        size_t length = strlen(fields[i]) + 1u;
+        if (length > sizeof frame - size) return;
+        memcpy(frame + size, fields[i], length);
+        size += length;
+    }
+    size_t length = (size_t)rl_end - start;
+    if (length + 2u > sizeof frame - size) return;
+    frame[size++] = command ? 'x' : 'f';
+    memcpy(frame + size, rl_line_buffer + start, length);
+    size += length;
+    frame[size++] = '\0';
+    frame[0] = (char)((size - 2u) & 255u);
+    frame[1] = (char)((size - 2u) >> 8u);
+    if (binit_path_worker_start(BINIT_PATH_SUGGESTION, manager, frame, size) < 0) return;
+    path_suggestion.pending = true;
+    fast_poll_suggestion = true;
+    update_fast_poll();
+}
+
 #ifdef BINIT_HIGHLIGHT
 static void refresh_highlighting(void)
 {
     if (!highlighting_poll || active) return;
     if (highlight_pending.size) {
         char result[BINIT_HIGHLIGHT_TOKENS];
-        int status = binit_path_worker_take(result, highlight_pending.count);
+        size_t length = 0;
+        int status = binit_path_worker_take(BINIT_PATH_HIGHLIGHT, result, highlight_pending.count, &length);
         if (!status) return;
+        if (length != highlight_pending.count) status = -1;
         if (same_highlight_request(&highlight_wanted, &highlight_pending)) {
             highlight_resolved = highlight_pending;
             if (status < 0) memset(highlight_result, '?', highlight_pending.count);
@@ -2626,7 +2787,7 @@ static void refresh_highlighting(void)
         return;
     }
     const char *manager = get_string_value("__binit_manager");
-    if (binit_path_worker_start(manager, highlight_wanted.frame, highlight_wanted.size) < 0) {
+    if (binit_path_worker_start(BINIT_PATH_HIGHLIGHT, manager, highlight_wanted.frame, highlight_wanted.size) < 0) {
         highlight_resolved = highlight_wanted;
         memset(highlight_result, '?', highlight_wanted.count);
     } else {
@@ -2653,6 +2814,7 @@ static int poll_hook(void)
         refresh_highlighting();
 #endif
         refresh_completion_suggestion();
+        if (suggestions_enabled) refresh_path_suggestion();
     }
     poll_running = false;
     if (!poll_installed || poll_removal_deferred || !interactive_shell || executing_builtin || running_trap ||

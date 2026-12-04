@@ -350,7 +350,9 @@ class LivePanelLayoutTests(unittest.TestCase):
                 self.assertEqual(typed(session), 'echo ' + 'x' * 20)
 
     def test_panel_scrolls_into_view_on_the_bottom_row(self):
-        with Session(extra=self.extra, rows=8) as session:
+        # Drawn a key at a time, the two-match panel for `e` scrolls once more than the final one-match
+        # panel needs; history alone leaves Readline to draw the typed line in one pass.
+        with Session(extra="BINIT_SUGGESTION_STRATEGIES=history\n" + self.extra, rows=8) as session:
             settle(session)
             session.send('seq 1 12\n')
             session.wait(lambda: PROMPT in session.screen.display[-1])

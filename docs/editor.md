@@ -5,10 +5,14 @@ Bash session. `binit_complete editor suggestions on` enables them and `off`
 restores the bindings and redisplay hook it still owns.
 
 A suggestion is the rest of the newest matching history entry, shown dim after
-the cursor while the cursor is at the end of the line. Ctrl-F, Right and End
+the cursor while the cursor is at the end of the line. When history has no
+match, the rest of a file or command name that the last word begins is
+suggested instead: `cd ~/Proj` shows `ects/`. Ctrl-F, Right and End
 insert the whole suggestion in Emacs mode and in vi insert mode; Ctrl-E does in
-Emacs mode too. Binit takes a key only while it has its standard binding:
-forward-char, end-of-line, or the self-insert that vi insert mode gives Ctrl-F.
+Emacs mode too. Ctrl-Right and Alt-Right insert it one word at a time, as
+Alt-F does in Emacs mode. Binit takes a key only while it has its standard
+binding: forward-char, end-of-line, forward-word, the self-insert that vi
+insert mode gives Ctrl-F, or no binding at all for Ctrl-Right and Alt-Right.
 Without a suggestion the key keeps that action. Custom bindings take
 precedence, and vi command mode shows no suggestion. While suggestions are on,
 `bind -p` does not list the keys Binit has taken, because their functions have
@@ -22,8 +26,8 @@ features and native availability.
 
 Readline already gives Home, End, Delete, Ctrl-Delete, Ctrl-Left and
 Ctrl-Right their usual meaning in Emacs mode and both vi modes, and Binit
-leaves them alone. The one addition: End also accepts a visible suggestion, as
-described above. Ctrl-Delete deletes from the cursor to the end of the word.
+leaves them alone. The additions: End accepts a visible suggestion and
+Ctrl-Right accepts its next word, as described above. Ctrl-Delete deletes from the cursor to the end of the word.
 
 Kitty and several other terminals send Ctrl-H for Ctrl-Backspace, which
 Readline treats as Backspace. When a shell starts with the native module,
@@ -64,6 +68,11 @@ margin is cut with an ellipsis; accepting it still inserts all of it.
 
 The autosuggestions plugin accepts an ordered
 `BINIT_SUGGESTION_STRATEGIES` list, such as `previous,history,completion`.
+The default is `history,path`. `path` reads the directory of the last word,
+or the `PATH` directories for a word in command position, in a separate
+process once the editor is idle; typing cancels the lookup. A single match is
+suggested whole, otherwise the shortest name. Special characters are escaped,
+a directory ends in `/`, and hidden names need a typed dot.
 Use `directory,history` with `BINIT_HISTORY_CONTEXT=1` and history enabled to
 prefer commands recorded in the current directory, then fall back to history.
 Completion previews use registered isolated providers for unquoted input.

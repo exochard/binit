@@ -96,7 +96,8 @@ alias that ends in a separator or an opening keyword, such as
 `alias then='if true; then'`, leaves the line uncolored, because the typed
 words continue inside its expansion. Syntax highlighting is experimental.
 
-Set `BINIT_HIGHLIGHT_EXTENDED=1` for alias, function and builtin styles,
+Extended highlighting is on by default; set `BINIT_HIGHLIGHT_EXTENDED=0` for
+the syntax colors alone. It adds alias, function and builtin styles,
 literal command and path checks, options, parameter expansions, substitution,
 arithmetic and redirection delimiters, test operators, function names,
 bracket pairing, and recognized Git subcommands. Aliases are read through to
@@ -114,7 +115,7 @@ red when it is missing; a file written by `>` is red only when its directory
 is missing. Input cancels the request. Results are style codes for the
 matching words, with no shell evaluation.
 
-The extended mode defaults to `0`. `BINIT_HIGHLIGHT_STYLES` defaults to an
+`BINIT_HIGHLIGHT_STYLES` defaults to an
 empty override list. Set terminal styles with a value such as
 `alias=1;36,path=4;32,bracket=1;33` and run
 `binit_complete editor highlighting on` to apply the settings. `NO_COLOR=1`

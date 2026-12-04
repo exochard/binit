@@ -726,7 +726,7 @@ class EditorTests(unittest.TestCase):
             session.pump(.2)
             session.transcript.clear()
             session.send('echo café')
-            session.wait(lambda: '\x1b[36m' in bytes(session.transcript).decode(errors='replace'))
+            session.wait(lambda: '36mecho' in bytes(session.transcript).decode(errors='replace'))
             self.assertEqual(session.capture()[1], 'echo café')
 
     def test_wrapped_input_keeps_a_truncated_suggestion_and_accepts_the_full_text(self):

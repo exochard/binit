@@ -434,7 +434,7 @@ static bool highlight_options(void)
         p = separator ? separator + 1 : NULL;
     }
     memcpy(highlight_overrides, styles, sizeof styles);
-    highlighting_extended = extended && strcmp(extended, "1") == 0;
+    highlighting_extended = !extended || !*extended || strcmp(extended, "1") == 0;
     highlighting_errors = errors && strcmp(errors, "1") == 0;
     highlight_custom_styles = custom;
     return true;

@@ -33,6 +33,8 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Changed
 
+- Made extended highlighting the default. `BINIT_HIGHLIGHT_EXTENDED=0`
+  keeps the syntax colors without command and path checks.
 - Extended highlighting underlines every argument that names an existing
   file, and the word being typed while it begins one. It reads aliases
   through to their expansion, colors the command after `sudo`, `env`,

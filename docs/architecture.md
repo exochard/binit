@@ -34,6 +34,13 @@ The C module's internal interfaces are private.
 
 The menu supports Tab and Shift-Tab, arrows and hjkl navigation, and a filter.
 Enter inserts a candidate. Esc preserves the original input and cursor.
+Filename candidates show a `/` after directories and take their colors from
+`LS_COLORS`, with blue directories, cyan links and green executables when it
+is unset; each shown candidate is checked once, as Readline's own listing
+does. When no candidate begins with the typed word, the module completes an
+empty word in its place, keeping any directory part, and opens the menu
+filtered by the typed text: as a substring first, then as letters in order.
+Esc then restores the typed word.
 Resizing closes the menu while preserving input. Terminal control characters
 in candidates are escaped for display; insertion retains the original value.
 Readline handles pasted text after the menu closes.

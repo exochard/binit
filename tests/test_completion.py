@@ -305,6 +305,37 @@ class CompletionTests(unittest.TestCase):
                 if suffix:
                     self.assertEqual(words[-1], "--keep")
 
+    def test_filename_candidates_show_their_type(self):
+        for colors, styled in (('', b'\x1b[1;34malpha dir'), ('di=35:*.txt=33', b'\x1b[35malpha dir')):
+            with self.subTest(colors=colors), patch.dict(os.environ, LS_COLORS=colors), Session(values=3) as session:
+                (session.directory / "alpha dir").mkdir()
+                session.transcript.clear()
+                session.open()
+                self.assertIn("alpha dir/", session.text)
+                self.assertIn(styled, session.transcript)
+                if colors:
+                    self.assertIn(b'\x1b[33malpha 01.txt', session.transcript)
+
+    def test_unmatched_prefix_opens_the_menu_filtered_by_substring_then_letters(self):
+        for typed, inserted in (("07", "alpha 07.txt"), ("a17x", "alpha 17.txt")):
+            with self.subTest(typed=typed), Session() as session:
+                session.open(f'printf "%s" {typed}')
+                self.assertIn(inserted, session.text)
+                self.assertIn("1/1", session.text)
+                session.send(b"\r")
+                session.wait(lambda: not session.panel)
+                self.assertEqual(shlex.split(session.capture()[1])[-1], inserted)
+        with Session() as session:
+            session.open('printf "%s" 07', " --keep")
+            session.send(b"\x1b")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture(), (len('printf "%s" 07'), 'printf "%s" 07 --keep'))
+        with Session() as session:
+            session.send(b'printf "%s" zzzq\t')
+            session.pump(.3)
+            self.assertFalse(session.panel)
+            self.assertEqual(session.capture()[1], 'printf "%s" zzzq')
+
     def test_cancellation_restores_line_and_point(self):
         with Session() as session:
             session.send(b"demo_cmd va --keep\x02\x02\x02\x02\x02\x02\x02")

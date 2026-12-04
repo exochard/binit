@@ -6,6 +6,11 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Added
 
+- Added a fallback to the completion menu: when no candidate begins with the
+  typed word, Tab opens the menu filtered by that text as a substring, then
+  as letters in order.
+- Marked directories with `/` in the completion menu and colored filename
+  candidates from `LS_COLORS`.
 - Added the `path` suggestion strategy, on by default after `history`. When
   history has no match, the rest of a file or command name that the last
   word begins appears as the suggestion, looked up in a separate process.

@@ -10,7 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -30,6 +32,7 @@
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <readline/keymaps.h>
+#include <readline/tilde.h>
 #ifdef BINIT_EXPECTED_BASH
 #if DEFAULT_COMPAT_LEVEL != BINIT_EXPECTED_BASH || \
     RL_READLINE_VERSION != (0x0800 + BINIT_EXPECTED_BASH % 10)
@@ -82,6 +85,13 @@ struct context {
     const HIST_ENTRY *delete_entry;
     time_t delete_time;
     char word[64];
+    /* File type of each filename candidate, looked up when first shown: 0 unknown, then a file_kind. */
+    unsigned char *kinds;
+    /* A fallback opened with the typed text as its filter keeps the line as it was typed. */
+    char *typed_line;
+    int typed_point;
+    /* Readline's bell style, silenced while the first attempt may find nothing. */
+    char bell_style[16];
 };
 
 struct binding {
@@ -1235,6 +1245,80 @@ static const char *label(const struct context *ctx, const char *value)
     return slash && slash[1] ? slash + 1 : value;
 }
 
+/* Puts back the line as typed after a substring fallback that inserted nothing. */
+static void restore_typed_line(struct context *ctx)
+{
+    if (!ctx->typed_line) return;
+    rl_replace_line(ctx->typed_line, 0);
+    rl_point = ctx->typed_point;
+    free(ctx->line);
+    ctx->line = ctx->typed_line;
+    ctx->point = ctx->typed_point;
+    ctx->typed_line = NULL;
+}
+
+enum file_kind { KIND_FILE = 1, KIND_DIRECTORY, KIND_LINK, KIND_EXECUTABLE, KIND_OTHER, KIND_MISSING };
+
+/* The type of a filename candidate, as Readline's own listing stats each match it shows. */
+static enum file_kind file_kind(struct context *ctx, size_t index)
+{
+    if (!ctx->filenames) return KIND_FILE;
+    if (!ctx->kinds) ctx->kinds = calloc(ctx->menu.total, 1);
+    if (ctx->kinds && ctx->kinds[index]) return (enum file_kind)ctx->kinds[index];
+    const char *value = ctx->menu.values[index];
+    char *path = *value == '~' ? tilde_expand(value) : NULL;
+    struct stat link, target;
+    enum file_kind kind = KIND_MISSING;
+    if (lstat(path ? path : value, &link) == 0) {
+        bool resolved = stat(path ? path : value, &target) == 0;
+        if (resolved && S_ISDIR(target.st_mode)) kind = KIND_DIRECTORY;
+        else if (S_ISLNK(link.st_mode)) kind = KIND_LINK;
+        else if (S_ISREG(link.st_mode) && (link.st_mode & 0111)) kind = KIND_EXECUTABLE;
+        else if (S_ISREG(link.st_mode)) kind = KIND_FILE;
+        else kind = KIND_OTHER;
+    }
+    free(path);
+    if (ctx->kinds) ctx->kinds[index] = (unsigned char)kind;
+    return kind;
+}
+
+/* The LS_COLORS entry for a key such as `di`, or for a file name's extension, copied into style.
+   Values are checked to be plain SGR parameters before they reach the terminal. */
+static bool ls_color(const char *key, const char *name, char *style, size_t size)
+{
+    const char *colors = get_string_value("LS_COLORS");
+    if (!colors || !*colors) return false;
+    const char *extension = name ? strrchr(name, '.') : NULL;
+    size_t key_length = key ? strlen(key) : 0;
+    for (const char *entry = colors; *entry;) {
+        size_t length = strcspn(entry, ":");
+        const char *equals = memchr(entry, '=', length);
+        if (equals) {
+            size_t name_length = (size_t)(equals - entry), value_length = length - name_length - 1u;
+            bool wanted = (key && name_length == key_length && !memcmp(entry, key, key_length)) ||
+                (extension && name_length > 1 && entry[0] == '*' && name_length - 1u == strlen(extension) &&
+                 !strncasecmp(entry + 1, extension, name_length - 1u));
+            if (wanted && value_length && value_length < size && strspn(equals + 1, "0123456789;") >= value_length) {
+                memcpy(style, equals + 1, value_length);
+                style[value_length] = '\0';
+                return true;
+            }
+        }
+        entry += length + (entry[length] ? 1 : 0);
+    }
+    return false;
+}
+
+static const char *kind_style(enum file_kind kind, const char *name, char *style, size_t size)
+{
+    static const char *const keys[] = {[KIND_DIRECTORY] = "di", [KIND_LINK] = "ln", [KIND_EXECUTABLE] = "ex"};
+    static const char *const defaults[] = {[KIND_DIRECTORY] = "1;34", [KIND_LINK] = "1;36", [KIND_EXECUTABLE] = "1;32"};
+    if (kind == KIND_FILE && ls_color(NULL, name, style, size)) return style;
+    if (kind != KIND_DIRECTORY && kind != KIND_LINK && kind != KIND_EXECUTABLE) return NULL;
+    if (ls_color(keys[kind], NULL, style, size)) return style;
+    return defaults[kind];
+}
+
 static void clear_panel(struct context *ctx)
 {
     if (!ctx->painted) return;
@@ -1362,10 +1446,15 @@ static void paint_menu(struct context *ctx)
                     }
                 }
             } else {
-                binit_text(text, sizeof text, label(ctx, value), ctx->cell_width - 3);
+                enum file_kind kind = file_kind(ctx, ctx->menu.visible[item]);
+                bool slash = kind == KIND_DIRECTORY && value[0] && value[strlen(value) - 1] != '/';
+                binit_text(text, sizeof text, label(ctx, value), ctx->cell_width - 3 - slash);
                 if (chosen) fputs(color ? "\033[36m\xe2\x96\xb8\033[0m " : "\xe2\x96\xb8 ", rl_outstream);
                 else fputs("  ", rl_outstream);
-                write_highlighted(text, ctx->menu.query, ctx->menu.match, chosen ? "1;36" : NULL, color);
+                char style[32];
+                const char *typed = kind_style(kind, label(ctx, value), style, sizeof style);
+                write_highlighted(text, ctx->menu.query, ctx->menu.match, chosen ? "1;36" : typed, color);
+                if (slash) fputs(color && !chosen && typed ? "\033[2m/\033[0m" : "/", rl_outstream);
             }
         }
     }
@@ -1598,7 +1687,7 @@ static int picker(struct context *ctx)
     char text[2048];
     int longest = 0;
     for (size_t i = 0; !ctx->history && i < ctx->menu.total; ++i) {
-        int width = binit_text(text, sizeof text, label(ctx, ctx->menu.values[i]), 32);
+        int width = binit_text(text, sizeof text, label(ctx, ctx->menu.values[i]), 32) + ctx->filenames;
         if (width > longest) longest = width;
     }
     int cell = ctx->history ? ctx->columns - 2 : longest + 3;
@@ -2257,10 +2346,13 @@ static void completion_cleanup(void *data)
     rl_completion_query_items = ctx->query_items;
     rl_variable_bind("show-all-if-ambiguous", ctx->show_all ? "on" : "off");
     rl_variable_bind("menu-complete-display-prefix", ctx->prefix_first ? "on" : "off");
+    if (ctx->bell_style[0]) rl_variable_bind("bell-style", ctx->bell_style);
     rl_last_func = ctx->last;
     rl_event_hook = ctx->event;
     if (ctx->undo) rl_end_undo_group();
     binit_menu_free(&ctx->menu);
+    free(ctx->kinds);
+    free(ctx->typed_line);
     free(ctx->delete_text);
     free(ctx->line);
     free(ctx);
@@ -2349,6 +2441,63 @@ static bool resume_after_escape(void)
     return false;
 }
 
+/* When nothing begins with the typed word, completes an empty word in its place and opens the menu
+   filtered by what was typed: as a substring, then as letters in order. A directory part stays, so
+   `src/pars` lists `src/` filtered by `pars`. The typed line returns if that finds nothing too. */
+static void retry_by_substring(struct context *ctx, int key)
+{
+    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
+    int start = ctx->point, cut;
+    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
+    cut = start;
+    for (int i = start; i < ctx->point; ++i)
+        if (ctx->line[i] == '/') cut = i + 1;
+    char query[BINIT_QUERY_SIZE];
+    size_t used = 0;
+    for (int i = cut; i < ctx->point && used + 1 < sizeof query; ++i) {
+        char c = ctx->line[i];
+        if (c == '\\' && i + 1 < ctx->point) c = ctx->line[++i];
+        else if (c == '\'' || c == '"') continue;
+        if (strchr("*?[$`", c)) return;
+        query[used++] = c;
+    }
+    query[used] = '\0';
+    size_t length = strlen(ctx->line);
+    char *line = used ? malloc(length + 1u) : NULL;
+    if (!line) return;
+    memcpy(line, ctx->line, (size_t)cut);
+    memcpy(line + cut, ctx->line + ctx->point, length - (size_t)ctx->point + 1u);
+    ctx->typed_line = ctx->line;
+    ctx->typed_point = ctx->point;
+    ctx->line = line;
+    ctx->point = cut;
+    rl_replace_line(line, 0);
+    rl_point = cut;
+    rl_last_func = NULL;
+    rl_begin_undo_group();
+    ctx->undo = true;
+    rl_menu_complete(0, key);
+    rl_end_undo_group();
+    ctx->undo = false;
+    if (ctx->captured) {
+        static const enum binit_match modes[] = {BINIT_LITERAL, BINIT_FUZZY};
+        for (size_t mode = 0; mode < sizeof modes / sizeof *modes; ++mode) {
+            ctx->menu.match = modes[mode];
+            binit_menu_clear(&ctx->menu);
+            for (const char *p = query; *p; ++p) binit_menu_append(&ctx->menu, (unsigned char)*p);
+            if (ctx->menu.count) break;
+        }
+        if (ctx->menu.count) {
+            ctx->filtering = true;
+            return;
+        }
+        binit_menu_free(&ctx->menu);
+        ctx->captured = false;
+    }
+    rl_do_undo();
+    restore_typed_line(ctx);
+}
+
 static int native_complete(int count, int key)
 {
 restart:;
@@ -2379,15 +2528,30 @@ restart:;
     rl_last_func = NULL;
     rl_begin_undo_group();
     ctx->undo = true;
+    const char *bell = rl_variable_value("bell-style");
+    snprintf(ctx->bell_style, sizeof ctx->bell_style, "%s", bell ? bell : "audible");
+    rl_variable_bind("bell-style", "none");
     rl_menu_complete(0, key);
     rl_end_undo_group();
     ctx->undo = false;
+    bool retried = false;
+    if (!ctx->captured && !ctx->oversized && strcmp(ctx->line, rl_line_buffer) == 0) {
+        rl_do_undo();
+        retried = true;
+        retry_by_substring(ctx, key);
+        if (!ctx->captured && !ctx->oversized && strcmp(ctx->line, rl_line_buffer) == 0) {
+            rl_variable_bind("bell-style", ctx->bell_style);
+            rl_ding();
+        }
+    }
+    rl_variable_bind("bell-style", ctx->bell_style);
     rl_completion_display_matches_hook = ctx->display;
     rl_completion_query_items = ctx->query_items;
     rl_variable_bind("show-all-if-ambiguous", ctx->show_all ? "on" : "off");
     rl_variable_bind("menu-complete-display-prefix", ctx->prefix_first ? "on" : "off");
     if (ctx->oversized) {
         rl_do_undo();
+        restore_typed_line(ctx);
         rl_replace_line(ctx->line, 0);
         rl_point = ctx->point;
         rl_mark = ctx->mark;
@@ -2402,6 +2566,7 @@ restart:;
         int selected = enabled ? picker(ctx) : 0;
         rl_point = ctx->point;
         rl_mark = ctx->mark;
+        if (selected <= 0) restore_typed_line(ctx);
         if (selected < 0) {
             replay_input(ctx, NULL, 0);
             run_unwind_frame("binit-completion");
@@ -2415,7 +2580,7 @@ restart:;
             rl_end_undo_group();
             ctx->undo = false;
         }
-    } else if (strcmp(ctx->line, rl_line_buffer) == 0) rl_do_undo();
+    } else if (!retried && strcmp(ctx->line, rl_line_buffer) == 0) rl_do_undo();
     bool resume = ctx->bare_escape && !ctx->resized;
     replay_input(ctx, NULL, 0);
     run_unwind_frame("binit-completion");

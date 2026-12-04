@@ -1246,6 +1246,12 @@ static void move_cursor(int row, int column)
 }
 
 // Like Readline's printable_part: only filename completion shows the part after the last slash.
+/* A candidate that is a whole path, such as a directory a jump command offers. */
+static bool path_like(const struct context *ctx, const char *value)
+{
+    return !ctx->filenames && (value[0] == '/' || (value[0] == '~' && (value[1] == '/' || !value[1])));
+}
+
 static const char *label(const struct context *ctx, const char *value)
 {
     if (!ctx->filenames) return value;
@@ -1456,7 +1462,9 @@ static void paint_menu(struct context *ctx)
             } else {
                 enum file_kind kind = file_kind(ctx, ctx->menu.visible[item]);
                 bool slash = kind == KIND_DIRECTORY && value[0] && value[strlen(value) - 1] != '/';
-                binit_text(text, sizeof text, label(ctx, value), ctx->cell_width - 3 - slash);
+                // A long path keeps its last components, which tell the candidates apart.
+                if (path_like(ctx, value)) binit_short_path(text, sizeof text, value, NULL, ctx->cell_width - 3);
+                else binit_text(text, sizeof text, label(ctx, value), ctx->cell_width - 3 - slash);
                 if (chosen) fputs(color ? "\033[36m\xe2\x96\xb8\033[0m " : "\xe2\x96\xb8 ", rl_outstream);
                 else fputs("  ", rl_outstream);
                 char style[32];
@@ -1710,7 +1718,8 @@ static int picker(struct context *ctx)
     char text[2048];
     int longest = 0;
     for (size_t i = 0; !ctx->history && i < ctx->menu.total; ++i) {
-        int width = binit_text(text, sizeof text, label(ctx, ctx->menu.values[i]), 32) + ctx->filenames;
+        const char *value = ctx->menu.values[i];
+        int width = binit_text(text, sizeof text, label(ctx, value), path_like(ctx, value) ? 60 : 32) + ctx->filenames;
         if (width > longest) longest = width;
     }
     int cell = ctx->history || ctx->descriptions ? ctx->columns - 2 : longest + 3;

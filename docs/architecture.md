@@ -40,7 +40,9 @@ is unset; each shown candidate is checked once, as Readline's own listing
 does. When no candidate begins with the typed word, the module completes an
 empty word in its place, keeping any directory part, and opens the menu
 filtered by the typed text: as a substring first, then as letters in order.
-Esc then restores the typed word.
+Esc then restores the typed word. A candidate that is a whole path, such as
+a directory a jump command offers, gets a wider cell, and a path too long for
+it keeps its last components.
 
 A word holding an unquoted pattern, such as `*.log`, lists the files Bash
 would expand it to, following `nocaseglob`, `dotglob`, `extglob` and

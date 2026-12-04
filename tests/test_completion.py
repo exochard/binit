@@ -370,6 +370,13 @@ class CompletionTests(unittest.TestCase):
             session.wait(lambda: "--beta" in session.text)
             self.assertEqual(session.capture()[1], "plain_cmd --beta ")
 
+    def test_long_path_candidates_keep_their_last_components(self):
+        paths = " ".join(f"/srv/projects/client-work/archive/{name}" for name in ("alpha", "beta"))
+        with Session(extra=f"complete -W '{paths}' jump_cmd\n", columns=40, values=0) as session:
+            session.open("jump_cmd ")
+            self.assertIn("\u2026/client-work/archive/alpha", session.text)
+            self.assertIn("\u2026/projects/client-work/archive/beta", session.text)
+
     def test_tab_on_a_pattern_lists_the_files_it_matches(self):
         with Session(values=3) as session:
             (session.directory / "beta.md").touch()

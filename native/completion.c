@@ -238,8 +238,9 @@ static const char *abbreviation_value(const char *name)
     return value && *value ? value : NULL;
 }
 
-#ifdef BINIT_HIGHLIGHT
+/* Option and summary lookups read aliases in every build, not only with highlighting. */
 extern int expand_aliases;
+#ifdef BINIT_HIGHLIGHT
 extern int find_reserved_word(char *);
 
 /* Whether an alias leaves the next typed word in command position or opens a construct that the typed

@@ -66,10 +66,15 @@ move through it, `/` filters, Enter inserts and Esc cancels. Directories end
 in `/` and files take their `LS_COLORS`. When nothing begins with the typed
 word, Tab looks for it inside names instead: `cat report` finds
 `2026-report.pdf`. On a pattern such as `*.log`, Tab lists the matching
-files and `*` inserts all of them. As you type, the
-newest matching history entry appears as a dim suggestion; Right, Ctrl-F or
-End accepts it. Ctrl-R searches history and Enter inserts the match without
-running it. Ctrl-Backspace deletes the previous word.
+files and `*` inserts all of them. Options, commands and subcommands show the
+line their manual page gives them, `kill` shows each process's command, and
+`/` searches those descriptions too. As you type, the
+newest matching history entry, or else the rest of a file or command name,
+appears as a dim suggestion; Right, Ctrl-F or End accepts it and Ctrl-Right
+takes one word. Ctrl-R searches history and Enter inserts the match without
+running it. Ctrl-Backspace deletes the previous word. Entries of a
+`BINIT_ABBREVIATIONS` table expand as you type them, as in fish:
+`gco` and Space become `git checkout `.
 
 For a list of history matches below the line as you type, set
 `BINIT_HISTORY_MODE=live` before loading the history-search plugin.

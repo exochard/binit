@@ -331,6 +331,16 @@ class EditorTests(unittest.TestCase):
                                  session.screen.display[session.screen.cursor.y].rstrip() == PROMPT.rstrip())
 
     @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_extended_highlighting_resolves_every_word_of_a_long_line(self):
+        extra = "BINIT_HIGHLIGHT_STYLES='path=94'\nbinit_complete editor highlighting on\n"
+        line = 'ls ' + ' '.join(f'absent-{index}' for index in range(40)) + ' present'
+        with Session(extra=extra, framework=True) as session:
+            (session.directory / 'present').touch()
+            session.send(line)
+            session.wait(lambda: b'\x1b[94mpresent' in session.transcript)
+            self.assertEqual(session.capture()[1], line)
+
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
     def test_extended_highlighting_keeps_a_word_color_while_it_is_typed(self):
         # Each key repaints a word with its last resolved color until its own lookup answers, so a
         # missing command stays red as it grows and a word that becomes valid changes color once.

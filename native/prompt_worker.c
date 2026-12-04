@@ -20,6 +20,7 @@
 #include "variables.h"
 #include <readline/readline.h>
 #include "prompt_worker.h"
+#include "highlight.h"
 
 #define RESULT_LIMIT 512u
 #define ARGUMENT_LIMIT 32u
@@ -35,7 +36,7 @@ static rl_getc_func_t *previous_getc;
 static int prompt_getc(FILE *stream);
 static int path_connection = -1;
 static bool path_cancelled;
-static char path_data[25];
+static char path_data[BINIT_HIGHLIGHT_TOKENS + 1u];
 static size_t path_used;
 
 static const char *value(const char *name)

@@ -1309,6 +1309,16 @@ fn plain_error(error: &str) -> String {
         .join("\n  ")
 }
 fn main() {
+    // A closed pipe, as in `binit status | head`, ends a command quietly. Internal workers keep Rust's
+    // ignored SIGPIPE and handle EPIPE themselves.
+    if !std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.as_encoded_bytes().starts_with(b"__"))
+    {
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
     if let Err(error) = run() {
         let color = terminal_ui::stderr_color();
         eprintln!(

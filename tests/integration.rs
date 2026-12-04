@@ -219,6 +219,21 @@ fn version_flag_prints_the_release_and_nothing_else() {
     assert!(!result.status.success());
 }
 
+#[test]
+fn a_closed_output_pipe_ends_a_command_without_a_panic() {
+    use std::os::unix::process::ExitStatusExt;
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let result = Command::new(env!("CARGO_BIN_EXE_binit"))
+        .arg("help")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert_eq!(result.status.signal(), Some(libc::SIGPIPE));
+}
+
 struct Fixture {
     dir: TempDir,
 }

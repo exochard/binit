@@ -76,6 +76,8 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Fixed
 
+- Ended commands quietly when their output pipe closes, as in
+  `binit status | head`, instead of panicking.
 - Stopped extended highlighting from marking URLs, Git refs and other
   arguments that name no file as missing paths. A file that `>` creates is
   red only when its directory is missing.

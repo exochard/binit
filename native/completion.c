@@ -2449,6 +2449,26 @@ static void disable_abbreviations(void)
     abbreviations_enabled = false;
 }
 
+/* Whether the character at `index` ends a word for completion. A quoted or escaped separator belongs
+   to the word, as Bash reads `my\ dir/a.txt` as one word. */
+static bool word_break(char *line, int index)
+{
+    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
+    return line[index] && strchr(breaks, line[index]) && !(rl_char_is_quoted_p && rl_char_is_quoted_p(line, index));
+}
+
+static int word_start(char *line, int point)
+{
+    while (point > 0 && !word_break(line, point - 1)) --point;
+    return point;
+}
+
+static int word_end(char *line, int point)
+{
+    while (line[point] && !word_break(line, point)) ++point;
+    return point;
+}
+
 static void capture(char **matches, int count, int width)
 {
     (void)width;
@@ -2456,10 +2476,8 @@ static void capture(char **matches, int count, int width)
         active->captured = binit_menu_init(&active->menu, (const char *const *)(matches + 1), (size_t)count) == 0;
         active->filenames = rl_filename_completion_desired != 0;
         // The word as typed names what is being completed; Readline's common prefix can be longer.
-        const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
         // Readline has already inserted the common prefix, so read the line saved before completion.
-        int start = active->point;
-        while (start > 0 && !strchr(breaks, active->line[start - 1])) --start;
+        int start = word_start(active->line, active->point);
         char typed[sizeof active->word];
         snprintf(typed, sizeof typed, "%.*s", active->point - start, active->line + start);
         snprintf(active->word, sizeof active->word, "%s", label(active, typed));
@@ -2586,9 +2604,7 @@ static bool resume_after_escape(void)
    `src/pars` lists `src/` filtered by `pars`. The typed line returns if that finds nothing too. */
 static void retry_by_substring(struct context *ctx, int key)
 {
-    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
-    int start = ctx->point, cut;
-    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
+    int start = word_start(ctx->line, ctx->point), cut;
     cut = start;
     for (int i = start; i < ctx->point; ++i)
         if (ctx->line[i] == '/') cut = i + 1;
@@ -2664,10 +2680,7 @@ static void insert_files(int start, int end, char *const *files, size_t count)
 static bool glob_menu(struct context *ctx)
 {
     if (disallow_filename_globbing) return false;
-    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
-    int start = ctx->point, end = ctx->point;
-    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
-    while (ctx->line[end] && !strchr(breaks, ctx->line[end])) ++end;
+    int start = word_start(ctx->line, ctx->point), end = word_end(ctx->line, ctx->point);
     if (end == start || end - start > 4095) return false;
     char word[4096];
     memcpy(word, ctx->line + start, (size_t)(end - start));
@@ -2715,7 +2728,7 @@ static bool glob_menu(struct context *ctx)
 /* Options read from manual pages, as `option<TAB>description` lines, kept for the shell's lifetime. */
 #define OPTION_CACHE 32
 static struct {
-    char key[200];
+    char key[300];
     char *list;
 } option_cache[OPTION_CACHE];
 static size_t option_cache_next;
@@ -2733,53 +2746,82 @@ static bool option_name_char(char c)
 }
 
 /* The command that the word at point belongs to. Precommands such as sudo and leading assignments
-   are skipped, and an alias is read through to the command it starts with. */
+   are skipped with the values of their options, and aliases are read through, so `s ls -` with
+   `alias s='sudo '` finds ls. */
 struct command_words {
     bool command_position; // the word at point is the command name itself
     char base[96];         // the command's name without its directory, or empty when unusable
-    char first[96];        // the first argument after the command that is not an option
+    char first[2][96];     // the first two arguments after the command that are not options
     size_t arguments;      // arguments after the command that are not options
 };
+
+#define COMMAND_WORDS 24
 
 static bool command_words(const struct context *ctx, int start, struct command_words *found)
 {
     memset(found, 0, sizeof *found);
     int from = start;
     while (from > 0 && !strchr(";|&(\n", ctx->line[from - 1])) --from;
-    char words[8][96];
+    char words[COMMAND_WORDS][96];
     size_t count = 0;
-    for (int i = from; i < start && count < 8;) {
+    for (int i = from; i < start;) {
         while (i < start && (ctx->line[i] == ' ' || ctx->line[i] == '\t')) ++i;
         int begin = i;
         while (i < start && ctx->line[i] != ' ' && ctx->line[i] != '\t') ++i;
         if (i == begin) break;
         size_t length = (size_t)(i - begin);
-        if (length >= sizeof words[0]) return false;
+        if (length >= sizeof words[0] || count == COMMAND_WORDS) return false;
         memcpy(words[count], ctx->line + begin, length);
         words[count][length] = '\0';
         ++count;
     }
-    static const char *const skipped[] = {"builtin", "command", "doas", "env", "exec", "nice", "nohup", "sudo", "time"};
-    size_t at = 0;
-    for (; at < count; ++at) {
-        bool skip = words[at][0] == '-' || strchr(words[at], '=');
-        for (size_t i = 0; !skip && i < sizeof skipped / sizeof *skipped; ++i) skip = !strcmp(words[at], skipped[i]);
-        if (!skip) break;
+    // The options of each precommand that take the next word as their value.
+    static const struct {const char *name, *valued;} precommands[] = {
+        {"builtin", ""}, {"command", ""}, {"doas", "Cu"}, {"env", "CSu"}, {"exec", "a"},
+        {"nice", "n"}, {"nohup", ""}, {"sudo", "CDghpRrTtUu"}, {"time", ""}};
+    const char *valued = NULL;
+    size_t at = 0, literal = COMMAND_WORDS;
+    for (int expansions = 0; at < count;) {
+        const char *word = words[at];
+        if (word[0] == '-') {
+            // `-u root` gives root to the option; `-uroot` and long options keep their value.
+            if (valued && word[1] && !word[2] && strchr(valued, word[1])) ++at;
+            ++at;
+            continue;
+        }
+        if (strchr(word, '=') && word[0] != '=') {++at; continue;}
+        bool skipped = false;
+        for (size_t i = 0; !skipped && i < sizeof precommands / sizeof *precommands; ++i)
+            if (!strcmp(word, precommands[i].name)) {valued = precommands[i].valued; skipped = true;}
+        if (skipped) {++at; continue;}
+        // Bash does not expand an alias again inside its own value, as in alias ls='ls -F'.
+        const alias_t *alias = expand_aliases && expansions < 4 && at != literal ? find_alias((char *)word) : NULL;
+        if (!alias) break;
+        // Splice the alias's words in place of its name and read on.
+        char spliced[COMMAND_WORDS][96];
+        size_t used = 0;
+        for (const char *p = alias->value; *p && used < COMMAND_WORDS;) {
+            p += strspn(p, " \t");
+            size_t length = strcspn(p, " \t;|&");
+            if (!length) break;
+            if (length >= sizeof spliced[0]) return false;
+            memcpy(spliced[used], p, length);
+            spliced[used++][length] = '\0';
+            p += length;
+            if (*p && strchr(";|&", *p)) return false; // a pipeline or list in an alias leaves the command unknown
+        }
+        if (!used || count - 1u + used > COMMAND_WORDS) break;
+        if (!strcmp(spliced[0], word)) literal = at;
+        memmove(words[at + used], words[at + 1], (count - at - 1u) * sizeof words[0]);
+        memcpy(words[at], spliced, used * sizeof words[0]);
+        count += used - 1u;
+        ++expansions;
     }
-    if (at == count) {
+    if (at >= count) {
         found->command_position = true;
         return true;
     }
-    char command[96];
-    snprintf(command, sizeof command, "%s", words[at]);
-    const alias_t *alias = expand_aliases ? find_alias(command) : NULL;
-    if (alias) {
-        const char *head = alias->value + strspn(alias->value, " \t");
-        size_t length = strcspn(head, " \t;|&");
-        if (!length || length >= sizeof command) return true;
-        memcpy(command, head, length);
-        command[length] = '\0';
-    }
+    const char *command = words[at];
     const char *base = strrchr(command, '/');
     base = base ? base + 1 : command;
     for (const char *p = base; *p; ++p) if (!option_name_char(*p)) return true;
@@ -2787,26 +2829,31 @@ static bool command_words(const struct context *ctx, int start, struct command_w
     snprintf(found->base, sizeof found->base, "%s", base);
     for (size_t i = at + 1; i < count; ++i) {
         if (words[i][0] == '-') continue;
-        if (!found->arguments++) snprintf(found->first, sizeof found->first, "%s", words[i]);
+        if (found->arguments < 2) snprintf(found->first[found->arguments], sizeof found->first[0], "%s", words[i]);
+        ++found->arguments;
     }
     return true;
 }
 
 /* The manual pages to read for the options of the command at point: `git-commit` then `git` for
-   `git commit --a`. */
-static size_t option_pages(const struct context *ctx, int start, char pages[2][96])
+   `git commit --a`. An earlier argument may be an option's value, as `repo` is in `git -C repo
+   commit`, so the first two arguments each name a page to try. */
+static size_t option_pages(const struct context *ctx, int start, char pages[3][96])
 {
     struct command_words words;
     if (!command_words(ctx, start, &words) || !words.base[0]) return 0;
     size_t pages_found = 0;
-    bool plain = words.first[0] != '\0';
-    for (const char *p = words.first; *p; ++p) plain &= (*p >= 'a' && *p <= 'z') || *p == '-';
-    size_t head = strlen(words.base), tail = strlen(words.first);
-    if (plain && head + tail + 2u <= sizeof pages[0]) {
-        memcpy(pages[pages_found], words.base, head);
-        pages[pages_found][head] = '-';
-        memcpy(pages[pages_found] + head + 1u, words.first, tail + 1u);
-        ++pages_found;
+    for (size_t i = 0; i < 2 && i < words.arguments; ++i) {
+        const char *first = words.first[i];
+        bool plain = *first != '\0';
+        for (const char *p = first; *p; ++p) plain &= (*p >= 'a' && *p <= 'z') || *p == '-';
+        size_t head = strlen(words.base), tail = strlen(first);
+        if (plain && head + tail + 2u <= sizeof pages[0]) {
+            memcpy(pages[pages_found], words.base, head);
+            pages[pages_found][head] = '-';
+            memcpy(pages[pages_found] + head + 1u, first, tail + 1u);
+            ++pages_found;
+        }
     }
     snprintf(pages[pages_found++], sizeof pages[0], "%s", words.base);
     return pages_found;
@@ -2815,7 +2862,7 @@ static size_t option_pages(const struct context *ctx, int start, char pages[2][9
 /* Sends one request to the path worker and waits for the whole reply, which comes back NUL-terminated
    in memory the caller frees. Waiting ends at the first key, which then reaches the line as usual, or
    after a second and a half. */
-static char *worker_reply(const char *const *fields, size_t count)
+static char *worker_reply(const char *const *fields, size_t count, size_t required)
 {
     const char *manager = get_string_value("__binit_manager");
     if (!manager || manager[0] != '/') return NULL;
@@ -2824,8 +2871,8 @@ static char *worker_reply(const char *const *fields, size_t count)
     for (size_t i = 0; i < count; ++i) {
         size_t length = strlen(fields[i]) + 1u;
         if (length > sizeof frame - size) {
-            // Names past the frame's room are left out; the request fields come first.
-            if (i < 3) return NULL;
+            // Names past the frame's room are left out; the required fields come first.
+            if (i < required) return NULL;
             break;
         }
         memcpy(frame + size, fields[i], length);
@@ -2835,6 +2882,10 @@ static char *worker_reply(const char *const *fields, size_t count)
     frame[1] = (char)((size - 2u) >> 8u);
     if (binit_path_worker_start(BINIT_PATH_OPTIONS, manager, frame, size) < 0) return NULL;
     char *reply = malloc(65537u);
+    if (!reply) {
+        binit_path_worker_close(BINIT_PATH_OPTIONS);
+        return NULL;
+    }
     size_t length = 0;
     int status = 0;
     long deadline = option_milliseconds() + 1500L;
@@ -2865,16 +2916,16 @@ static char *worker_reply(const char *const *fields, size_t count)
 /* Reads the options of the command at point from its manual page in the path worker. */
 static const char *command_options(const struct context *ctx, int start)
 {
-    char pages[2][96];
+    char pages[3][96];
     size_t count = option_pages(ctx, start, pages);
     if (!count) return NULL;
     char key[sizeof option_cache[0].key];
-    snprintf(key, sizeof key, "%s|%s", pages[0], count > 1 ? pages[1] : "");
+    snprintf(key, sizeof key, "%.95s|%.95s|%.95s", pages[0], count > 1 ? pages[1] : "", count > 2 ? pages[2] : "");
     for (size_t i = 0; i < OPTION_CACHE; ++i)
         if (option_cache[i].list && !strcmp(option_cache[i].key, key)) return option_cache[i].list;
     const char *path = get_string_value("PATH"), *home = get_string_value("HOME");
-    const char *fields[] = {"O", path ? path : "", home ? home : "", pages[0], pages[1]};
-    char *reply = worker_reply(fields, 3u + count);
+    const char *fields[] = {"O", path ? path : "", home ? home : "", pages[0], pages[1], pages[2]};
+    char *reply = worker_reply(fields, 3u + count, 3u + count);
     if (!reply) return NULL;
     size_t slot = option_cache_next++ % OPTION_CACHE;
     free(option_cache[slot].list);
@@ -2963,16 +3014,57 @@ static const char *listed_text(const char *list, const char *name, size_t length
     return NULL;
 }
 
+/* Summaries already looked up, by page name; an empty text records a name without a page, and a
+   `command-` key records a command none of whose arguments has a page of its own. */
+static HASH_TABLE *summary_cache;
+static char summary_missing[] = "";
+
+static void free_summary(void *text)
+{
+    if (text != summary_missing) free(text);
+}
+
+static const char *cached_summary(const char *name)
+{
+    BUCKET_CONTENTS *item = summary_cache ? hash_search(name, summary_cache, 0) : NULL;
+    return item ? item->data : NULL;
+}
+
+static void cache_summary(const char *name, const char *text)
+{
+    if (!summary_cache || HASH_ENTRIES(summary_cache) >= 8192) {
+        if (summary_cache) hash_flush(summary_cache, free_summary);
+        else summary_cache = hash_create(1024);
+        if (!summary_cache) return;
+    }
+    if (hash_search(name, summary_cache, 0)) return;
+    char *copy = text && *text ? strdup(text) : summary_missing;
+    char *key = strdup(name);
+    BUCKET_CONTENTS *item = key && copy ? hash_insert(key, summary_cache, HASH_NOSRCH) : NULL;
+    if (item) item->data = copy;
+    else {
+        free(key);
+        free_summary(copy);
+    }
+}
+
 /* Gives command names, or the subcommands of `command`, the summary line of their manual page:
-   `git-commit(1)` describes `commit` after `git`. */
+   `git-commit(1)` describes `commit` after `git`. Names are looked up once per shell. */
 static void describe_summaries(struct context *ctx, const char *command)
 {
     size_t total = ctx->menu.total, prefix = command ? strlen(command) + 1u : 0;
+    char family[100] = "";
+    if (command) {
+        snprintf(family, sizeof family, "%.96s-", command);
+        if (cached_summary(family)) return;
+    }
     const char **fields = calloc(total + 3u, sizeof *fields);
     char **names = calloc(total, sizeof *names);
     const char *path = get_string_value("PATH"), *home = get_string_value("HOME");
-    size_t count = 3;
-    for (size_t i = 0; fields && names && i < total; ++i) {
+    // The worker reads at most 16 KiB per request and answers at most 1,024 names.
+    size_t count = 3, room = 16384u - 2u - (path ? strlen(path) : 0) - 1u - (home ? strlen(home) : 0) - 1u;
+    if (!fields || !names || room > 16384u) total = 0;
+    for (size_t i = 0; i < total; ++i) {
         const char *value = ctx->menu.values[i];
         // Git's completion ends each subcommand with the space it inserts.
         size_t length = strlen(value);
@@ -2987,33 +3079,41 @@ static void describe_summaries(struct context *ctx, const char *command)
         }
         memcpy(names[i] + prefix, value, length);
         names[i][prefix + length] = '\0';
+        if (cached_summary(names[i]) || count - 3u >= 1024u || prefix + length + 1u > room) continue;
+        room -= prefix + length + 1u;
         fields[count++] = names[i];
     }
-    char *list = NULL;
-    if (fields && names && count > 3) {
+    if (count > 3) {
         fields[0] = "W";
         fields[1] = path ? path : "";
         fields[2] = home ? home : "";
-        list = worker_reply(fields, count);
+        char *list = worker_reply(fields, count, 4);
+        // A key press or failure leaves the names unknown, to be asked again.
+        size_t answered = 0;
+        for (size_t i = 3; list && i < count; ++i) {
+            char text[256];
+            const char *summary = listed_text(list, fields[i], strlen(fields[i]), text, sizeof text);
+            answered += summary != NULL;
+            cache_summary(fields[i], summary);
+        }
+        if (list && command && !answered) cache_summary(family, NULL);
+        free(list);
     }
-    const char **descriptions = list && *list ? calloc(total, sizeof *descriptions) : NULL;
+    const char **descriptions = calloc(ctx->menu.total, sizeof *descriptions);
     size_t found = 0;
     for (size_t i = 0; descriptions && i < total; ++i) {
-        char text[256];
-        if (names[i] && listed_text(list, names[i], strlen(names[i]), text, sizeof text) &&
-            (descriptions[i] = strdup(text)))
-            ++found;
+        const char *summary = names[i] ? cached_summary(names[i]) : NULL;
+        if (summary && *summary && (descriptions[i] = strdup(summary))) ++found;
     }
     for (size_t i = 0; names && i < total; ++i) free(names[i]);
     free(names);
     free(fields);
-    free(list);
     if (!found) {
         free(descriptions);
         return;
     }
     ctx->descriptions = descriptions;
-    ctx->description_count = total;
+    ctx->description_count = ctx->menu.total;
     ctx->menu.notes = descriptions;
 }
 
@@ -3021,9 +3121,7 @@ static void describe_summaries(struct context *ctx, const char *command)
    ID its command line, and a command or subcommand the summary of its manual page. */
 static void describe_candidates(struct context *ctx)
 {
-    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
-    int start = ctx->point;
-    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
+    int start = word_start(ctx->line, ctx->point);
     struct command_words words;
     if (!ctx->menu.total || !command_words(ctx, start, &words)) return;
     if (ctx->line[start] != '-') {
@@ -3056,10 +3154,7 @@ static void describe_candidates(struct context *ctx)
    command's manual page that begin with it. */
 static bool options_menu(struct context *ctx)
 {
-    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
-    int start = ctx->point, end = ctx->point;
-    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
-    while (ctx->line[end] && !strchr(breaks, ctx->line[end])) ++end;
+    int start = word_start(ctx->line, ctx->point), end = word_end(ctx->line, ctx->point);
     if (ctx->line[start] != '-') return false;
     const char *list = command_options(ctx, start);
     if (!list || !*list) return false;

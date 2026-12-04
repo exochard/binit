@@ -50,28 +50,34 @@ would expand it to, following `nocaseglob`, `dotglob`, `extglob` and
 as Bash's `glob-complete-word` does. Enter puts the chosen file in place of
 the pattern and `*` puts every match, each quoted as one word.
 
+Resizing closes the menu while preserving input. Terminal control characters
+in candidates are escaped for display; insertion retains the original value.
+Readline handles pasted text after the menu closes.
+
 When the word starts with `-`, each candidate that the command's manual page
 lists as an option shows its description beside it. For `git commit --a` the
-module reads `git-commit(1)` first, then `git(1)`; it skips precommands such as
-`sudo` and reads an alias through to its command. When the command's own
+module reads `git-commit(1)` first, then `git(1)`; it skips precommands such
+as `sudo` with the values of its options and reads aliases through to the
+command they run; when an option's value comes first, as in `git -C repo
+commit`, the second argument names the page too. When the command's own
 completion offers nothing, the options from the manual page that begin with
-the word become the candidates. A separate process renders the page with
-`man -P cat` under the same sandbox as path lookups and returns at most
-64 KiB of `option<TAB>description` lines within one second; most pages take
-under 150 ms. The first Tab for a command waits for that reply, and a key
-press ends the wait early. Each shell keeps the last 32 lists.
+the word become the candidates. A separate process renders the page with `man
+-P cat` under the same sandbox as path lookups and returns at most 64 KiB of
+`option<TAB>description` lines within 1.4 seconds; most pages take under 150
+ms. `man` and `whatis` get only the absolute directories of `PATH`, so a
+relative entry cannot run a program from the current directory. The first Tab
+for a command waits for that reply, and a key press ends the wait early. Each
+shell keeps the last 32 lists.
 
 Command names show the summary line of their manual page, as `whatis` gives
 it, and so do the subcommands in the first argument: after `git`, `rebase`
 shows the summary of `git-rebase(1)`. One `whatis` call in the same worker
-covers up to 1,024 names. The process IDs that `kill`, `renice`, `strace` and
-similar commands complete show the command line of each process, read from
-`/proc`. The menu filter searches these descriptions as well as the
-candidates, so `/sleep` in a `kill` menu leaves the IDs of `sleep`
-processes.
-Resizing closes the menu while preserving input. Terminal control characters
-in candidates are escaped for display; insertion retains the original value.
-Readline handles pasted text after the menu closes.
+covers up to 1,024 names, and each shell remembers every answer, including a
+command such as `ssh` whose arguments have no pages of their own. The process
+IDs that `kill`, `renice`, `strace` and similar commands complete show the
+command line of each process, read from `/proc`. The menu filter searches
+these descriptions as well as the candidates, so `/sleep` in a `kill` menu
+leaves the IDs of `sleep` processes.
 
 The module temporarily changes completion settings while obtaining matches
 and restores them before returning. Disabling it restores Tab bindings it

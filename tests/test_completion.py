@@ -338,7 +338,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_options_show_the_descriptions_of_their_manual_page(self):
         manager = shlex.quote(str(terminal.BINARY.resolve()))
-        extra = (f"__binit_manager={manager}\nPATH=$PWD/bin:$PATH\n"
+        extra = (f"__binit_manager={manager}\nPATH=$PWD/bin:$PATH\nalias s='sudo '\n"
                  "complete -W '--alpha --beta --gamma' described_cmd\n")
         page = ("OPTIONS\n       --alpha\n              the first letter\n\n"
                 "       --beta  the second letter\n\n       -v, --verbose\n              say more\n\n"
@@ -347,7 +347,8 @@ class CompletionTests(unittest.TestCase):
             tools = session.directory / "bin"
             tools.mkdir()
             man = tools / "man"
-            man.write_text("#!/bin/sh\ncase $4 in described_cmd|plain_cmd) ;; *) exit 16 ;; esac\n"
+            man.write_text("#!/bin/sh\ncase $4 in described_cmd|plain_cmd) ;;\n"
+                           "tool_cmd-sub) echo '       --deep  look deeper'; exit ;; *) exit 16 ;; esac\n"
                            f"cat <<'EOF'\n{page}EOF\n")
             man.chmod(0o700)
             session.open("described_cmd --")
@@ -373,11 +374,21 @@ class CompletionTests(unittest.TestCase):
             session.send(b"\x15plain_cmd --be\t")
             session.wait(lambda: "--beta" in session.text)
             self.assertEqual(session.capture()[1], "plain_cmd --beta ")
+            # Option values of precommands and of the command, and aliases, are read through.
+            for line in ("sudo -u root plain_cmd --ver", "s plain_cmd --ver"):
+                session.send(b"\x15")
+                session.open(line)
+                self.assertIn("--verbose  say more", session.text)
+                session.send(b"\x1b")
+                session.wait(lambda: not session.panel)
+            session.send(b"\x15tool_cmd -C dir sub --d\t")
+            session.wait(lambda: "--deep" in session.text)
+            self.assertEqual(session.capture()[1], "tool_cmd -C dir sub --deep ")
 
     def test_commands_and_subcommands_show_their_manual_summary(self):
         manager = shlex.quote(str(terminal.BINARY.resolve()))
         extra = (f"__binit_manager={manager}\nPATH=$PWD/bin:$PATH\n"
-                 "complete -W 'start stop' svc_cmd\n")
+                 "complete -W 'start stop' svc_cmd\ncomplete -W 'alpha beta' host_cmd\n")
         with Session(extra=extra, values=0) as session:
             tools = session.directory / "bin"
             tools.mkdir()
@@ -385,7 +396,8 @@ class CompletionTests(unittest.TestCase):
                 (tools / name).write_text("#!/bin/sh\n")
                 (tools / name).chmod(0o700)
             whatis = tools / "whatis"
-            whatis.write_text("#!/bin/sh\nfor name; do case $name in\n"
+            calls = session.directory / "whatis-calls"
+            whatis.write_text(f"#!/bin/sh\necho >> {shlex.quote(str(calls))}\nfor name; do case $name in\n"
                               "zzbinit-one) echo 'zzbinit-one (1)    - the first tool' ;;\n"
                               "zzbinit-two) echo 'zzbinit-two (1)    - the second tool' ;;\n"
                               "svc_cmd-start) echo 'svc_cmd-start (8) - begin the service' ;;\n"
@@ -400,6 +412,14 @@ class CompletionTests(unittest.TestCase):
             session.open("svc_cmd ")
             self.assertIn("start  begin the service", session.text)
             self.assertRegex(session.text, r"(?m)^  stop *$")
+            # Each name is looked up once, and a command whose arguments have no pages only once.
+            for line in ("zzbinit-", "svc_cmd ", "host_cmd ", "host_cmd "):
+                session.send(b"\x1b")
+                session.wait(lambda: not session.panel)
+                session.send(b"\x15")
+                session.open(line)
+            self.assertRegex(session.text, r"zzbinit|alpha")
+            self.assertEqual(len(calls.read_text().splitlines()), 3)
 
     def test_process_ids_show_their_command_line(self):
         extra = "sleep 20 & sleeper=$!\ncomplete -W '$sleeper $$ %1' kill\n"
@@ -412,6 +432,18 @@ class CompletionTests(unittest.TestCase):
             session.send(b"\r")
             session.wait(lambda: not session.panel)
             self.assertRegex(session.capture()[1], r"^kill \d+ $")
+
+    def test_a_pattern_after_an_escaped_space_lists_files_in_that_directory(self):
+        with Session(values=0) as session:
+            folder = session.directory / "my dir"
+            folder.mkdir()
+            for name in ("a.txt", "b.txt"):
+                (folder / name).touch()
+            session.open('printf "%s" my\\ dir/*.t')
+            self.assertIn("a.txt", session.text)
+            session.send(b"\r")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], 'printf "%s" my\\ dir/a.txt')
 
     def test_long_path_candidates_keep_their_last_components(self):
         paths = " ".join(f"/srv/projects/client-work/archive/{name}" for name in ("alpha", "beta"))

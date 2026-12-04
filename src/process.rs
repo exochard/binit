@@ -2,7 +2,7 @@ use crate::Result;
 use std::ffi::{CString, OsStr, OsString};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -519,13 +519,13 @@ pub(super) fn run_highlight_worker() -> Result<()> {
         .arg("__highlight-paths")
         .env_clear()
         .stdin(Stdio::from(context));
-    // An option list is far longer than one byte per looked-up word.
-    let limit = if bytes.starts_with(b"O\0") || bytes.starts_with(b"W\0") {
-        OPTION_LIST_LIMIT
-    } else {
-        PROMPT_OUTPUT_LIMIT
-    };
-    run_local_worker(command, started, limit)
+    // An option list is far longer than one byte per looked-up word, and a large manual page can
+    // take most of a second to render. The shell waits 1.5 s for these, so they get 0.4 s more.
+    if bytes.starts_with(b"O\0") || bytes.starts_with(b"W\0") {
+        let later = started + Duration::from_millis(400);
+        return run_local_worker(command, later, OPTION_LIST_LIMIT);
+    }
+    run_local_worker(command, started, PROMPT_OUTPUT_LIMIT)
 }
 
 fn accessible_executable(path: &Path) -> bool {
@@ -567,6 +567,16 @@ fn begins_a_name(target: &Path) -> bool {
         .any(|entry| entry.file_name().as_bytes().starts_with(prefix))
 }
 
+/// The absolute directories of a `PATH` value. `man` runs groff and its preprocessors from `PATH`,
+/// so an empty or relative entry would run a program planted in the current directory on Tab.
+fn absolute_path(path: &[u8]) -> OsString {
+    let entries: Vec<&[u8]> = path
+        .split(|&byte| byte == b':')
+        .filter(|entry| entry.first() == Some(&b'/'))
+        .collect();
+    OsString::from_vec(entries.join(&b':'))
+}
+
 /// Whether a name can be passed to `man` or `whatis` as a page name and nothing else.
 fn manual_name(name: &[u8]) -> bool {
     !name.is_empty()
@@ -596,7 +606,7 @@ fn manual_summaries<'a>(
     let Ok(output) = Command::new("whatis")
         .args(["-l", "--"])
         .args(&names)
-        .env("PATH", OsStr::from_bytes(path))
+        .env("PATH", absolute_path(path))
         .env("HOME", home)
         .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::null())
@@ -648,7 +658,7 @@ fn manual_options(name: &[u8], path: &[u8], home: &Path) -> Vec<u8> {
     let Ok(output) = Command::new("man")
         .args(["-P", "cat", "--"])
         .arg(OsStr::from_bytes(name))
-        .env("PATH", OsStr::from_bytes(path))
+        .env("PATH", absolute_path(path))
         .env("HOME", home)
         .env("MANWIDTH", "200")
         .env("LC_ALL", "C.UTF-8")
@@ -1099,7 +1109,15 @@ mod tests {
 
 #[cfg(test)]
 mod manual_summaries {
-    use super::parse_summaries;
+    use super::{absolute_path, parse_summaries};
+
+    #[test]
+    fn keeps_only_absolute_path_entries() {
+        assert_eq!(
+            absolute_path(b"/usr/bin::.:bin:/opt/bin:"),
+            std::ffi::OsString::from("/usr/bin:/opt/bin")
+        );
+    }
 
     #[test]
     fn reads_the_first_summary_of_each_name() {

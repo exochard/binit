@@ -6,6 +6,9 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Added
 
+- Options in the completion menu show their description from the command's
+  manual page. A command with no completion of its own, such as `jq --s`,
+  offers the options its manual page lists.
 - Tab on a pattern such as `*.log` lists the files it matches; `*` in that
   menu inserts all of them. A pattern without matches is retried with a
   trailing `*`.

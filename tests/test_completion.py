@@ -336,6 +336,40 @@ class CompletionTests(unittest.TestCase):
             self.assertFalse(session.panel)
             self.assertEqual(session.capture()[1], 'printf "%s" zzzq')
 
+    def test_options_show_the_descriptions_of_their_manual_page(self):
+        manager = shlex.quote(str(terminal.BINARY.resolve()))
+        extra = (f"__binit_manager={manager}\nPATH=$PWD/bin:$PATH\n"
+                 "complete -W '--alpha --beta --gamma' described_cmd\n")
+        page = ("OPTIONS\n       --alpha\n              the first letter\n\n"
+                "       --beta  the second letter\n\n       -v, --verbose\n              say more\n\n"
+                "       --version\n              print the version\n")
+        with Session(extra=extra, values=0) as session:
+            tools = session.directory / "bin"
+            tools.mkdir()
+            man = tools / "man"
+            man.write_text("#!/bin/sh\ncase $4 in described_cmd|plain_cmd) ;; *) exit 16 ;; esac\n"
+                           f"cat <<'EOF'\n{page}EOF\n")
+            man.chmod(0o700)
+            session.open("described_cmd --")
+            self.assertIn("--alpha  the first letter", session.text)
+            self.assertIn("--beta   the second letter", session.text)
+            self.assertIn("--gamma", session.text)
+            session.send(b"\x1b")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], "described_cmd --")
+            session.send(b"\x15")
+            # A command without a completion of its own offers the options its manual page lists.
+            session.open("plain_cmd --ver")
+            self.assertIn("--verbose  say more", session.text)
+            self.assertIn("--version  print the version", session.text)
+            self.assertNotIn("--alpha", session.text)
+            session.send(b"\r")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], "plain_cmd --verbose ")
+            session.send(b"\x15plain_cmd --be\t")
+            session.wait(lambda: "--beta" in session.text)
+            self.assertEqual(session.capture()[1], "plain_cmd --beta ")
+
     def test_tab_on_a_pattern_lists_the_files_it_matches(self):
         with Session(values=3) as session:
             (session.directory / "beta.md").touch()

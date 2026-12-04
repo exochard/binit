@@ -37,13 +37,17 @@ static int prompt_getc(FILE *stream);
 /* One-shot lookups answered by the manager's sandboxed path worker: highlight lookups and suggestions
    each have their own connection so neither waits for the other. A reply holds one byte per looked-up
    word or the rest of a suggested name. */
-#define PATH_REPLY_LIMIT (BINIT_HIGHLIGHT_TOKENS > 1024u ? BINIT_HIGHLIGHT_TOKENS : 1024u)
+static char highlight_reply[BINIT_HIGHLIGHT_TOKENS + 1u], suggestion_reply[1025], options_reply[65537];
 static struct path_channel {
     int connection;
     bool cancelled;
-    size_t used;
-    char data[PATH_REPLY_LIMIT + 1u];
-} path_channels[2] = {{.connection = -1}, {.connection = -1}};
+    size_t used, capacity;
+    char *data;
+} path_channels[] = {
+    [BINIT_PATH_HIGHLIGHT] = {.connection = -1, .capacity = sizeof highlight_reply, .data = highlight_reply},
+    [BINIT_PATH_SUGGESTION] = {.connection = -1, .capacity = sizeof suggestion_reply, .data = suggestion_reply},
+    [BINIT_PATH_OPTIONS] = {.connection = -1, .capacity = sizeof options_reply, .data = options_reply},
+};
 
 static const char *value(const char *name)
 {
@@ -209,14 +213,19 @@ int binit_path_worker_start(enum binit_path_channel index, const char *manager, 
     return 0;
 }
 
+int binit_path_worker_fd(enum binit_path_channel index)
+{
+    return path_channels[index].connection;
+}
+
 /* Returns 0 while the supervisor is still running, -1 for an unusable result, or 1 with the reply's
    length in *length. */
 int binit_path_worker_take(enum binit_path_channel index, char *result, size_t size, size_t *length)
 {
     struct path_channel *channel = &path_channels[index];
-    if (channel->connection < 0 || size > PATH_REPLY_LIMIT) return -1;
+    if (channel->connection < 0 || size >= channel->capacity) return -1;
     for (;;) {
-        ssize_t count = read(channel->connection, channel->data + channel->used, sizeof channel->data - channel->used);
+        ssize_t count = read(channel->connection, channel->data + channel->used, channel->capacity - channel->used);
         if (count > 0) {
             channel->used += (size_t)count;
             if (channel->used > size) break;

@@ -194,6 +194,7 @@ const PROMPT_OUTPUT_LIMIT: usize = 512;
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(1);
 const HIGHLIGHT_CONTEXT_LIMIT: usize = 16_384;
 const HIGHLIGHT_TOKEN_LIMIT: usize = 64;
+const OPTION_LIST_LIMIT: usize = 64 * 1024;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn prompt_permissions(command: &mut Command) {
@@ -404,12 +405,11 @@ pub(super) fn run_prompt_worker(arguments: &[OsString]) -> Result<()> {
         .env_remove("SHELLOPTS")
         .env_remove("BASHOPTS")
         .stdin(Stdio::null());
-    run_local_worker(command, started)
+    run_local_worker(command, started, PROMPT_OUTPUT_LIMIT)
 }
 
-fn run_local_worker(command: Command, started: Instant) -> Result<()> {
-    if let Some(bytes) = capture_prompt(command, started, libc::STDIN_FILENO, PROMPT_OUTPUT_LIMIT)?
-    {
+fn run_local_worker(command: Command, started: Instant, limit: usize) -> Result<()> {
+    if let Some(bytes) = capture_prompt(command, started, libc::STDIN_FILENO, limit)? {
         io::stdout().write_all(&bytes)?;
     }
     Ok(())
@@ -519,7 +519,13 @@ pub(super) fn run_highlight_worker() -> Result<()> {
         .arg("__highlight-paths")
         .env_clear()
         .stdin(Stdio::from(context));
-    run_local_worker(command, started)
+    // An option list is far longer than one byte per looked-up word.
+    let limit = if bytes.starts_with(b"O\0") {
+        OPTION_LIST_LIMIT
+    } else {
+        PROMPT_OUTPUT_LIMIT
+    };
+    run_local_worker(command, started, limit)
 }
 
 fn accessible_executable(path: &Path) -> bool {
@@ -559,6 +565,119 @@ fn begins_a_name(target: &Path) -> bool {
         .take(ENTRY_LIMIT)
         .flatten()
         .any(|entry| entry.file_name().as_bytes().starts_with(prefix))
+}
+
+/// The options a command's manual page lists, one `option<TAB>description` line each, read from the
+/// page as `man` renders it. The command is never run.
+fn manual_options(name: &[u8], path: &[u8], home: &Path) -> Vec<u8> {
+    const PAGE_LIMIT: usize = 2 * 1024 * 1024;
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(byte))
+        || name[0] == b'-'
+    {
+        return Vec::new();
+    }
+    let Ok(output) = Command::new("man")
+        .args(["-P", "cat", "--"])
+        .arg(OsStr::from_bytes(name))
+        .env("PATH", OsStr::from_bytes(path))
+        .env("HOME", home)
+        .env("MANWIDTH", "200")
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() || output.stdout.len() > PAGE_LIMIT {
+        return Vec::new();
+    }
+    let mut listed = Vec::new();
+    for (option, description) in parse_manual_options(&String::from_utf8_lossy(&output.stdout)) {
+        if listed.len() + option.len() + description.len() + 2 > OPTION_LIST_LIMIT {
+            break;
+        }
+        listed.extend_from_slice(option.as_bytes());
+        listed.push(b'\t');
+        listed.extend_from_slice(description.as_bytes());
+        listed.push(b'\n');
+    }
+    listed
+}
+
+/// Reads option entries from a rendered manual page: a line that starts with options, such as
+/// `-a, --all` or `--block-size=SIZE`, with its description after two spaces or on the next, more
+/// indented line. Each option keeps the first description found.
+fn parse_manual_options(page: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = page.lines().collect();
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('-') || indent(line) == 0 {
+            continue;
+        }
+        let (spec, rest) = match trimmed.find("  ") {
+            Some(at) => (&trimmed[..at], trimmed[at..].trim()),
+            None => (trimmed, ""),
+        };
+        let mut names = Vec::new();
+        for part in spec.split([',', ' ', '|']) {
+            let part = part.trim();
+            let end = part.find(['=', '[', '<']).unwrap_or(part.len());
+            let option = &part[..end];
+            let body = option.trim_start_matches('-');
+            let dashes = option.len() - body.len();
+            if (1..=2).contains(&dashes)
+                && !body.is_empty()
+                && body
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && body
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                names.push(option.to_owned());
+            } else if part.starts_with('-') {
+                continue;
+            } else if names.is_empty() {
+                break;
+            }
+        }
+        if names.is_empty() {
+            continue;
+        }
+        let mut description = rest.to_owned();
+        if description.is_empty()
+            && let Some(next) = lines[index + 1..]
+                .iter()
+                .find(|next| !next.trim().is_empty())
+            && indent(next) > indent(line)
+            && !next.trim_start().starts_with('-')
+        {
+            description = next.trim().to_owned();
+        }
+        let mut description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(cut) = description.char_indices().nth(120).map(|(at, _)| at) {
+            description.truncate(cut);
+        }
+        description.retain(|c| c != '\t' && !c.is_control());
+        for name in names {
+            if seen.insert(name.clone()) {
+                found.push((name, description.clone()));
+            }
+        }
+        if found.len() >= 2000 {
+            break;
+        }
+    }
+    found
 }
 
 /// Characters a suggested name escapes with a backslash so the line reads it as one literal word.
@@ -682,6 +801,17 @@ pub(super) fn resolve_highlight_paths() -> Result<()> {
         return Ok(());
     };
     let home = Path::new(OsStr::from_bytes(home));
+    if search == b"O" {
+        // Each name is a manual page to try in order, such as git-commit before git.
+        for name in fields {
+            let options = manual_options(name, path, home);
+            if !options.is_empty() {
+                io::stdout().write_all(&options)?;
+                break;
+            }
+        }
+        return Ok(());
+    }
     if search == b"S" {
         let suffix = fields
             .next()
@@ -895,5 +1025,32 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         assert!(!capture.complete);
+    }
+}
+
+#[cfg(test)]
+mod manual_options {
+    use super::parse_manual_options;
+
+    #[test]
+    fn reads_options_with_their_first_description() {
+        let page = "NAME\n     ls - list\n\nDESCRIPTION\n     List files.\n\n     -a, --all\n            do not ignore entries starting with .\n\n     --block-size=SIZE\n            scale sizes by SIZE\n\n     --color[=WHEN]\n            color the output WHEN\n\n     -v, --verbose             increase verbosity\n     -a     again, later\n\n     - a dash in prose is no option\n";
+        let options = parse_manual_options(page);
+        let find = |name: &str| {
+            options
+                .iter()
+                .find(|(option, _)| option == name)
+                .map(|(_, text)| text.as_str())
+        };
+        assert_eq!(find("-a"), Some("do not ignore entries starting with ."));
+        assert_eq!(find("--all"), Some("do not ignore entries starting with ."));
+        assert_eq!(find("--block-size"), Some("scale sizes by SIZE"));
+        assert_eq!(find("--color"), Some("color the output WHEN"));
+        assert_eq!(find("--verbose"), Some("increase verbosity"));
+        assert_eq!(
+            options.iter().filter(|(option, _)| option == "-a").count(),
+            1
+        );
+        assert!(options.iter().all(|(option, _)| option != "-"));
     }
 }

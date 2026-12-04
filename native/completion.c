@@ -68,7 +68,7 @@ struct context {
     rl_hook_func_t *input_event;
     int query_items, show_all, prefix_first;
     bool transient_input, undo, captured, painted, resized, oversized, bare_escape, interrupted, escape_wait;
-    int row, column, rows, columns, height, list_rows, cells, cell_width;
+    int row, column, rows, columns, height, list_rows, cells, cell_width, description_column;
     int input[INPUT_LIMIT];
     size_t input_count, input_index;
     long input_deadline;
@@ -95,6 +95,11 @@ struct context {
     /* A menu of the files a typed pattern matches; `*` inserts every one. */
     char **glob_matches;
     bool glob, insert_all;
+    /* Descriptions from the command's manual page, one per candidate or NULL, and the candidates the
+       manual page supplied when Bash's completion offered none. */
+    const char **descriptions;
+    size_t description_count;
+    char **option_values;
 };
 
 struct binding {
@@ -1456,8 +1461,21 @@ static void paint_menu(struct context *ctx)
                 else fputs("  ", rl_outstream);
                 char style[32];
                 const char *typed = kind_style(kind, label(ctx, value), style, sizeof style);
+                const char *description = ctx->descriptions ? ctx->descriptions[ctx->menu.visible[item]] : NULL;
+                int name_width = ctx->description_column, written = 0;
+                if (description) written = binit_text(text, sizeof text, label(ctx, value), name_width);
                 write_highlighted(text, ctx->menu.query, ctx->menu.match, chosen ? "1;36" : typed, color);
                 if (slash) fputs(color && !chosen && typed ? "\033[2m/\033[0m" : "/", rl_outstream);
+                if (description) {
+                    char about[1024];
+                    int room = ctx->cell_width - 3 - name_width - 2;
+                    if (room > 8) {
+                        binit_text(about, sizeof about, description, room);
+                        fprintf(rl_outstream, "%*s", name_width - written + 2, "");
+                        if (color) fprintf(rl_outstream, "\033[2m%s\033[0m", about);
+                        else fputs(about, rl_outstream);
+                    }
+                }
             }
         }
     }
@@ -1695,7 +1713,7 @@ static int picker(struct context *ctx)
         int width = binit_text(text, sizeof text, label(ctx, ctx->menu.values[i]), 32) + ctx->filenames;
         if (width > longest) longest = width;
     }
-    int cell = ctx->history ? ctx->columns - 2 : longest + 3;
+    int cell = ctx->history || ctx->descriptions ? ctx->columns - 2 : longest + 3;
     if (cell < 12) cell = 12;
     ctx->cells = (ctx->columns - 2) / cell;
     if (ctx->cells < 1) ctx->cells = 1;
@@ -1703,8 +1721,10 @@ static int picker(struct context *ctx)
     if (!ctx->history && (size_t)ctx->cells > ctx->menu.total) ctx->cells = (int)ctx->menu.total;
     if (ctx->cells < 1) return -1;
     ctx->cell_width = (ctx->columns - 2) / ctx->cells < cell ? (ctx->columns - 2) / ctx->cells : cell;
+    // Descriptions line up after the longest name, which keeps at most a third of the row.
+    ctx->description_column = longest < ctx->cell_width / 3 ? longest : ctx->cell_width / 3;
     int rows = ctx->history_cycling ? 5 : (int)((ctx->menu.total + (size_t)ctx->cells - 1) / (size_t)ctx->cells);
-    if (rows > (ctx->history ? 5 : 6)) rows = ctx->history ? 5 : 6;
+    if (rows > (ctx->history ? 5 : ctx->descriptions ? 8 : 6)) rows = ctx->history ? 5 : ctx->descriptions ? 8 : 6;
     if (rows > ctx->rows / 3) rows = ctx->rows / 3;
     if (rows < 1) rows = 1;
     ctx->list_rows = rows;
@@ -2363,6 +2383,9 @@ static void completion_cleanup(void *data)
     free(ctx->kinds);
     free(ctx->typed_line);
     if (ctx->glob_matches) strvec_dispose(ctx->glob_matches);
+    if (ctx->option_values) strvec_dispose(ctx->option_values);
+    for (size_t i = 0; ctx->descriptions && i < ctx->description_count; ++i) free((void *)ctx->descriptions[i]);
+    free((void *)ctx->descriptions);
     free(ctx->delete_text);
     free(ctx->line);
     free(ctx);
@@ -2582,6 +2605,256 @@ static bool glob_menu(struct context *ctx)
     return true;
 }
 
+/* Options read from manual pages, as `option<TAB>description` lines, kept for the shell's lifetime. */
+#define OPTION_CACHE 32
+static struct {
+    char key[200];
+    char *list;
+} option_cache[OPTION_CACHE];
+static size_t option_cache_next;
+
+static long option_milliseconds(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)now.tv_sec * 1000L + now.tv_nsec / 1000000L;
+}
+
+static bool option_name_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("._+-", c);
+}
+
+/* The manual pages to read for the command that the word at point belongs to: `git-commit` then `git`
+   for `git commit --a`. Precommands such as sudo and leading assignments are skipped, and an alias is
+   read through to the command it starts with. */
+static size_t option_pages(const struct context *ctx, int start, char pages[2][96])
+{
+    int from = start;
+    while (from > 0 && !strchr(";|&(\n", ctx->line[from - 1])) --from;
+    char words[8][96];
+    size_t count = 0;
+    for (int i = from; i < start && count < 8;) {
+        while (i < start && (ctx->line[i] == ' ' || ctx->line[i] == '\t')) ++i;
+        int begin = i;
+        while (i < start && ctx->line[i] != ' ' && ctx->line[i] != '\t') ++i;
+        if (i == begin) break;
+        size_t length = (size_t)(i - begin);
+        if (length >= sizeof words[0]) return 0;
+        memcpy(words[count], ctx->line + begin, length);
+        words[count][length] = '\0';
+        ++count;
+    }
+    static const char *const skipped[] = {"builtin", "command", "doas", "env", "exec", "nice", "nohup", "sudo", "time"};
+    size_t at = 0;
+    for (; at < count; ++at) {
+        bool skip = words[at][0] == '-' || (strchr(words[at], '=') && at + 1 < count);
+        for (size_t i = 0; !skip && i < sizeof skipped / sizeof *skipped; ++i) skip = !strcmp(words[at], skipped[i]);
+        if (!skip) break;
+    }
+    if (at == count) return 0;
+    char command[96];
+    snprintf(command, sizeof command, "%s", words[at]);
+    const alias_t *alias = expand_aliases ? find_alias(command) : NULL;
+    if (alias) {
+        const char *head = alias->value + strspn(alias->value, " \t");
+        size_t length = strcspn(head, " \t;|&");
+        if (!length || length >= sizeof command) return 0;
+        memcpy(command, head, length);
+        command[length] = '\0';
+    }
+    const char *base = strrchr(command, '/');
+    base = base ? base + 1 : command;
+    for (const char *p = base; *p; ++p) if (!option_name_char(*p)) return 0;
+    if (!*base || *base == '-') return 0;
+    size_t pages_found = 0;
+    for (size_t i = at + 1; i < count; ++i) {
+        if (words[i][0] == '-') continue;
+        bool plain = true;
+        for (const char *p = words[i]; *p; ++p) plain &= (*p >= 'a' && *p <= 'z') || *p == '-';
+        size_t head = strlen(base), tail = strlen(words[i]);
+        if (plain && head + tail + 2u <= sizeof pages[0]) {
+            memcpy(pages[pages_found], base, head);
+            pages[pages_found][head] = '-';
+            memcpy(pages[pages_found] + head + 1u, words[i], tail + 1u);
+            ++pages_found;
+        }
+        break;
+    }
+    snprintf(pages[pages_found++], sizeof pages[0], "%s", base);
+    return pages_found;
+}
+
+/* Reads the options of the command at point from its manual page in the path worker. Waiting ends at
+   the first key, which then reaches the line as usual, or after a second and a half. */
+static const char *command_options(const struct context *ctx, int start)
+{
+    char pages[2][96];
+    size_t count = option_pages(ctx, start, pages);
+    if (!count) return NULL;
+    char key[sizeof option_cache[0].key];
+    snprintf(key, sizeof key, "%s|%s", pages[0], count > 1 ? pages[1] : "");
+    for (size_t i = 0; i < OPTION_CACHE; ++i)
+        if (option_cache[i].list && !strcmp(option_cache[i].key, key)) return option_cache[i].list;
+    const char *manager = get_string_value("__binit_manager"), *path = get_string_value("PATH"),
+               *home = get_string_value("HOME");
+    if (!manager || manager[0] != '/') return NULL;
+    char frame[2u + 16384u];
+    const char *fields[] = {"O", path ? path : "", home ? home : "", pages[0], count > 1 ? pages[1] : NULL};
+    size_t size = 2;
+    for (size_t i = 0; i < sizeof fields / sizeof *fields && fields[i]; ++i) {
+        size_t length = strlen(fields[i]) + 1u;
+        if (length > sizeof frame - size) return NULL;
+        memcpy(frame + size, fields[i], length);
+        size += length;
+    }
+    frame[0] = (char)((size - 2u) & 255u);
+    frame[1] = (char)((size - 2u) >> 8u);
+    if (binit_path_worker_start(BINIT_PATH_OPTIONS, manager, frame, size) < 0) return NULL;
+    char *reply = malloc(65537u);
+    size_t length = 0;
+    int status = 0;
+    long deadline = option_milliseconds() + 1500L;
+    while (reply && !status) {
+        status = binit_path_worker_take(BINIT_PATH_OPTIONS, reply, 65536u, &length);
+        if (status) break;
+        struct pollfd events[] = {{.fd = fileno(rl_instream), .events = POLLIN},
+                                  {.fd = binit_path_worker_fd(BINIT_PATH_OPTIONS), .events = POLLIN}};
+        long left = deadline - option_milliseconds();
+        if (left <= 0 || rl_pending_input || poll(events, 2, (int)(left < 50 ? left : 50)) < 0 || events[0].revents) {
+            binit_path_worker_close(BINIT_PATH_OPTIONS);
+            free(reply);
+            return NULL;
+        }
+    }
+    if (!reply || status < 0) {
+        free(reply);
+        return NULL;
+    }
+    reply[length] = '\0';
+    if (strlen(reply) != length) {
+        free(reply);
+        return NULL;
+    }
+    size_t slot = option_cache_next++ % OPTION_CACHE;
+    free(option_cache[slot].list);
+    snprintf(option_cache[slot].key, sizeof option_cache[slot].key, "%s", key);
+    option_cache[slot].list = reply;
+    return reply;
+}
+
+/* The description of one option in a list, or NULL. `--color=` reads as `--color`. */
+static const char *option_description(const char *list, const char *option, char *text, size_t size)
+{
+    size_t length = strcspn(option, "=[");
+    for (const char *line = list; *line;) {
+        const char *tab = strchr(line, '\t'), *end = strchr(line, '\n');
+        if (!tab || !end || tab > end) break;
+        if ((size_t)(tab - line) == length && !memcmp(line, option, length)) {
+            size_t copy = (size_t)(end - tab - 1);
+            if (!copy) return NULL;
+            if (copy >= size) copy = size - 1u;
+            memcpy(text, tab + 1, copy);
+            text[copy] = '\0';
+            return text;
+        }
+        line = end + 1;
+    }
+    return NULL;
+}
+
+/* Gives each captured candidate that is an option of the command at point its manual description. */
+static void describe_options(struct context *ctx)
+{
+    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
+    int start = ctx->point;
+    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
+    if (ctx->line[start] != '-' || !ctx->menu.total) return;
+    const char *list = command_options(ctx, start);
+    if (!list || !*list) return;
+    const char **descriptions = calloc(ctx->menu.total, sizeof *descriptions);
+    if (!descriptions) return;
+    size_t found = 0;
+    for (size_t i = 0; i < ctx->menu.total; ++i) {
+        char text[256];
+        const char *description = option_description(list, ctx->menu.values[i], text, sizeof text);
+        if (description && (descriptions[i] = strdup(description))) ++found;
+    }
+    if (!found) {
+        free(descriptions);
+        return;
+    }
+    ctx->descriptions = descriptions;
+    ctx->description_count = ctx->menu.total;
+}
+
+/* When Bash's completion offers nothing for a word starting with `-`, offers the options of the
+   command's manual page that begin with it. */
+static bool options_menu(struct context *ctx)
+{
+    const char *breaks = rl_completer_word_break_characters ? rl_completer_word_break_characters : " \t\n";
+    int start = ctx->point, end = ctx->point;
+    while (start > 0 && !strchr(breaks, ctx->line[start - 1])) --start;
+    while (ctx->line[end] && !strchr(breaks, ctx->line[end])) ++end;
+    if (ctx->line[start] != '-') return false;
+    const char *list = command_options(ctx, start);
+    if (!list || !*list) return false;
+    size_t typed = (size_t)(ctx->point - start), count = 0, capacity = 64;
+    char **values = calloc(capacity + 1u, sizeof *values);
+    for (const char *line = list; values && *line;) {
+        const char *tab = strchr(line, '\t'), *stop = strchr(line, '\n');
+        if (!tab || !stop || tab > stop) break;
+        size_t length = (size_t)(tab - line);
+        if (length >= typed && !strncmp(line, ctx->line + start, typed) && count < BINIT_MENU_LIMIT) {
+            if (count == capacity) {
+                char **grown = realloc(values, (capacity * 2u + 1u) * sizeof *values);
+                if (!grown) break;
+                values = grown;
+                capacity *= 2u;
+            }
+            values[count] = strndup(line, length);
+            if (values[count]) values[++count] = NULL;
+        }
+        line = stop + 1;
+    }
+    if (!values || !count) {
+        if (values) strvec_dispose(values);
+        return false;
+    }
+    ctx->option_values = values;
+    if (count == 1) {
+        rl_begin_undo_group();
+        rl_delete_text(start, end);
+        rl_point = start;
+        rl_insert_text(values[0]);
+        rl_insert_text(" ");
+        rl_end_undo_group();
+        return true;
+    }
+    if (binit_menu_init(&ctx->menu, (const char *const *)values, count) != 0) return false;
+    ctx->captured = true;
+    snprintf(ctx->word, sizeof ctx->word, "%.*s", (int)(typed < sizeof ctx->word - 1u ? typed : sizeof ctx->word - 1u),
+             ctx->line + start);
+    ctx->descriptions = calloc(count, sizeof *ctx->descriptions);
+    if (ctx->descriptions) ctx->description_count = count;
+    for (size_t i = 0; ctx->descriptions && i < count; ++i) {
+        char text[256];
+        const char *description = option_description(list, values[i], text, sizeof text);
+        ctx->descriptions[i] = description ? strdup(description) : NULL;
+    }
+    int selected = enabled ? picker(ctx) : 0;
+    rl_point = ctx->point;
+    if (selected > 0) {
+        rl_begin_undo_group();
+        rl_delete_text(start, end);
+        rl_point = start;
+        rl_insert_text(values[selected - 1]);
+        rl_insert_text(" ");
+        rl_end_undo_group();
+    }
+    return true;
+}
+
 static int native_complete(int count, int key)
 {
 restart:;
@@ -2632,6 +2905,23 @@ restart:;
     if (!ctx->captured && !ctx->oversized && strcmp(ctx->line, rl_line_buffer) == 0) {
         rl_do_undo();
         retried = true;
+        rl_variable_bind("bell-style", ctx->bell_style);
+        rl_completion_display_matches_hook = ctx->display;
+        if (options_menu(ctx)) {
+            rl_completion_query_items = ctx->query_items;
+            rl_variable_bind("show-all-if-ambiguous", ctx->show_all ? "on" : "off");
+            rl_variable_bind("menu-complete-display-prefix", ctx->prefix_first ? "on" : "off");
+            bool resume = ctx->bare_escape && !ctx->resized;
+            replay_input(ctx, NULL, 0);
+            run_unwind_frame("binit-completion");
+            if (resume) {
+                rl_redisplay();
+                if (resume_after_escape()) {count = 1; key = '\t'; goto restart;}
+            }
+            return 0;
+        }
+        rl_completion_display_matches_hook = capture;
+        rl_variable_bind("bell-style", "none");
         retry_by_substring(ctx, key);
         if (!ctx->captured && !ctx->oversized && strcmp(ctx->line, rl_line_buffer) == 0) {
             rl_variable_bind("bell-style", ctx->bell_style);
@@ -2657,6 +2947,7 @@ restart:;
         rl_replace_line(ctx->line, 0);
         rl_point = ctx->point;
         rl_mark = ctx->mark;
+        if (!ctx->typed_line) describe_options(ctx);
         int selected = enabled ? picker(ctx) : 0;
         rl_point = ctx->point;
         rl_mark = ctx->mark;

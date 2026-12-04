@@ -47,6 +47,17 @@ would expand it to, following `nocaseglob`, `dotglob`, `extglob` and
 `globstar`. A pattern that matches nothing is tried again with `*` after it,
 as Bash's `glob-complete-word` does. Enter puts the chosen file in place of
 the pattern and `*` puts every match, each quoted as one word.
+
+When the word starts with `-`, each candidate that the command's manual page
+lists as an option shows its description beside it. For `git commit --a` the
+module reads `git-commit(1)` first, then `git(1)`; it skips precommands such as
+`sudo` and reads an alias through to its command. When the command's own
+completion offers nothing, the options from the manual page that begin with
+the word become the candidates. A separate process renders the page with
+`man -P cat` under the same sandbox as path lookups and returns at most
+64 KiB of `option<TAB>description` lines within one second; most pages take
+under 150 ms. The first Tab for a command waits for that reply, and a key
+press ends the wait early. Each shell keeps the last 32 lists.
 Resizing closes the menu while preserving input. Terminal control characters
 in candidates are escaped for display; insertion retains the original value.
 Readline handles pasted text after the menu closes.

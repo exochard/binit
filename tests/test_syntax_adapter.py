@@ -19,14 +19,16 @@ class GrammarAcquisitionTests(unittest.TestCase):
             root = Path(directory)
             manifest = root / 'manifest.json'
             content = b'grammar source'
+            digest = hashlib.sha256(content).hexdigest()
+            # The prepared files are the patched grammar and the parser generated from it.
             manifest.write_text(json.dumps({'repository': 'example/repo', 'commit': 'a' * 40,
-                                            'files': {'src/parser.c': hashlib.sha256(content).hexdigest()}}))
+                                            'files': {'src/parser.c': digest},
+                                            'prepared': {'grammar.js': digest, 'src/parser.c': digest}}))
             destination = root / 'source'
             (destination / 'src').mkdir(parents=True)
             (destination / 'src/parser.c').write_bytes(content)
             (destination / 'grammar.js').write_bytes(content)
-            digest = hashlib.sha256(content).hexdigest()
-            with patch.object(fetch_syntax, 'MANIFEST', manifest), patch.object(fetch_syntax, 'GRAMMAR_FILES', {}), patch.object(fetch_syntax, 'PATCHED_GRAMMAR_SHA256', digest), patch.object(fetch_syntax, 'PATCHED_PARSER_SHA256', digest):
+            with patch.object(fetch_syntax, 'MANIFEST', manifest), patch.object(fetch_syntax, 'GRAMMAR_FILES', {}):
                 fetch_syntax.verify(destination)
                 (destination / 'src/parser.c').write_bytes(b'tampered')
                 with self.assertRaisesRegex(ValueError, 'checksum'):

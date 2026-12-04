@@ -34,8 +34,8 @@ struct precommand {
 
 static const struct precommand precommands[] = {
     {"builtin", "", 0, false}, {"chronic", "", 0, false}, {"command", "", 0, false},
-    {"doas", "Cu", 0, false}, {"eatmydata", "", 0, false}, {"env", "CPSu", 0, true},
-    {"exec", "a", 0, false}, {"flock", "Ew", 1, false}, {"ionice", "cnp", 0, false},
+    {"doas", "uC", 0, false}, {"eatmydata", "", 0, false}, {"env", "CPSu", 0, true},
+    {"exec", "a", 0, false}, {"flock", "wE", 1, false}, {"ionice", "cnp", 0, false},
     {"nice", "n", 0, false}, {"nohup", "", 0, false}, {"pkexec", "u", 0, false},
     {"setsid", "", 0, false}, {"stdbuf", "eio", 0, false}, {"sudo", "CDghprRtTuU", 0, true},
     {"taskset", "", 1, false}, {"time", "", 0, false}, {"timeout", "ks", 1, false},

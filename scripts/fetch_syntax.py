@@ -11,14 +11,10 @@ import urllib.request
 
 MANIFEST = Path(__file__).resolve().parent.parent / 'native/syntax-probe/tree-source.json'
 LIMIT = 16 * 1024 * 1024
-RUNTIME_COMMIT = '208c6cac1453315e979f05ab34b6d4f7cd0340be'
-RUNTIME_SHA256 = '13d2d68e6fb28cf9124fd9fbc672356882c9568aad114246cd3a6fbad589d9ed'
-GRAMMAR_FILES = {
-    'grammar.js': '3c125330d995968a7e3a4fc71617aa73472449f5a6c254f39da2d8860a47bf65',
-    'tree-sitter.json': 'd58a0b1c3a697323c10303a4f7a81782d5bdcfc74c3ed78e2bab4575f531ea3b',
-}
-PATCHED_GRAMMAR_SHA256 = 'e82404d1aff3d494f0a6de63de82d5255abf6ca7e2a24998c2a81f86aef20d9e'
-PATCHED_PARSER_SHA256 = 'a015fb30e94e15431d667e829a846417abcd1e4a48b08bf0f6ab1a9cf12cec6b'
+PINS = json.loads(MANIFEST.read_text())
+RUNTIME_COMMIT = PINS['runtime']['commit']
+RUNTIME_SHA256 = PINS['runtime']['archive_sha256']
+GRAMMAR_FILES = PINS['upstream']
 
 
 def fetch(destination):
@@ -59,8 +55,7 @@ def fetch(destination):
 
 def verify(destination):
     manifest = json.loads(MANIFEST.read_text())
-    files = {**manifest['files'], **GRAMMAR_FILES, 'grammar.js': PATCHED_GRAMMAR_SHA256,
-             'src/parser.c': PATCHED_PARSER_SHA256}
+    files = {**manifest['files'], **GRAMMAR_FILES, **manifest['prepared']}
     for name, expected in files.items():
         path = destination / name
         if path.is_symlink() or not path.is_file() or path.stat().st_size > LIMIT:

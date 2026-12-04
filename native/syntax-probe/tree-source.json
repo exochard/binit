@@ -8,5 +8,17 @@
     "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
     "src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
     "LICENSE": "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559"
+  },
+  "upstream": {
+    "grammar.js": "3c125330d995968a7e3a4fc71617aa73472449f5a6c254f39da2d8860a47bf65",
+    "tree-sitter.json": "d58a0b1c3a697323c10303a4f7a81782d5bdcfc74c3ed78e2bab4575f531ea3b"
+  },
+  "prepared": {
+    "grammar.js": "e82404d1aff3d494f0a6de63de82d5255abf6ca7e2a24998c2a81f86aef20d9e",
+    "src/parser.c": "a015fb30e94e15431d667e829a846417abcd1e4a48b08bf0f6ab1a9cf12cec6b"
+  },
+  "runtime": {
+    "commit": "208c6cac1453315e979f05ab34b6d4f7cd0340be",
+    "archive_sha256": "13d2d68e6fb28cf9124fd9fbc672356882c9568aad114246cd3a6fbad589d9ed"
   }
 }

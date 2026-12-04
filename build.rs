@@ -17,7 +17,6 @@ fn main() {
         "native/layout.h",
         "native/highlight.c",
         "native/highlight.h",
-        "scripts/fetch_syntax.py",
         "native/syntax-probe/tree-source.json",
     ] {
         println!("cargo:rerun-if-changed={file}");
@@ -122,20 +121,76 @@ fn module_command(headers: &std::path::Path, readline: &std::path::Path) -> Comm
     command
 }
 
+/// Checks the prepared grammar and tree-sitter runtime against the pins in the grammar manifest
+/// before either is compiled into the module.
+fn verify_syntax(source: &std::path::Path, runtime: &std::path::Path) {
+    use sha2::{Digest, Sha256};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let read_json = |path: &std::path::Path| -> serde_json::Value {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("cannot parse {}: {error}", path.display()))
+    };
+    let digest = |path: &std::path::Path| -> String {
+        let metadata = std::fs::symlink_metadata(path)
+            .unwrap_or_else(|_| panic!("missing pinned syntax file: {}", path.display()));
+        assert!(
+            metadata.is_file() && metadata.len() <= LIMIT,
+            "pinned syntax file is not a regular file within its size limit: {}",
+            path.display()
+        );
+        let bytes = std::fs::read(path).expect("read pinned syntax file");
+        Sha256::digest(&bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let manifest = read_json(std::path::Path::new("native/syntax-probe/tree-source.json"));
+    let mut files = std::collections::BTreeMap::new();
+    for section in ["files", "upstream", "prepared"] {
+        for (name, hash) in manifest[section]
+            .as_object()
+            .expect("grammar manifest section")
+        {
+            files.insert(
+                name.clone(),
+                hash.as_str().expect("grammar hash").to_owned(),
+            );
+        }
+    }
+    for (name, expected) in &files {
+        assert_eq!(
+            &digest(&source.join(name)),
+            expected,
+            "grammar checksum mismatch: {name}"
+        );
+    }
+    let receipt = read_json(&runtime.join("runtime.json"));
+    assert_eq!(
+        receipt["archive_sha256"], manifest["runtime"]["archive_sha256"],
+        "runtime archive receipt mismatch"
+    );
+    for (key, file) in [
+        ("archive_sha256", "source.tar.gz"),
+        ("library_sha256", "lib/libtree-sitter.a"),
+        ("header_sha256", "source/lib/include/tree_sitter/api.h"),
+    ] {
+        assert_eq!(
+            receipt[key].as_str(),
+            Some(digest(&runtime.join(file)).as_str()),
+            "runtime verification failed: {key}"
+        );
+    }
+}
+
 fn syntax_inputs(out: &std::path::Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
     let source = PathBuf::from(env::var_os("BINIT_SYNTAX_SOURCE")?);
     let runtime = PathBuf::from(
         env::var_os("BINIT_SYNTAX_RUNTIME")
             .expect("set BINIT_SYNTAX_RUNTIME to the prepared pinned runtime"),
     );
-    let status = Command::new("python3")
-        .args(["scripts/fetch_syntax.py", "--verify"])
-        .arg(&source)
-        .arg("--runtime-prefix")
-        .arg(&runtime)
-        .status()
-        .expect("python3 is required to verify syntax source");
-    assert!(status.success(), "pinned syntax source verification failed");
+    verify_syntax(&source, &runtime);
     for file in [
         "src/parser.c",
         "src/scanner.c",

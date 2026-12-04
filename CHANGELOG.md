@@ -6,6 +6,9 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Added
 
+- Added abbreviations: entries of a `BINIT_ABBREVIATIONS` associative array
+  expand in command position when Space or Enter follows them, so history
+  keeps the full command.
 - Options in the completion menu show their description from the command's
   manual page. A command with no completion of its own, such as `jq --s`,
   offers the options its manual page lists.

@@ -148,6 +148,9 @@ static rl_voidfunc_t *history_previous_deprep, *history_base_deprep;
 static char history_line[4097];
 static struct binding history_tabs[2], history_searches[2], word_keys[2];
 static bool keys_enabled;
+/* Space and Enter in emacs-standard, vi-insert and vi-command while abbreviations are on. */
+static struct binding abbreviation_keys[3][3];
+static bool abbreviations_enabled;
 /* Whether `?` has shown the panel keys; remembered for the shell session. */
 static bool keys_shown;
 static size_t history_matches;
@@ -225,6 +228,16 @@ static void remove_poll_hook(void);
 static void path_suggestion_reset(void);
 static void detach_poll_hook(void);
 
+/* The expansion of an abbreviation in the BINIT_ABBREVIATIONS associative array, or NULL. */
+static const char *abbreviation_value(const char *name)
+{
+    if (!abbreviations_enabled || !*name) return NULL;
+    SHELL_VAR *table = find_variable("BINIT_ABBREVIATIONS");
+    if (!table || !assoc_p(table) || invisible_p(table)) return NULL;
+    const char *value = assoc_reference(assoc_cell(table), (char *)name);
+    return value && *value ? value : NULL;
+}
+
 #ifdef BINIT_HIGHLIGHT
 extern int expand_aliases;
 extern int find_reserved_word(char *);
@@ -293,7 +306,8 @@ static const char *highlight_alias_value(const char *word, size_t length)
     memcpy(name, word, length);
     name[length] = '\0';
     const alias_t *alias = find_alias(name);
-    return alias ? alias->value : NULL;
+    // An abbreviation is read like an alias: its expansion is what the line will run.
+    return alias ? alias->value : abbreviation_value(name);
 }
 #endif
 
@@ -551,7 +565,7 @@ static bool highlight_literal(struct binit_highlight_token scope, char *name, bo
 static uint8_t highlight_command(char *name, bool quoted)
 {
     if (!quoted && find_reserved_word(name) >= 0) return HL_KEYWORD;
-    if (!quoted && expand_aliases && find_alias(name)) return HL_ALIAS;
+    if (!quoted && ((expand_aliases && find_alias(name)) || abbreviation_value(name))) return HL_ALIAS;
     if (find_function(name)) return HL_FUNCTION;
     struct builtin *previous_builtin = current_builtin;
     sh_builtin_func_t *builtin = find_shell_builtin(name);
@@ -605,7 +619,7 @@ static void highlight_live(uint8_t *colors, const struct binit_highlight_tokens 
         char kind = highlight_kind(scope.role);
         uint8_t color = command ? highlight_command(name, quoted) : HL_PLAIN;
         if (color != HL_COMMAND && command) {
-            if (i == 0 && color == HL_ALIAS && alias_reshapes(find_alias(name))) {
+            if (i == 0 && color == HL_ALIAS && find_alias(name) && alias_reshapes(find_alias(name))) {
                 memset(colors, HL_PLAIN, (size_t)rl_end);
                 request->size = 0;
             }
@@ -2358,6 +2372,83 @@ static void disable_keys(void)
     keys_enabled = false;
 }
 
+/* Replaces the command name that ends at `end` with its abbreviation, as fish does: `gco` becomes
+   `git checkout`. Only an unquoted word in command position expands, and one undo restores it. */
+static bool expand_abbreviation(int end)
+{
+    const char *line = rl_line_buffer;
+    if (!line || end < 1 || end > rl_end) return false;
+    int begin = end;
+    while (begin > 0 && !strchr(" \t\n;|&()<>'\"`$\\{}=", line[begin - 1])) --begin;
+    if (begin == end || end - begin > 64) return false;
+    int before = begin;
+    while (before > 0 && (line[before - 1] == ' ' || line[before - 1] == '\t')) --before;
+    if (before > 0 && !strchr(";|&(\n", line[before - 1])) return false;
+    bool single = false, twin = false;
+    for (int i = 0; i < begin; ++i) {
+        if (line[i] == '\\' && !single) ++i;
+        else if (line[i] == '\'' && !twin) single = !single;
+        else if (line[i] == '"' && !single) twin = !twin;
+    }
+    if (single || twin) return false;
+    char word[65];
+    memcpy(word, line + begin, (size_t)(end - begin));
+    word[end - begin] = '\0';
+    const char *value = abbreviation_value(word);
+    if (!value) return false;
+    rl_begin_undo_group();
+    rl_delete_text(begin, end);
+    rl_point = begin;
+    rl_insert_text(value);
+    rl_end_undo_group();
+    return true;
+}
+
+/* Space expands the word it ends; a numeric argument inserts spaces as usual. */
+static int abbreviation_space(int count, int key)
+{
+    if (count == 1 && !rl_explicit_arg && (!rl_line_buffer[rl_point] || strchr(" \t;|&)", rl_line_buffer[rl_point])))
+        expand_abbreviation(rl_point);
+    return rl_insert(count, key);
+}
+
+/* Enter expands the last word when it is a command name, so `gst` runs and is saved as `git status`. */
+static int abbreviation_accept(int count, int key)
+{
+    if (expand_abbreviation(rl_end)) rl_redisplay();
+    return rl_newline(count, key);
+}
+
+static int enable_abbreviations(void)
+{
+    if (abbreviations_enabled) return EXECUTION_SUCCESS;
+    const char *term = get_string_value("TERM");
+    if ((rl_readline_state & RL_STATE_INITIALIZED) == 0 || !term || strcmp(term, "dumb") == 0) return EXECUTION_FAILURE;
+    static const char *const names[] = {"emacs-standard", "vi-insert", "vi-command"};
+    static const int keys[] = {' ', '\r', '\n'};
+    for (size_t i = 0; i < 3; ++i) {
+        Keymap map = rl_get_keymap_by_name(names[i]);
+        for (size_t j = 0; map && j < 3; ++j) {
+            // vi-command keeps Space as a motion; a key bound to anything else stays as it is.
+            rl_command_func_t *original = keys[j] == ' ' ? rl_insert : rl_newline;
+            if ((i == 2 && keys[j] == ' ') || map[keys[j]].type != ISFUNC || map[keys[j]].function != original) continue;
+            history_bind(&abbreviation_keys[i][j], map, keys[j], original,
+                         keys[j] == ' ' ? abbreviation_space : abbreviation_accept);
+        }
+    }
+    abbreviations_enabled = true;
+    return EXECUTION_SUCCESS;
+}
+
+static void disable_abbreviations(void)
+{
+    static const int keys[] = {' ', '\r', '\n'};
+    for (size_t i = 0; i < 3; ++i)
+        for (size_t j = 0; j < 3; ++j)
+            history_unbind(&abbreviation_keys[i][j], keys[j], keys[j] == ' ' ? abbreviation_space : abbreviation_accept);
+    abbreviations_enabled = false;
+}
+
 static void capture(char **matches, int count, int width)
 {
     (void)width;
@@ -3678,6 +3769,8 @@ EXPORT int binit_complete_builtin(WORD_LIST *arguments)
 #else
             printf("%-14s%s\n", "highlighting", "not built");
 #endif
+            // Shown once declared, as most shells have no abbreviation table.
+            if (abbreviations_enabled) printf("%-14s%s\n", "abbreviations", "on");
             Keymap map = rl_get_keymap_by_name(rl_editing_mode == 1 ? "emacs-standard" : "vi-insert");
             if (map) {
                 // One key per row under the value column, so narrow terminals never split a key.
@@ -3723,6 +3816,16 @@ EXPORT int binit_complete_builtin(WORD_LIST *arguments)
                 return result;
             }
             if (strcmp(setting->word->word, "off") == 0) {disable_history(); return EXECUTION_SUCCESS;}
+            return EX_USAGE;
+        }
+        if (strcmp(feature->word->word, "abbreviations") == 0) {
+            if (strcmp(setting->word->word, "on") == 0) return enable_abbreviations();
+            // auto turns them on only for a shell that declared the BINIT_ABBREVIATIONS table.
+            if (strcmp(setting->word->word, "auto") == 0) {
+                SHELL_VAR *table = find_variable("BINIT_ABBREVIATIONS");
+                return table && assoc_p(table) ? enable_abbreviations() : EXECUTION_SUCCESS;
+            }
+            if (strcmp(setting->word->word, "off") == 0) {disable_abbreviations(); return EXECUTION_SUCCESS;}
             return EX_USAGE;
         }
         if (strcmp(feature->word->word, "keys") == 0) {

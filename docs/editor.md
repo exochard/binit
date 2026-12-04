@@ -22,6 +22,27 @@ that ran. Opening a completion or history picker also hides the suggestion;
 the picker displays the actual input line. `binit editor` reports the enabled
 features and native availability.
 
+## Abbreviations
+
+An abbreviation is a command name that expands as you type, as in fish.
+Declare them in the startup file:
+
+```bash
+declare -A BINIT_ABBREVIATIONS=([gco]='git checkout' [gst]='git status --short')
+```
+
+At the first prompt Binit takes Space and Enter in Emacs mode and vi insert
+mode, and Enter in vi command mode, while each still has its standard
+binding. `gco` followed by Space becomes `git checkout `, and `gst` followed
+by Enter runs and saves `git status --short`. Only a whole unquoted word in
+command position expands: at the start of the line or after `;`, `|`, `&` or
+`(`. Quote it or prefix a backslash, as in `\gco`, to keep the word as typed.
+One undo restores it. Until it expands, the word has the alias color and the
+words after it are colored as arguments of its expansion. Entries added later
+take effect at once; `binit_complete editor abbreviations on` enables the
+keys in a shell that declared the table after startup, and `off` restores
+them.
+
 ## Editing keys
 
 Readline already gives Home, End, Delete, Ctrl-Delete, Ctrl-Left and

@@ -1123,6 +1123,8 @@ __binit_first_prompt_work() {
     local __binit_first_id __binit_first_changed=$((__binit_lines_total - __binit_lines_matched)) __binit_first_missing=0
     # Expand segment data through a variable, never as executable prompt source.
     if shopt -q promptvars; then PS1='${BINIT_PROMPT_TEXT}'"${PS1-\\s-\\v\\$ }"; fi
+    # The startup file has run by now, so an abbreviation table it declared exists.
+    builtin binit_complete editor abbreviations auto >/dev/null 2>&1 || :
     for __binit_first_id in "${__binit_line_key[@]}"; do
         if [[ ${__binit_state[$__binit_first_id]} == undeclared ]]; then
             __binit_first_missing=$((__binit_first_missing + 1))

@@ -93,6 +93,28 @@ class EditorTests(unittest.TestCase):
                     session.send(b'\x15')
                     session.pump(.05)
 
+    def test_abbreviations_expand_command_names_on_space_and_enter(self):
+        extra = ("declare -A BINIT_ABBREVIATIONS=([gco]='git checkout' [gst]='git status')\n"
+                 "git() { printf 'RAN:%s\\n' \"$*\"; }\nHISTCONTROL=\n"
+                 "binit_complete editor abbreviations auto\n")
+        for mode in ('emacs', 'vi'):
+            with self.subTest(mode=mode), Session(extra=extra, mode=mode, values=0) as session:
+                for keys, line in (('gco main', 'git checkout main'), ('echo gco x', 'echo gco x'),
+                                   ("'gco' x", "'gco' x"), ('\\gco x', '\\gco x'),
+                                   ('true | gco x', 'true | git checkout x'), ('gcox ', 'gcox ')):
+                    session.send(keys)
+                    self.assertEqual(session.capture()[1], line)
+                    session.send(b'\x15')
+                    session.pump(.05)
+                session.send(b'gst\r')
+                session.wait(lambda: 'RAN:status' in session.text)
+                session.send(b'history 2\r')
+                session.wait(lambda: re.search(r'\d+  git status', session.text))
+        with Session(extra=extra.replace('declare -A', 'declare -a'), values=0) as session:
+            session.send(b'binit_complete editor status\r')
+            session.wait(lambda: re.search(r'highlighting +', session.text))
+            self.assertNotIn('abbreviations', session.text)
+
     def test_word_keys_accept_a_suggestion_one_word_at_a_time(self):
         extra = "HISTCONTROL=\nhistory -s 'git commit --amend'\nbinit_complete editor suggestions on\n"
         for mode, keys in (('emacs', (b'\x1bf', b'\x1b[1;5C')), ('vi', (b'\x1b[1;5C', b'\x1b[1;3C'))):

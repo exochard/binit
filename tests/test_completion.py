@@ -354,7 +354,11 @@ class CompletionTests(unittest.TestCase):
             self.assertIn("--alpha  the first letter", session.text)
             self.assertIn("--beta   the second letter", session.text)
             self.assertIn("--gamma", session.text)
-            session.send(b"\x1b")
+            # The filter searches descriptions too.
+            session.send(b"/second")
+            session.wait(lambda: "1/1" in session.text)
+            self.assertNotIn("--alpha", session.text)
+            session.send(b"\x1b\x1b")
             session.wait(lambda: not session.panel)
             self.assertEqual(session.capture()[1], "described_cmd --")
             session.send(b"\x15")
@@ -369,6 +373,45 @@ class CompletionTests(unittest.TestCase):
             session.send(b"\x15plain_cmd --be\t")
             session.wait(lambda: "--beta" in session.text)
             self.assertEqual(session.capture()[1], "plain_cmd --beta ")
+
+    def test_commands_and_subcommands_show_their_manual_summary(self):
+        manager = shlex.quote(str(terminal.BINARY.resolve()))
+        extra = (f"__binit_manager={manager}\nPATH=$PWD/bin:$PATH\n"
+                 "complete -W 'start stop' svc_cmd\n")
+        with Session(extra=extra, values=0) as session:
+            tools = session.directory / "bin"
+            tools.mkdir()
+            for name in ("zzbinit-one", "zzbinit-two"):
+                (tools / name).write_text("#!/bin/sh\n")
+                (tools / name).chmod(0o700)
+            whatis = tools / "whatis"
+            whatis.write_text("#!/bin/sh\nfor name; do case $name in\n"
+                              "zzbinit-one) echo 'zzbinit-one (1)    - the first tool' ;;\n"
+                              "zzbinit-two) echo 'zzbinit-two (1)    - the second tool' ;;\n"
+                              "svc_cmd-start) echo 'svc_cmd-start (8) - begin the service' ;;\n"
+                              "esac; done; exit 16\n")
+            whatis.chmod(0o700)
+            session.open("zzbinit-")
+            self.assertRegex(session.text, r"zzbinit-one +the first tool")
+            self.assertRegex(session.text, r"zzbinit-two +the second tool")
+            session.send(b"\x1b")
+            session.wait(lambda: not session.panel)
+            session.send(b"\x15")
+            session.open("svc_cmd ")
+            self.assertIn("start  begin the service", session.text)
+            self.assertRegex(session.text, r"(?m)^  stop *$")
+
+    def test_process_ids_show_their_command_line(self):
+        extra = "sleep 20 & sleeper=$!\ncomplete -W '$sleeper $$ %1' kill\n"
+        with Session(extra=extra, values=0) as session:
+            session.open("kill ")
+            self.assertRegex(session.text, r"\d+ +sleep 20")
+            self.assertIn("%1", session.text)
+            session.send(b"/sleep")
+            session.wait(lambda: "1/1" in session.text)
+            session.send(b"\r")
+            session.wait(lambda: not session.panel)
+            self.assertRegex(session.capture()[1], r"^kill \d+ $")
 
     def test_long_path_candidates_keep_their_last_components(self):
         paths = " ".join(f"/srv/projects/client-work/archive/{name}" for name in ("alpha", "beta"))

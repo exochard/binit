@@ -520,7 +520,7 @@ pub(super) fn run_highlight_worker() -> Result<()> {
         .env_clear()
         .stdin(Stdio::from(context));
     // An option list is far longer than one byte per looked-up word.
-    let limit = if bytes.starts_with(b"O\0") {
+    let limit = if bytes.starts_with(b"O\0") || bytes.starts_with(b"W\0") {
         OPTION_LIST_LIMIT
     } else {
         PROMPT_OUTPUT_LIMIT
@@ -567,17 +567,82 @@ fn begins_a_name(target: &Path) -> bool {
         .any(|entry| entry.file_name().as_bytes().starts_with(prefix))
 }
 
+/// Whether a name can be passed to `man` or `whatis` as a page name and nothing else.
+fn manual_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name[0] != b'-'
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(byte))
+}
+
+/// The one-line summaries of the named manual pages, one `name<TAB>summary` line each, as `whatis`
+/// gives them. A name without a page is left out.
+fn manual_summaries<'a>(
+    names: impl Iterator<Item = &'a [u8]>,
+    path: &[u8],
+    home: &Path,
+) -> Vec<u8> {
+    let names: Vec<&OsStr> = names
+        .filter(|name| manual_name(name))
+        .take(1024)
+        .map(OsStr::from_bytes)
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    // whatis exits with a failure status when any name has no page, so its output decides.
+    let Ok(output) = Command::new("whatis")
+        .args(["-l", "--"])
+        .args(&names)
+        .env("PATH", OsStr::from_bytes(path))
+        .env("HOME", home)
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut listed = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (name, summary) in parse_summaries(&String::from_utf8_lossy(&output.stdout)) {
+        if listed.len() + name.len() + summary.len() + 2 > OPTION_LIST_LIMIT {
+            break;
+        }
+        if seen.insert(name) {
+            listed.extend_from_slice(name.as_bytes());
+            listed.push(b'\t');
+            listed.extend_from_slice(summary.as_bytes());
+            listed.push(b'\n');
+        }
+    }
+    listed
+}
+
+/// Reads `name (section) - summary` lines; the first section listed for a name comes first.
+fn parse_summaries(listing: &str) -> Vec<(&str, String)> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (head, summary) = line.split_once(" - ")?;
+            let name = head.split_whitespace().next()?;
+            let mut summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            summary.retain(|c| c != '\t' && !c.is_control());
+            if let Some(cut) = summary.char_indices().nth(120).map(|(at, _)| at) {
+                summary.truncate(cut);
+            }
+            (!summary.is_empty()).then_some((name, summary))
+        })
+        .collect()
+}
+
 /// The options a command's manual page lists, one `option<TAB>description` line each, read from the
 /// page as `man` renders it. The command is never run.
 fn manual_options(name: &[u8], path: &[u8], home: &Path) -> Vec<u8> {
     const PAGE_LIMIT: usize = 2 * 1024 * 1024;
-    if name.is_empty()
-        || name.len() > 128
-        || !name
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(byte))
-        || name[0] == b'-'
-    {
+    if !manual_name(name) {
         return Vec::new();
     }
     let Ok(output) = Command::new("man")
@@ -801,6 +866,10 @@ pub(super) fn resolve_highlight_paths() -> Result<()> {
         return Ok(());
     };
     let home = Path::new(OsStr::from_bytes(home));
+    if search == b"W" {
+        io::stdout().write_all(&manual_summaries(fields, path, home))?;
+        return Ok(());
+    }
     if search == b"O" {
         // Each name is a manual page to try in order, such as git-commit before git.
         for name in fields {
@@ -1025,6 +1094,24 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         assert!(!capture.complete);
+    }
+}
+
+#[cfg(test)]
+mod manual_summaries {
+    use super::parse_summaries;
+
+    #[test]
+    fn reads_the_first_summary_of_each_name() {
+        let listing = "ls (1)               - list directory contents\nls (1p)              - list directory contents, POSIX\ngit-add (1)          - Add file\tcontents  to the index\nbroken line\n";
+        let summaries = parse_summaries(listing);
+        assert_eq!(summaries[0], ("ls", "list directory contents".to_owned()));
+        assert_eq!(summaries[1].0, "ls");
+        assert_eq!(
+            summaries[2],
+            ("git-add", "Add file contents to the index".to_owned())
+        );
+        assert_eq!(summaries.len(), 3);
     }
 }
 

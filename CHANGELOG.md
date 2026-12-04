@@ -9,6 +9,10 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 - Options in the completion menu show their description from the command's
   manual page. A command with no completion of its own, such as `jq --s`,
   offers the options its manual page lists.
+- Command names and subcommands such as `git rebase` show the summary of
+  their manual page in the completion menu, and process IDs for `kill` and
+  similar commands show each process's command line. The menu filter also
+  searches these descriptions.
 - Tab on a pattern such as `*.log` lists the files it matches; `*` in that
   menu inserts all of them. A pattern without matches is retried with a
   trailing `*`.

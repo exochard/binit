@@ -114,6 +114,18 @@ bool binit_match_mask(const char *text, const char *query, enum binit_match matc
     return any;
 }
 
+static bool literal_in(const char *text, const unsigned char *query, const size_t *prefix, size_t length)
+{
+    size_t j = 0;
+    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
+        unsigned char c = fold(*p);
+        while (j > 0 && c != query[j]) j = prefix[j - 1];
+        if (c == query[j]) ++j;
+        if (j == length) return true;
+    }
+    return false;
+}
+
 static void filter(struct binit_menu *menu)
 {
     unsigned char query[BINIT_QUERY_SIZE];
@@ -129,14 +141,11 @@ static void filter(struct binit_menu *menu)
     menu->count = menu->selected = 0;
     for (size_t i = 0; i < menu->total; ++i) {
         bool literal = menu->match == BINIT_LITERAL;
-        bool matched = literal ? length == 0 : binit_query_matches(menu->values[i], menu->query, menu->match);
-        size_t j = 0;
-        for (const unsigned char *p = (const unsigned char *)menu->values[i]; literal && !matched && *p; ++p) {
-            unsigned char c = fold(*p);
-            while (j > 0 && c != query[j]) j = prefix[j - 1];
-            if (c == query[j]) ++j;
-            matched = j == length;
-        }
+        const char *note = menu->notes ? menu->notes[i] : NULL;
+        bool matched = literal ? length == 0 || literal_in(menu->values[i], query, prefix, length)
+                               : binit_query_matches(menu->values[i], menu->query, menu->match);
+        if (!matched && note)
+            matched = literal ? literal_in(note, query, prefix, length) : binit_query_matches(note, menu->query, menu->match);
         if (matched) {
             if (i + 1 == previous) menu->selected = menu->count;
             menu->visible[menu->count++] = i;

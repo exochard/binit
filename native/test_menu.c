@@ -62,6 +62,16 @@ int main(void)
     assert(binit_menu_init(&menu, values, BINIT_MENU_LIMIT + 1) == -1);
     const char *invalid[] = {NULL};
     assert(binit_menu_init(&menu, invalid, 1) == -1);
+    const char *options[] = {"--alpha", "--beta", "--gamma"};
+    const char *notes[] = {"the first letter", "the SECOND letter", NULL};
+    assert(binit_menu_init(&menu, options, 3) == 0);
+    menu.notes = notes;
+    for (const char *p = "second"; *p; ++p) assert(binit_menu_append(&menu, (unsigned char)*p));
+    assert(menu.count == 1 && binit_menu_choice(&menu) == 2);
+    binit_menu_clear(&menu);
+    for (const char *p = "gam"; *p; ++p) assert(binit_menu_append(&menu, (unsigned char)*p));
+    assert(menu.count == 1 && binit_menu_choice(&menu) == 3);
+    binit_menu_free(&menu);
 
     char output[128];
     assert(binit_text(output, sizeof output, "normal", 30) == 6);

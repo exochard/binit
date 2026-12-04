@@ -11,6 +11,8 @@ enum binit_match { BINIT_LITERAL, BINIT_WORDS, BINIT_FUZZY };
 
 struct binit_menu {
     const char *const *values;
+    /* Optional text shown beside each value, NULL or one entry per value; the filter searches it too. */
+    const char *const *notes;
     size_t total;
     size_t *visible;
     size_t count;

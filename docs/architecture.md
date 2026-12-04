@@ -60,6 +60,15 @@ the word become the candidates. A separate process renders the page with
 64 KiB of `option<TAB>description` lines within one second; most pages take
 under 150 ms. The first Tab for a command waits for that reply, and a key
 press ends the wait early. Each shell keeps the last 32 lists.
+
+Command names show the summary line of their manual page, as `whatis` gives
+it, and so do the subcommands in the first argument: after `git`, `rebase`
+shows the summary of `git-rebase(1)`. One `whatis` call in the same worker
+covers up to 1,024 names. The process IDs that `kill`, `renice`, `strace` and
+similar commands complete show the command line of each process, read from
+`/proc`. The menu filter searches these descriptions as well as the
+candidates, so `/sleep` in a `kill` menu leaves the IDs of `sleep`
+processes.
 Resizing closes the menu while preserving input. Terminal control characters
 in candidates are escaped for display; insertion retains the original value.
 Readline handles pasted text after the menu closes.

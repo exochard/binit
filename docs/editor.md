@@ -83,6 +83,11 @@ later binding of Ctrl-H to `backward-kill-word`, which looks the same as
 Binit's. `binit editor` prints a `keys` row containing `ctrl-backspace word` while Binit owns
 the key in the keymap of the current editing mode.
 
+In vi insert mode Readline inserts Ctrl-L as text. With the native module
+Binit makes it clear the screen, as it does in Emacs mode, while it still has
+that default; a binding of your own is kept, and `binit_complete editor keys
+off` restores the original. `binit editor` then lists `ctrl-l clear`.
+
 Words follow Readline's rule: letters and digits. In `fix-bug_x`,
 Ctrl-Backspace removes only `x`, and in `/usr/local/share/` it removes
 `share/`.

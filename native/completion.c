@@ -146,7 +146,7 @@ static bool history_painted, colors_painted;
 static bool history_deprep_active, history_deprep_running, history_deprep_detached;
 static rl_voidfunc_t *history_previous_deprep, *history_base_deprep;
 static char history_line[4097];
-static struct binding history_tabs[2], history_searches[2], word_keys[2];
+static struct binding history_tabs[2], history_searches[2], word_keys[2], clear_key;
 static bool keys_enabled;
 /* Space and Enter in emacs-standard, vi-insert and vi-command while abbreviations are on. */
 static struct binding abbreviation_keys[3][3];
@@ -2591,7 +2591,9 @@ static void disable_history(void)
 }
 
 /* Kitty and several other terminals send Ctrl-H for Ctrl-Backspace. Binit takes Ctrl-H while it still deletes
-   one character and the terminal's erase key is known to be another byte, so Backspace keeps its meaning. */
+   one character and the terminal's erase key is known to be another byte, so Backspace keeps its meaning.
+   Readline's vi insert mode inserts Ctrl-L as text; Binit makes it clear the screen, as in Emacs mode, while
+   it still has that default. */
 static int enable_keys(void)
 {
     if (keys_enabled) return EXECUTION_SUCCESS;
@@ -2605,6 +2607,9 @@ static int enable_keys(void)
         if (map && map['\b'].type == ISFUNC && map['\b'].function == rl_rubout)
             history_bind(&word_keys[i], map, '\b', rl_rubout, rl_backward_kill_word);
     }
+    Keymap insert = rl_get_keymap_by_name("vi-insert");
+    if (insert && insert[CTRL('L')].type == ISFUNC && insert[CTRL('L')].function == rl_insert)
+        history_bind(&clear_key, insert, CTRL('L'), rl_insert, rl_clear_screen);
     keys_enabled = true;
     return EXECUTION_SUCCESS;
 }
@@ -2612,6 +2617,7 @@ static int enable_keys(void)
 static void disable_keys(void)
 {
     for (size_t i = 0; i < 2; ++i) history_unbind(&word_keys[i], '\b', rl_backward_kill_word);
+    history_unbind(&clear_key, CTRL('L'), rl_clear_screen);
     keys_enabled = false;
 }
 
@@ -4251,6 +4257,8 @@ EXPORT int binit_complete_builtin(WORD_LIST *arguments)
                         strcat(keys, KEY_ROW "ctrl-backspace word");
                         break;
                     }
+                if (clear_key.owned && clear_key.map == map && bound_function(map, "\014") == rl_clear_screen)
+                    strcat(keys, KEY_ROW "ctrl-l clear");
                 printf("%-14s%s\n", "keys", keys);
 #undef KEY_ROW
             }

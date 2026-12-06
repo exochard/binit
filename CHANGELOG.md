@@ -6,6 +6,8 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Added
 
+- Ctrl-L clears the screen in vi insert mode too, where Readline inserts it
+  as text, while it still has that default binding.
 - Added `binit editor report`. After Ctrl-C on a line that looked wrong, it
   saves what the editor showed for that line to a private file: the line,
   cursor, prompt, colors of each word, the suggestion or why there was none,

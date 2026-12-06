@@ -323,9 +323,9 @@ patterns are configurable.
 
 | Setting | Default | Opt-in |
 | --- | --- | --- |
-| `BINIT_SUGGESTION_STRATEGIES` | `history` | Any order of `history`, `previous`, `completion` |
+| `BINIT_SUGGESTION_STRATEGIES` | `history,path` | Any order of `history`, `previous`, `path`, `directory`, `completion` |
 | `BINIT_SUGGESTION_ACCEPT` | `full` | `word`, `character` |
-| `BINIT_SUGGESTION_STYLE` | `dim` | `plain`, `bold`, `underline` |
+| `BINIT_SUGGESTION_STYLE` | `dim-italic` | `dim`, `italic`, `plain`, `bold`, `underline` |
 | `BINIT_SUGGESTION_LIMIT` | `4096` input bytes | 1–4096 |
 | `BINIT_SUGGESTION_IGNORE` | Empty | A glob such as `'git push*'` |
 | `BINIT_SUGGESTION_COMPLETION_IGNORE` | Empty | A glob such as `'git *'` |

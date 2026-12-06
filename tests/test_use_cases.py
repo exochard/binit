@@ -190,6 +190,17 @@ def menu_shows(*items):
     return check
 
 
+def append_history(*lines):
+    """Another shell appending to HISTFILE, as `history -a` does."""
+    def act(session):
+        with open(session.directory / 'shared-history', 'a') as stream:
+            stream.write(''.join(f'{line}\n' for line in lines))
+    return act
+
+
+SHARED = "HISTFILE=$PWD/shared-history\n: > \"$HISTFILE\"\n"
+
+
 def report_says(*lines, command=False):
     """The editor report, written by the last step to report.txt, holds each line."""
     def check(view):
@@ -299,6 +310,12 @@ CASES = [
          rc="BINIT_SUGGESTION_STRATEGIES=history,path\nmkdir -p Projects/demo 'two words' .hidden-dir\n",
          steps=[('cd Pro', expect_ghost('jects/')), ('\x15cd two', expect_ghost('\\ words/')),
                 ('\x15cd .hid', expect_ghost('den-dir/')), ('\x15cd hi', no_ghost)]),
+    Case('SG16 a command another shell saved to HISTFILE is suggested at the next prompt', rc=SHARED,
+         steps=[('echo zz', no_ghost), ('\x03', None), (append_history('#1764000000', 'echo zzz-from-elsewhere'), None),
+                ('echo zz', expect_ghost('z-from-elsewhere'))]),
+    Case('SG16b with history -a the newest command of any shell wins', rc=SHARED + "PROMPT_COMMAND+=('history -a')\n",
+         steps=[('echo order-own\r', None), (append_history('echo order-other'), None), ('\r', None),
+                ('echo order-', expect_ghost('other'))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),
@@ -326,7 +343,11 @@ KEY = re.compile(r'\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|.', re.S)
 
 
 def type_keys(session, keys, delay):
-    """Sends keys one at a time; a terminal sends each key's escape sequence in one write."""
+    """Sends keys one at a time; a terminal sends each key's escape sequence in one write. A function in
+    place of keys acts outside the shell, as another program would."""
+    if callable(keys):
+        keys(session)
+        return
     if delay is None:
         session.send(keys)
         return

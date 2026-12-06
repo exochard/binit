@@ -103,8 +103,21 @@ command line as typed text. Ctrl-G closes either panel without waiting.
 
 Suggestions search the current shell's whole Readline history, newest entry
 first. An entry is skipped when the rest of it holds terminal control
-characters or runs over 1,024 bytes; an older match still shows. The
-overlays follow Readline's own line wrapping. On a wrapped line, highlighting
+characters or runs over 1,024 bytes; an older match still shows.
+
+Bash keeps each shell's history in memory, so on its own a command run in
+another terminal is not suggested until a new shell starts. Suggestions also
+read the lines other shells append to `HISTFILE`, once per prompt and only
+the new part of the file. The `history` strategy looks first at this
+session's commands not yet written to the file, then at what all shells
+appended since this one started, newest first, then at the history Bash
+loaded at startup. With `history -a` in `PROMPT_COMMAND`, the usual way to
+save each command at once, that is the order all your shells ran them in.
+Up, Ctrl-R and the `previous` and `directory` strategies keep using this
+shell's own list. The lines kept from the file stop at 100,000, dropping the
+oldest half when full.
+
+The overlays follow Readline's own line wrapping. On a wrapped line, highlighting
 covers every row and the colors are rewritten as one run, so the terminal keeps
 the line joined for selection. A suggestion that does not fit before the right
 margin is cut with an ellipsis; accepting it still inserts all of it.

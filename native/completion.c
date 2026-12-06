@@ -389,7 +389,8 @@ static void history_scan_record(HIST_ENTRY **entries, int start, uint64_t last_l
     prefix_scan.last_line = last_line;
 }
 
-static const char *history_prefix(bool previous, bool directory)
+/* Searches this shell's history from the newest entry down to `lowest`. */
+static const char *memory_prefix(bool previous, bool directory, int lowest)
 {
     HIST_ENTRY **entries = history_list();
     if (!entries) return NULL;
@@ -399,7 +400,7 @@ static const char *history_prefix(bool previous, bool directory)
     uint64_t last_line = history_line_hash(entries);
     int start = history_scan_start(entries, last_line);
     history_scan_record(entries, start, last_line);
-    for (int i = prefix_scan.newest == -2 ? start : prefix_scan.newest; i >= 0; --i) {
+    for (int i = prefix_scan.newest == -2 ? start : prefix_scan.newest; i >= lowest; --i) {
         const char *line = entries[i]->line;
         if (!line || strncmp(line, rl_line_buffer, (size_t)rl_end) != 0 || !line[rl_end]) continue;
         if (directory) {
@@ -417,6 +418,124 @@ static const char *history_prefix(bool previous, bool directory)
             strcmp(entries[i - 1]->line, last) == 0) return suffix;
     }
     return fallback;
+}
+
+/* Bash counts the commands of this session not yet written to HISTFILE; `history -a` resets it. */
+extern int history_lines_this_session;
+
+/* Lines appended to HISTFILE after this shell started, oldest first. Bash keeps each shell's history in
+   memory, so without them a command run in another open shell is not suggested until a new shell starts.
+   With `history -a` at each prompt they also hold this shell's own commands, in the order all shells ran
+   them. Read once per line, from where the last read stopped. */
+static struct {
+    char **lines;
+    size_t count, capacity;
+    off_t offset;
+    dev_t device;
+    ino_t inode;
+    bool started, due;
+    char path[4096];
+} shared_history = {.due = true};
+
+enum { SHARED_HISTORY_LIMIT = 100000, SHARED_READ_LIMIT = 1 << 20 };
+
+static void shared_history_add(const char *line, size_t length)
+{
+    if (!length || (line[0] == '#' && length > 1 && strspn(line + 1, "0123456789") == length - 1)) return;
+    if (shared_history.count == SHARED_HISTORY_LIMIT) {
+        // Past the limit the oldest half goes, as Bash trims its own list to HISTSIZE.
+        size_t drop = SHARED_HISTORY_LIMIT / 2;
+        for (size_t i = 0; i < drop; ++i) free(shared_history.lines[i]);
+        memmove(shared_history.lines, shared_history.lines + drop, (shared_history.count - drop) * sizeof *shared_history.lines);
+        shared_history.count -= drop;
+    }
+    if (shared_history.count == shared_history.capacity) {
+        size_t capacity = shared_history.capacity ? shared_history.capacity * 2 : 256;
+        char **lines = realloc(shared_history.lines, capacity * sizeof *lines);
+        if (!lines) return;
+        shared_history.lines = lines;
+        shared_history.capacity = capacity;
+    }
+    char *copy = malloc(length + 1);
+    if (!copy) return;
+    memcpy(copy, line, length);
+    copy[length] = '\0';
+    shared_history.lines[shared_history.count++] = copy;
+}
+
+static void shared_history_refresh(void)
+{
+    if (!shared_history.due) return;
+    shared_history.due = false;
+    const char *path = get_string_value("HISTFILE");
+    struct stat info;
+    if (!path || !*path || strlen(path) >= sizeof shared_history.path || stat(path, &info) != 0 || !S_ISREG(info.st_mode))
+        return;
+    bool same = shared_history.started && strcmp(path, shared_history.path) == 0 &&
+                info.st_dev == shared_history.device && info.st_ino == shared_history.inode;
+    if (!same || info.st_size < shared_history.offset) {
+        // Bash read the file at startup; a file rewritten since then is new from its current end on.
+        memcpy(shared_history.path, path, strlen(path) + 1);
+        shared_history.device = info.st_dev;
+        shared_history.inode = info.st_ino;
+        shared_history.offset = info.st_size;
+        shared_history.started = true;
+        return;
+    }
+    if (info.st_size == shared_history.offset) return;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    off_t from = shared_history.offset;
+    if (info.st_size - from > SHARED_READ_LIMIT) from = info.st_size - SHARED_READ_LIMIT;
+    size_t size = (size_t)(info.st_size - from);
+    char *text = malloc(size);
+    ssize_t got = text ? pread(fd, text, size, from) : -1;
+    close(fd);
+    if (got > 0) {
+        size_t start = 0, end = (size_t)got;
+        // A read that skipped ahead starts mid-line: the partial line is dropped.
+        if (from != shared_history.offset) {
+            const char *newline = memchr(text, '\n', end);
+            start = newline ? (size_t)(newline - text) + 1 : end;
+        }
+        size_t consumed = start;
+        for (size_t i = start; i < end; ++i) {
+            if (text[i] != '\n') continue;
+            shared_history_add(text + consumed, i - consumed);
+            consumed = i + 1;
+        }
+        // A line still being written stays for the next read.
+        shared_history.offset = from + (off_t)consumed;
+    }
+    free(text);
+}
+
+static const char *shared_prefix(void)
+{
+    shared_history_refresh();
+    for (size_t i = shared_history.count; i-- > 0;) {
+        const char *line = shared_history.lines[i];
+        if (strncmp(line, rl_line_buffer, (size_t)rl_end) != 0 || !line[rl_end]) continue;
+        const char *suffix = line + rl_end;
+        size_t size = strnlen(suffix, 1025);
+        if (size > 1024 || binit_cells(suffix, size) < 0) continue;
+        if (suggestion_ignore[0] && fnmatch(suggestion_ignore, line, 0) == 0) continue;
+        return suffix;
+    }
+    return NULL;
+}
+
+/* The newest match: this session's commands not yet in HISTFILE, then what all shells appended to it since
+   this one started, then the history Bash loaded at startup. The previous and directory strategies need
+   Bash's own entries, which carry their order and context. */
+static const char *history_prefix(bool previous, bool directory)
+{
+    if (previous || directory) return memory_prefix(previous, directory, 0);
+    int unsaved = history_lines_this_session > 0 ? history_lines_this_session : 0;
+    int lowest = unsaved < history_length ? history_length - unsaved : 0;
+    const char *suffix = lowest < history_length ? memory_prefix(false, false, lowest) : NULL;
+    if (!suffix) suffix = shared_prefix();
+    return suffix ? suffix : memory_prefix(false, false, 0);
 }
 
 static const char *history_suggestion(void)
@@ -2487,6 +2606,7 @@ static void history_deprep(void)
     }
     history_deprep_running = true;
     local_unmatched[0] = '\0';
+    shared_history.due = true;
     if (rl_outstream) {
         take_line_snapshot(RL_ISSTATE(RL_STATE_SIGHANDLER) != 0);
         if (RL_ISSTATE(RL_STATE_SIGHANDLER)) {

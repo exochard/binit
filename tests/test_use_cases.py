@@ -97,6 +97,7 @@ class Case:
     highlight: bool = False
     suggestions: bool = True
     framework: bool = False
+    rows: int = 24
 
 
 def dense_rc():
@@ -153,6 +154,24 @@ def after(seconds, check):
         view.session.pump(seconds)
         check(type(view)(view.session))
     return delayed
+
+
+def line_is(text):
+    """Readline's line buffer is `text` exactly, trailing spaces included."""
+    def check(view):
+        typed = view.session.capture()[1]
+        if typed != text:
+            raise AssertionError(f'line {typed!r}, expected {text!r}\nscreen:\n{view.session.text}')
+    return check
+
+
+def menu_shows(*items):
+    def check(view):
+        screen = view.session.text
+        missing = [item for item in items if item not in screen]
+        if missing or '▸' not in screen:
+            raise AssertionError(f'menu without {missing}:\n{screen}')
+    return check
 
 
 def report_says(*lines, command=False):
@@ -230,6 +249,16 @@ CASES = [
     Case('IN8 a background job that ends while typing leaves the line and ghost text intact',
          rc=history_file(['git status']),
          steps=[('sleep 0.4 &\r', None), ('git st', expect_ghost('atus')), ('', after(1.0, expect_ghost('atus')))]),
+    Case('CP4 Esc closes the menu at the bottom of a small screen and restores the line', rows=12,
+         rc="touch alpha-1.txt alpha-2.txt beta.txt 'my file.txt'\nseq 40\n",
+         steps=[('cat alp', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt')), ('\x1b', line_is('cat alp')),
+                ('x', line_is('cat alpx'))]),
+    Case('CP4b Tab moves through the menu and Enter inserts the selected name', rc="touch alpha-1.txt alpha-2.txt beta.txt 'my file.txt'\n",
+         steps=[('cat alp', None), ('\t', menu_shows('alpha-2.txt')), ('\t', None), ('\r', line_is('cat alpha-2.txt '))]),
+    Case('CP1 a name with a space is inserted escaped', rc="touch alpha-1.txt alpha-2.txt beta.txt 'my file.txt'\n",
+         steps=[('cat my', None), ('\t', line_is('cat my\\ file.txt '))]),
+    Case('CP3 completion-ignore-case finds names in any case', setups=('dense',), rc="touch alpha-1.txt alpha-2.txt beta.txt 'my file.txt'\n",
+         steps=[('cat ALP', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt'))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),
@@ -290,7 +319,7 @@ class UseCaseTests(unittest.TestCase):
                         extra = dense_rc() if options['extra'] is None else options['extra']
                         enable = HIGHLIGHTING if case.highlight else ''
                         with Session(extra=extra + case.rc + (SUGGESTIONS if case.suggestions else '') + enable, mode=options['mode'],
-                                     values=0, framework=case.framework) as session:
+                                     values=0, framework=case.framework, rows=case.rows) as session:
                             session.wait(lambda: session.screen.display[session.screen.cursor.y].startswith(options['ready']))
                             for keys, check in case.steps:
                                 type_keys(session, keys, delay)

@@ -295,6 +295,14 @@ def screen_styles(pairs):
     return check
 
 
+def italic(word):
+    def check(view):
+        at = view.text.find(word)
+        if at < 0 or not all(cell.italics for cell in view.cells[at:at + len(word)]):
+            raise AssertionError(f'{word!r} is not italic on the row {view.text!r}')
+    return check
+
+
 def all_of(*checks):
     def check(view):
         for each in checks:
@@ -526,10 +534,44 @@ CASES = [
          rc=history_file(['git status']),
          steps=[('printf foo\r', None), ('git st', all_of(expect_ghost('atus'), row_ends_with('git st'),
                                                          styles([('git', 'cyan')])))]),
+    Case('HL1 command kinds: builtin, function, alias, keyword, program and missing', highlight=True, framework=True,
+         setups=('emacs', 'vi'), rc="myfunc() { :; }\nalias myalias='ls -l'\n",
+         steps=[('echo a; myfunc; myalias; if true; then cat x; fi; qqqzz', after(1.0, styles([
+             ('echo', 'cyan'), ('myfunc', 'brightmagenta'), ('myalias', 'brightcyan'), ('if', 'magenta'),
+             ('true', 'cyan'), ('cat', 'cyan'), ('qqqzz', 'red')])))]),
+    Case('HL4 variables, parameter expansion, arithmetic, here-strings and command substitution', highlight=True,
+         setups=('emacs', 'vi'),
+         steps=[('echo $HOME ${PWD} $((1+2)) <<< here $(id -u)', styles([
+             ('$HOME', 'brightbrown'), ('HOME', 'brown'), ('${PWD}', 'brightbrown'), ('$((', 'magenta'),
+             ('<<<', 'brightblue'), ('here', 'default'), ('$(id', 'brown'), ('id', 'cyan')]))]),
+    Case('HL6 redirections are colored and a missing input file is red', highlight=True, framework=True,
+         setups=('emacs', 'vi'),
+         steps=[('cat < gone.txt > out.txt 2>&1 >> log', after(1.0, styles([
+             ('<', 'brightblue'), ('gone.txt', 'red'), ('out.txt', 'default'), ('2>&1', 'brightblue'), ('>>', 'brightblue')])))]),
+    Case('HL7 the command after sudo, env, time and xargs is colored, and aliases are read through', highlight=True,
+         framework=True, setups=('emacs', 'vi'), rc="alias myalias='ls -l'\n",
+         steps=[('sudo grep x; env FOO=1 sort; time uniq; xargs wc; myalias', after(1.0, styles([
+             ('sudo', 'cyan'), ('grep', 'cyan'), ('FOO', 'brown'), ('sort', 'cyan'), ('time', 'magenta'),
+             ('uniq', 'cyan'), ('xargs', 'cyan'), ('wc', 'cyan'), ('myalias', 'brightcyan')])))]),
+    Case('HL9 a pasted line of several commands that wraps is colored on every row', highlight=True,
+         setups=('emacs', 'vi', 'dense'),
+         steps=[('\x1b[200~echo ' + 'p' * 70 + ' | grep one | sort -r; uniq two && wc -l\x1b[201~', screen_styles([
+             ('echo', 'cyan'), ('grep', 'cyan'), ('sort', 'cyan'), ('uniq', 'cyan'), ('wc', 'cyan'), ('-l', 'blue')]))]),
+    Case('HL10 every row of a typed line that wraps is colored', highlight=True, setups=('emacs', 'vi'),
+         steps=[('echo ' + 'w' * 80 + ' | grep x | sort', screen_styles([('echo', 'cyan'), ('grep', 'cyan'), ('sort', 'cyan')]))]),
+    Case('HL15 git subcommands are colored and an unknown one stays plain', highlight=True, setups=('emacs', 'vi'),
+         steps=[('git status --short; git frobnicate; git commit -m msg', styles([
+             ('status', 'blue'), ('--short', 'blue'), ('frobnicate', 'default'), ('commit', 'blue')]))]),
+    Case('HL16 a comment is dim italic', highlight=True, setups=('emacs', 'vi'),
+         steps=[('echo hi # a comment here', all_of(styles([('echo', 'cyan'), ('# a', 'default')]), italic('# a comment here')))]),
     Case('HL17 a tab in the line keeps the colors and the ghost text', highlight=True, setups=('emacs',),
          rc=history_file(['echo a\tb | grep x | sort']),
          steps=[('echo a\x16\tb | gr', all_of(styles([('echo', 'cyan')]), expect_ghost('ep x | sort'))),
                 ('ep x', screen_styles([('grep', 'cyan')]))]),
+    Case('HL18 NO_COLOR turns the colors off and leaves no stray escape bytes', highlight=True, setups=('emacs',),
+         rc='export NO_COLOR=1\n',
+         steps=[('echo a | grep b', all_of(styles([('echo', 'default'), ('grep', 'default')]), screen_lacks('['),
+                                          screen_lacks('^[')))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),

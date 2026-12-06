@@ -2492,8 +2492,9 @@ static void history_clear(void)
 static size_t history_panel(const char **items, const struct binit_layout *layout, int rows, int columns, bool searching)
 {
     history_matches = 0;
-    if (!history_enabled || !history_live || active || searching || !rl_instream || !isatty(fileno(rl_outstream)) ||
-        !isatty(fileno(rl_instream)) || rl_executing_macro) return 0;
+    // A continuation line is colored with the lines before it, but history holds whole commands.
+    if (!history_enabled || !history_live || active || searching || get_current_prompt_level() != 1 || !rl_instream ||
+        !isatty(fileno(rl_outstream)) || !isatty(fileno(rl_instream)) || rl_executing_macro) return 0;
     bool can_focus = false;
     for (size_t i = 0; i < 2; ++i) {
         Keymap map = history_tabs[i].map;

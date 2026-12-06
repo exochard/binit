@@ -123,6 +123,10 @@ def no_ghost(view):
         raise AssertionError(f'unexpected ghost text {view.ghost!r}\nrow: {view.text!r}')
 
 
+# A check that something does not appear waits first: a suggestion or a name check can arrive late.
+no_ghost.negative = True
+
+
 def styles(pairs):
     """Pairs of (text on the cursor row, its expected foreground color)."""
     def check(view):
@@ -145,6 +149,7 @@ def screen_lacks(text):
     def check(view):
         if text in view.session.text:
             raise AssertionError(f'{text!r} still on the screen:\n{view.session.text}')
+    check.negative = True
     return check
 
 
@@ -278,6 +283,11 @@ CASES = [
          setups=('emacs',), rc='touch here.txt\n',
          steps=[('cat here.txt < gone.txt', underlined('here.txt', True, 'gone.txt', True)),
                 ('', styles([('gone.txt', 'red')]))]),
+    Case('SG12 the path strategy completes a directory, escapes a space and needs a dot for hidden names',
+         framework=True, setups=('emacs', 'vi'),
+         rc="BINIT_SUGGESTION_STRATEGIES=history,path\nmkdir -p Projects/demo 'two words' .hidden-dir\n",
+         steps=[('cd Pro', expect_ghost('jects/')), ('\x15cd two', expect_ghost('\\ words/')),
+                ('\x15cd .hid', expect_ghost('den-dir/')), ('\x15cd hi', no_ghost)]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),
@@ -313,6 +323,9 @@ def type_keys(session, keys, delay):
 
 def settled(session, check, seconds=1.5):
     """Wait until the check passes or the time is up; the caller then checks once more and reports."""
+    if getattr(check, 'negative', False):
+        session.pump(.8)
+        return
     def passes():
         try:
             check(View(session))

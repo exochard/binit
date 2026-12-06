@@ -11,24 +11,22 @@ In a terminal, slower installs, removals and plugin fetches show progress.
 Set `BINIT_PROGRESS=0` to disable the animation or `NO_COLOR=1` for
 uncolored output. Output to pipes, files or `TERM=dumb` stays plain.
 
-## Install the published 0.1.1 release
+## Install the published 0.2.0 release
 
-Binit 0.1.1 requires Linux, glibc 2.34 or newer, and GNU Bash 5.2 or later.
+Binit 0.2.0 requires Linux, glibc 2.34 or newer, and GNU Bash 5.2 or later.
 Download the archive for `x86_64` or `aarch64` and `SHA256SUMS` from the
-[release](https://github.com/exochard/binit/releases/tag/v0.1.1).
+[release](https://github.com/exochard/binit/releases/tag/v0.2.0).
 
 ```bash
-archive="binit-0.1.1-linux-$(uname -m)"
+archive="binit-0.2.0-linux-$(uname -m)"
 sha256sum -- "$archive.tar.gz" | grep -Fx -f - SHA256SUMS &&
   tar -xzf "$archive.tar.gz" &&
-  (
-    cd "$archive" &&
-    python3 -I install.py --binary "$PWD/bin/binit"
-  )
+  "$archive/bin/binit" install
 ```
 
-The 0.1.1 archive includes its original Python installer. Installation
-prints the startup line to add to `~/.bashrc`.
+Installation prints the startup line to add to `~/.bashrc`. Pass
+`--rc-file ~/.bashrc` to add it in a managed block. The 0.1.1 archive
+used its own Python installer, `python3 -I install.py`.
 
 ## Install from source
 

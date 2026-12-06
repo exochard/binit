@@ -156,6 +156,17 @@ def after(seconds, check):
     return delayed
 
 
+def underlined(*pairs):
+    """Pairs of (word, whether its first cell is underlined)."""
+    expected = list(zip(pairs[::2], pairs[1::2]))
+    def check(view):
+        for word, want in expected:
+            at = view.text.find(word)
+            if at < 0 or view.cells[at].underscore != want:
+                raise AssertionError(f'{word!r} underline should be {want}\nrow: {view.text!r}')
+    return check
+
+
 def line_is(text):
     """Readline's line buffer is `text` exactly, trailing spaces included."""
     def check(view):
@@ -259,6 +270,14 @@ CASES = [
          steps=[('cat my', None), ('\t', line_is('cat my\\ file.txt '))]),
     Case('CP3 completion-ignore-case finds names in any case', setups=('dense',), rc="touch alpha-1.txt alpha-2.txt beta.txt 'my file.txt'\n",
          steps=[('cat ALP', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt'))]),
+    Case('HL13 a name check result never paints an edited word', highlight=True, framework=True,
+         setups=('emacs', 'vi'),
+         steps=[('grep x', styles([('grep', 'cyan')])), ('\x1b[D\x1b[Dz', styles([('grepz', 'red')])),
+                ('\x7f', styles([('grep', 'cyan')]))]),
+    Case('HL14 an existing path is underlined, a missing input file is red', highlight=True, framework=True,
+         setups=('emacs',), rc='touch here.txt\n',
+         steps=[('cat here.txt < gone.txt', underlined('here.txt', True, 'gone.txt', True)),
+                ('', styles([('gone.txt', 'red')]))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),

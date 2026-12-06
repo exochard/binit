@@ -93,6 +93,9 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
   entries, so `git st` still suggests a `git status` run long ago. An entry
   too long to display or holding control characters is skipped; before, it
   hid every older match.
+- Colored continuation lines. After Enter on an open quote, a `for` line or a
+  here-document, the next line is colored as part of the whole command;
+  before, it was not colored at all.
 - Ended commands quietly when their output pipe closes, as in
   `binit status | head`, instead of panicking.
 - Stopped extended highlighting from marking URLs, Git refs and other

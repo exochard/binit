@@ -124,6 +124,10 @@ statement is colored while it is typed: in `for f in a b; do echo "$f"` the
 keywords, the variable and the command are colored before `done` exists, a word
 in command position after `then`, `do`, `;`, `|` or `&&` is colored as a
 command, and an unterminated quote is shown as a string to the end of the line.
+When Enter leaves the command open, the continuation line is colored as part
+of the whole command: after `echo 'a`, the next line's `b' | grep x` shows the
+end of the string, then `grep` as a command, and the lines of a here-document
+stay text. Continuation lines show no suggestion.
 A line that starts with an alias is colored as the command it expands to. An
 alias that ends in a separator or an opening keyword, such as
 `alias then='if true; then'`, leaves the line uncolored, because the typed

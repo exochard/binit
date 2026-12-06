@@ -180,6 +180,12 @@ static struct {
 } path_suggestion;
 static bool suggestion_poll;
 static bool highlighting_enabled;
+/* The lines already entered of a command Bash is still reading at PS2, each ending in a newline, so a
+   continuation line is colored as part of the whole command. Unknown when a line did not fit. */
+static char entered_lines[4096];
+static size_t entered_length;
+static bool entered_known;
+static bool overlay_prompt(void);
 static bool highlighting_poll;
 static bool suggestion_visible, ghost_on_blank_row;
 static int ghost_column;
@@ -783,16 +789,37 @@ static void paint_plain(unsigned int *color, bool styled_plain)
    spaces. */
 static bool paint_colors(const struct binit_layout *layout, int columns, int *row)
 {
-    uint8_t colors[BINIT_HIGHLIGHT_LIMIT];
-    if ((size_t)rl_end > sizeof colors) return false;
+    uint8_t all[BINIT_HIGHLIGHT_LIMIT];
+    char joined[BINIT_HIGHLIGHT_LIMIT];
+    // A PS2 line is read after the lines entered before it, so an open quote or a heredoc body continues.
+    size_t offset = get_current_prompt_level() == 2 ? entered_length : 0;
+    if (offset > sizeof all || (size_t)rl_end > sizeof all - offset) return false;
+    const char *text = rl_line_buffer;
+    if (offset) {
+        memcpy(joined, entered_lines, offset);
+        memcpy(joined + offset, rl_line_buffer, (size_t)rl_end);
+        text = joined;
+    }
+    size_t length = offset + (size_t)rl_end;
+    uint8_t *colors = all + offset;
     if (highlighting_extended) {
         struct binit_highlight_tokens tokens;
-        if (!binit_highlight_extended(rl_line_buffer, (size_t)rl_end, (size_t)rl_point, colors, &tokens,
+        if (!binit_highlight_extended(text, length, offset + (size_t)rl_point, all, &tokens,
                                       highlight_alias_value)) return false;
+        // Name and path checks read their words from the line being edited.
+        size_t kept = 0;
+        for (size_t i = 0; i < tokens.count; ++i) {
+            if (tokens.items[i].start < offset) continue;
+            tokens.items[kept] = tokens.items[i];
+            tokens.items[kept].start = (uint16_t)(tokens.items[kept].start - offset);
+            tokens.items[kept].end = (uint16_t)(tokens.items[kept].end - offset);
+            ++kept;
+        }
+        tokens.count = kept;
         if (tokens.count) highlight_live(colors, &tokens);
-    } else if (alias_context_unknown(rl_line_buffer)) memset(colors, 0, (size_t)rl_end);
-    else if (!binit_highlight(rl_line_buffer, (size_t)rl_end, colors)) return false;
-    if (highlighting_errors) binit_highlight_errors(rl_line_buffer, (size_t)rl_end, colors);
+    } else if (alias_context_unknown(text)) memset(colors, 0, (size_t)rl_end);
+    else if (!binit_highlight(text, length, all)) return false;
+    if (highlighting_errors) binit_highlight_errors(text, length, all);
     move_to(row, 0, layout->column[0]);
     unsigned int color = 0;
     bool styled_plain = highlight_overrides[HL_PLAIN][0] != '\0';
@@ -939,7 +966,7 @@ static void suggestion_redisplay(void)
         if (!rl_end) highlight_work_reset();
     }
 #endif
-    if (!interactive_shell || executing_builtin || running_trap || parse_and_execute_level || get_current_prompt_level() != 1 || !rl_outstream) return;
+    if (!interactive_shell || executing_builtin || running_trap || parse_and_execute_level || !overlay_prompt() || !rl_outstream) return;
     struct binit_layout layout;
     int rows, columns;
     if (!current_layout(&layout, &rows, &columns)) {
@@ -2302,6 +2329,30 @@ static int binit_history_search(int n, int key)
 /* Runs after Readline has left the input: with RL_STATE_DONE the cursor is at column 0 of the row below
    the last input row (on the blank wrap row itself when the input ends at the right margin); after ^C
    it is on the last input row, where the ghost starts. */
+static void record_entered_line(void)
+{
+    if (!interactive_shell || executing_builtin || running_trap || parse_and_execute_level || !rl_line_buffer) return;
+    if (get_current_prompt_level() == 1) {
+        entered_length = 0;
+        entered_known = true;
+    }
+    size_t length = rl_end > 0 ? (size_t)rl_end : 0;
+    if (!entered_known || length + 1u > sizeof entered_lines - entered_length) {
+        entered_known = false;
+        return;
+    }
+    memcpy(entered_lines + entered_length, rl_line_buffer, length);
+    entered_length += length;
+    entered_lines[entered_length++] = '\n';
+}
+
+/* PS1 lines get the overlays; a PS2 line only when the lines before it are known. */
+static bool overlay_prompt(void)
+{
+    int level = get_current_prompt_level();
+    return level == 1 || (level == 2 && entered_known && entered_length > 0);
+}
+
 static void history_deprep(void)
 {
     if (history_deprep_running) {
@@ -2315,6 +2366,7 @@ static void history_deprep(void)
             if (suggestion_visible) fputs("\033[J", rl_outstream);
             else if (history_painted) fputs("\0337\r\n\033[J\0338", rl_outstream);
         } else if (RL_ISSTATE(RL_STATE_DONE)) {
+            record_entered_line();
             if (history_context_enabled) history_command_started = milliseconds();
             if (suggestion_visible && !ghost_on_blank_row) fprintf(rl_outstream, "\033[A\033[%dG\033[K\033[B\r", ghost_column + 1);
             if (history_painted || (suggestion_visible && ghost_on_blank_row)) fputs("\033[J", rl_outstream);
@@ -2344,7 +2396,7 @@ static void deprep_install(void)
 
 static void deprep_release(void)
 {
-    if (!history_deprep_active || suggestions_enabled || history_enabled || wait_edit_armed) return;
+    if (!history_deprep_active || suggestions_enabled || history_enabled || highlighting_enabled || wait_edit_armed) return;
     if (rl_deprep_term_function == history_deprep) {
         rl_deprep_term_function = history_previous_deprep;
         history_previous_deprep = NULL;
@@ -4030,6 +4082,7 @@ EXPORT int binit_complete_builtin(WORD_LIST *arguments)
                 highlight_work_reset();
                 if (!highlighting_enabled && !suggestions_enabled && !history_enabled) install_editor_display();
                 highlighting_enabled = true;
+                deprep_install();
                 return EXECUTION_SUCCESS;
             }
             if (strcmp(setting->word->word, "off") == 0) {
@@ -4038,6 +4091,7 @@ EXPORT int binit_complete_builtin(WORD_LIST *arguments)
                 highlight_work_reset();
                 binit_highlight_clear();
                 if (!suggestions_enabled && !history_enabled) remove_editor_display();
+                deprep_release();
                 return EXECUTION_SUCCESS;
             }
 #else

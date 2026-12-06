@@ -20,6 +20,8 @@ SETUPS = {
     'vi': dict(mode='vi', extra=''),
 }
 SUGGESTIONS = 'binit_complete editor suggestions on\n'
+HIGHLIGHTING = 'binit_complete editor highlighting on\n'
+HIGHLIGHT_BUILD = os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1'
 
 
 @dataclass
@@ -57,6 +59,13 @@ class View:
     def text(self):
         return ''.join(cell.char for cell in self.cells).rstrip()
 
+    def style(self, word):
+        """The foreground and bold flag of the first cell of `word` on the cursor row."""
+        at = self.text.find(word)
+        if at < 0:
+            raise AssertionError(f'{word!r} not on the row {self.text!r}')
+        return self.cells[at].fg, self.cells[at].bold
+
 
 @dataclass
 class Case:
@@ -65,6 +74,8 @@ class Case:
     steps: list
     rc: str = ''
     setups: tuple = ('emacs', 'vi')
+    highlight: bool = False
+    suggestions: bool = True
 
 
 def history_file(lines):
@@ -86,6 +97,16 @@ def no_ghost(view):
         raise AssertionError(f'unexpected ghost text {view.ghost!r}\nrow: {view.text!r}')
 
 
+def styles(pairs):
+    """Pairs of (text on the cursor row, its expected foreground color)."""
+    def check(view):
+        for word, want in pairs:
+            fg, _ = view.style(word)
+            if fg != want:
+                raise AssertionError(f'{word!r} is {fg}, expected {want}\nrow: {view.text!r}')
+    return check
+
+
 CASES = [
     Case('SG1 a match older than the newest 1000 entries',
          rc=history_file(['git status'] + [f'echo filler {i}' for i in range(3000)]),
@@ -102,6 +123,16 @@ CASES = [
                 ('\x1b[B\x1b[B', expect_ghost('t stash')), ('t st', expect_ghost('ash'))]),
     Case('SG7 a command run in this shell matches at the next prompt',
          steps=[('echo zeb', no_ghost), ('\x15echo zebra\r', None), ('echo zeb', expect_ghost('ra'))]),
+    Case('HL8a a continuation line inside an open quote', highlight=True,
+         steps=[("echo 'a\r", None), ("b' | grep x", styles([("b'", 'green'), ('grep', 'cyan'), ('x', 'default')]))]),
+    Case('HL8b a heredoc body is text, not commands', highlight=True,
+         steps=[('cat <<EOF\r', None), ('rm -rf here', styles([('rm', 'default')]))]),
+    Case('HL8c the body of a for loop on its own line', highlight=True,
+         steps=[('for f in a b; do\r', None), ('grep "$f" x', styles([('grep', 'cyan'), ('"', 'green')]))]),
+    Case('HL8e continuation lines are colored with suggestions off', highlight=True, suggestions=False,
+         steps=[("echo 'a\r", None), ("b' | grep x", styles([("b'", 'green'), ('grep', 'cyan')]))]),
+    Case('HL8d after Ctrl-C at PS2 the next command starts fresh', highlight=True,
+         steps=[("echo 'a\r", None), ('\x03', None), ('grep x', styles([('grep', 'cyan')]))]),
 ]
 
 
@@ -131,12 +162,15 @@ def settled(session, check, seconds=1.5):
 
 class UseCaseTests(unittest.TestCase):
     def run_case(self, case):
+        if case.highlight and not HIGHLIGHT_BUILD:
+            self.skipTest('grammar-enabled native build required')
         for setup in case.setups:
             for speed, delay in SPEEDS.items():
                 for attempt in range(REPEATS):
                     with self.subTest(case=case.id, setup=setup, speed=speed, attempt=attempt):
                         options = SETUPS[setup]
-                        with Session(extra=options['extra'] + case.rc + SUGGESTIONS, mode=options['mode'],
+                        enable = HIGHLIGHTING if case.highlight else ''
+                        with Session(extra=options['extra'] + case.rc + (SUGGESTIONS if case.suggestions else '') + enable, mode=options['mode'],
                                      values=0) as session:
                             session.wait(lambda: session.screen.display[session.screen.cursor.y].startswith(PROMPT))
                             for keys, check in case.steps:

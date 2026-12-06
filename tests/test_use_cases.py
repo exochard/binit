@@ -57,6 +57,10 @@ eval "$(atuin init bash --disable-up-arrow --disable-ctrl-r)"
 '''
 TOOL_COMMANDS = ('fzf', 'zoxide', 'direnv', 'atuin')
 
+# bash-completion as most distributions ship it, loading each command's completion on first use.
+BASH_COMPLETION = ('export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n'
+                   '. /usr/share/bash-completion/bash_completion\n')
+
 # The same shell run again inside tmux, with a private server and a 10 ms escape time.
 TMUX_RC = r'''
 if [[ -z ${TMUX-} ]]; then
@@ -459,6 +463,14 @@ CASES = [
          rc="export LC_ALL=C LANG=C\n" + history_file(['git status']),
          steps=[('git st', no_ghost), ('\x03', None),
                 ('builtin binit_complete editor report > report.txt\r', report_says('layout        prompt-text-outside-locale'))]),
+    Case('CP2 bash-completion loads git completion on first use and its branches fill the menu',
+         rc=BASH_COMPLETION + "git -c init.defaultBranch=main init -q repo && cd repo\n"
+            "git -c user.name=u -c user.email=u@example.com commit -q --allow-empty -m one\n"
+            "git branch feature-one && git branch feature-two\n",
+         steps=[('git checkout feat', None), ('\t', menu_shows('feature-one', 'feature-two')), ('\t', None),
+                ('\r', line_is('git checkout feature-two ')), ('\x15git switch ma', None), ('\t', line_is('git switch main '))]),
+    Case('CP2b subcommands come from bash-completion for systemctl', rc=BASH_COMPLETION,
+         steps=[('systemctl sta', None), ('\t', menu_shows('start', 'status'))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),
@@ -522,6 +534,8 @@ class UseCaseTests(unittest.TestCase):
     def run_case(self, case):
         if case.highlight and not HIGHLIGHT_BUILD:
             self.skipTest('grammar-enabled native build required')
+        if BASH_COMPLETION in case.rc and not os.path.exists('/usr/share/bash-completion/bash_completion'):
+            self.skipTest('bash-completion required')
         for setup in case.setups:
             for speed, delay in SPEEDS.items():
                 for attempt in range(REPEATS):

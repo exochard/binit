@@ -640,6 +640,12 @@ static bool current_layout(struct binit_layout *layout, int *rows, int *columns)
     rl_get_screen_size(rows, columns); /* Readline wraps at its own idea of the width */
     int prompt = binit_prompt_cells(rl_display_prompt ? rl_display_prompt : ""), mode = mode_cells();
     layout_problem = prompt < 0 ? "prompt-has-unmarked-escapes" : "mode-string-has-unmarked-escapes";
+    if (prompt < 0 && MB_CUR_MAX == 1) {
+        // A single-byte locale such as C cannot measure UTF-8 text: Readline counts each byte as a column.
+        const char *text = rl_display_prompt ? rl_display_prompt : "", *line = strrchr(text, '\n');
+        for (const unsigned char *at = (const unsigned char *)(line ? line + 1 : text); *at; ++at)
+            if (*at >= 0x80) {layout_problem = "prompt-text-outside-locale"; break;}
+    }
     if (prompt < 0 || mode < 0) return false;
     // Readline marks an edited history line with '*' before the prompt.
     if (option("mark-modified-lines") && current_history() && rl_undo_list) ++prompt;

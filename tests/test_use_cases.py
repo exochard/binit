@@ -4,11 +4,17 @@ Each case runs in every setup it names, at three typing speeds. Set
 BINIT_USE_CASE_REPEATS to run each combination several times; one failure
 fails the case.
 """
+import fcntl
 import os
 import re
 import shutil
+import signal
+import struct
+import tempfile
+import termios
 import unittest
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable
 
 import pyte
@@ -135,6 +141,9 @@ class Case:
     suggestions: bool = True
     framework: bool = False
     rows: int = 24
+    columns: int = 80
+    ready: str = ''  # what the prompt row starts with, when not the setup's
+    plugin: dict = field(default_factory=dict)  # files of one more plugin, loaded after the setup
 
 
 def dense_rc():
@@ -301,6 +310,15 @@ def italic(word):
         if at < 0 or not all(cell.italics for cell in view.cells[at:at + len(word)]):
             raise AssertionError(f'{word!r} is not italic on the row {view.text!r}')
     return check
+
+
+def resize(rows, columns):
+    """The terminal window changes size, as a window manager or tmux does."""
+    def act(session):
+        session.screen.resize(rows, columns)
+        fcntl.ioctl(session.terminal.fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+        os.kill(session.terminal.pid, signal.SIGWINCH)
+    return act
 
 
 def all_of(*checks):
@@ -572,6 +590,50 @@ CASES = [
          rc='export NO_COLOR=1\n',
          steps=[('echo a | grep b', all_of(styles([('echo', 'default'), ('grep', 'default')]), screen_lacks('['),
                                           screen_lacks('^[')))]),
+    Case('CP5 a 10,000-entry menu on the last row of a 40x12 screen opens, closes and keeps the line',
+         rows=12, columns=40, setups=('emacs', 'vi'),
+         rc="_many() { COMPREPLY=($(compgen -W \"$(seq -f item%05g 10000)\" -- \"${COMP_WORDS[COMP_CWORD]}\")); }\n"
+            "complete -F _many many\nseq 30\n",
+         steps=[('many item0', None), ('\t', menu_shows('item00001')), ('\x1b', None), ('x', line_is('many item0x'))]),
+    Case('CP6 a menu under a two-line prompt survives a resize and opens again', setups=('dense',),
+         rc="touch alpha-1.txt alpha-2.txt\n",
+         steps=[('cat alp', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt')), (resize(20, 60), None),
+                ('', line_is('cat alp')), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt'))]),
+    Case('CP8 zoxide completes directories for z', setups=('tools',),
+         steps=[('z su', None), ('\t', line_is('z sub/'))]),
+    Case('CP10 completion after $(, a pipe, sudo and an assignment', rc="touch alpha-1.txt alpha-2.txt\n",
+         steps=[('echo $(cat alp', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt')), ('\x1b', None),
+                ('\x15true | cat alp', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt')), ('\x1b', None),
+                ('\x15sudo cat alp', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt')), ('\x1b', None),
+                ('\x15FOO=1 cat alp', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt'))]),
+    Case('CP12 Tab on a pattern lists its files, * inserts them all, and one match is inserted at once',
+         rc="touch alpha-1.txt alpha-2.txt beta.txt\n",
+         steps=[('cat *.txt', None), ('\t', menu_shows('alpha-1.txt', 'beta.txt')),
+                ('*', line_is('cat alpha-1.txt alpha-2.txt beta.txt')), ('\x15cat b*.txt', None), ('\t', line_is('cat beta.txt'))]),
+    Case('CP13 after a completion the new line is colored and suggested', highlight=True,
+         rc='touch alpha-file.txt\n' + history_file(['cat alpha-file.txt --number']),
+         steps=[('cat alp', None), ('\t', all_of(line_is('cat alpha-file.txt '), expect_ghost('--number'),
+                                                 styles([('cat', 'cyan')])))]),
+    Case('ED1 vi mode strings follow insert and command mode, and the ghost text follows them', setups=('vi',),
+         ready='(ins)', rc="bind 'set show-mode-in-prompt on'\n" + history_file(['git status']),
+         steps=[('git st', all_of(screen_has('(ins)'), expect_ghost('atus'))), ('\x1b', all_of(screen_has('(cmd)'), no_ghost)),
+                ('A', all_of(screen_has('(ins)'), expect_ghost('atus')))]),
+    Case('ED3 abbreviations expand on Space and Enter, and a backslash keeps the word', setups=('emacs', 'vi'),
+         rc="declare -A BINIT_ABBREVIATIONS=([gco]='git checkout')\ngit() { printf 'RAN:%s\\n' \"$*\"; }\n"
+            "binit_complete editor abbreviations auto\n",
+         steps=[('gco ', line_is('git checkout ')), ('\x15\\gco ', line_is('\\gco ')), ('\x15', None),
+                ('gco main\r', screen_has('RAN:checkout main'))]),
+    Case('ED6 a resize while typing keeps the line, its colors and the ghost text', highlight=True,
+         setups=('emacs', 'vi', 'dense'), rc=history_file(['git status']),
+         steps=[('git st', expect_ghost('atus')), (resize(20, 60), None),
+                ('', all_of(line_is('git st'), expect_ghost('atus'), styles([('git', 'cyan')]))), ('a', expect_ghost('tus'))]),
+    Case('CP9 a slow isolated provider: a key cancels it at once, and waiting gets its answer', framework=True,
+         setups=('emacs', 'vi'),
+         plugin={'plugin.toml': "schema=1\nid='slow'\nentry='plugin.bash'\nload='completion'\ncompletions=['slowcmd']\n",
+                 'plugin.bash': 'binit completions register slowcmd python3 "${BASH_SOURCE[0]%/*}/slow.py"\n',
+                 'slow.py': 'import sys, time\ntime.sleep(1.2)\nsys.stdout.write("slowvalue\\0")\n'},
+         steps=[('slowcmd ', None), ('\t', None), ('x', line_is('slowcmd x')), ('', after(2.0, screen_lacks('slowvalue'))),
+                ('\x15slowcmd ', None), ('\t', after(2.0, line_is('slowcmd slowvalue ')))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),
@@ -646,9 +708,15 @@ class UseCaseTests(unittest.TestCase):
                         options = SETUPS[setup]
                         extra = dense_rc() if options['extra'] is None else options['extra']
                         enable = HIGHLIGHTING if case.highlight else ''
+                        plugins = tempfile.TemporaryDirectory(prefix='use-case-plugin-', dir=os.environ.get('TMPDIR'))
+                        self.addCleanup(plugins.cleanup)
+                        for name, text in case.plugin.items():
+                            (Path(plugins.name) / name).write_text(text)
                         with Session(extra=extra + case.rc + (SUGGESTIONS if case.suggestions else '') + enable, mode=options['mode'],
-                                     values=0, framework=case.framework, rows=case.rows) as session:
-                            session.wait(lambda: session.screen.display[session.screen.cursor.y].startswith(options['ready']))
+                                     values=0, framework=case.framework, rows=case.rows, columns=case.columns,
+                                     plugins=[plugins.name] if case.plugin else ()) as session:
+                            ready = case.ready or options['ready']
+                            session.wait(lambda: session.screen.display[session.screen.cursor.y].startswith(ready))
                             for keys, check in case.steps:
                                 type_keys(session, keys, delay)
                                 if check is None:

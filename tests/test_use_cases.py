@@ -198,6 +198,15 @@ def append_history(*lines):
     return act
 
 
+def rewrite_history(*lines):
+    """Another shell rewriting HISTFILE, as `history -c; history -w` does: Bash writes a new file and renames it."""
+    def act(session):
+        target = session.directory / 'shared-history'
+        (session.directory / 'shared-history.new').write_text(''.join(f'{line}\n' for line in lines))
+        (session.directory / 'shared-history.new').replace(target)
+    return act
+
+
 SHARED = "HISTFILE=$PWD/shared-history\n: > \"$HISTFILE\"\n"
 
 
@@ -343,6 +352,14 @@ CASES = [
     Case('SG16b with history -a the newest command of any shell wins', rc=SHARED + "PROMPT_COMMAND+=('history -a')\n",
          steps=[('echo order-own\r', None), (append_history('echo order-other'), None), ('\r', None),
                 ('echo order-', expect_ghost('other'))]),
+    Case('SG16c a line another shell purged from HISTFILE is no longer suggested', rc=SHARED,
+         steps=[(append_history('echo purged-secret-value'), None), ('\r', None),
+                ('echo purged-', expect_ghost('secret-value')), ('\x03', None),
+                (rewrite_history('echo kept'), None), ('echo purged-', no_ghost)]),
+    Case('SG16d a HISTFILE another shell creates after this one started is read from its start',
+         rc="HISTFILE=$PWD/shared-history\nrm -f \"$HISTFILE\"\n",
+         steps=[('\r', None), (append_history('echo created-later'), None), ('\r', None),
+                ('echo created-', expect_ghost('later'))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),

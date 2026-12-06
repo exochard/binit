@@ -422,7 +422,8 @@ static const char *memory_prefix(bool previous, bool directory, int lowest)
     return fallback;
 }
 
-/* Bash counts the commands of this session not yet written to HISTFILE; `history -a` resets it. */
+/* Bash counts the commands of this session not yet written to HISTFILE; `history -a` resets it. `history -d`
+   of an older entry also lowers it, so the newest unsaved command can then be found after HISTFILE's lines. */
 extern int history_lines_this_session;
 
 /* Lines appended to HISTFILE after this shell started, oldest first. Bash keeps each shell's history in
@@ -435,15 +436,26 @@ static struct {
     off_t offset;
     dev_t device;
     ino_t inode;
-    bool started, due;
+    bool started, due, missing;
     char path[4096];
+    // The last prefix no line matched, at the line count it was searched with.
+    char unmatched[4097];
+    size_t unmatched_count;
 } shared_history = {.due = true};
 
 enum { SHARED_HISTORY_LIMIT = 100000, SHARED_READ_LIMIT = 1 << 20 };
 
+static void shared_history_forget(void)
+{
+    for (size_t i = 0; i < shared_history.count; ++i) free(shared_history.lines[i]);
+    shared_history.count = 0;
+    shared_history.unmatched[0] = '\0';
+}
+
 static void shared_history_add(const char *line, size_t length)
 {
-    if (!length || (line[0] == '#' && length > 1 && strspn(line + 1, "0123456789") == length - 1)) return;
+    // A line this long cannot be shown as a suggestion; it would only hold memory.
+    if (!length || length > 4096 || (line[0] == '#' && length > 1 && strspn(line + 1, "0123456789") == length - 1)) return;
     if (shared_history.count == SHARED_HISTORY_LIMIT) {
         // Past the limit the oldest half goes, as Bash trims its own list to HISTSIZE.
         size_t drop = SHARED_HISTORY_LIMIT / 2;
@@ -471,17 +483,32 @@ static void shared_history_refresh(void)
     shared_history.due = false;
     const char *path = get_string_value("HISTFILE");
     struct stat info;
-    if (!path || !*path || strlen(path) >= sizeof shared_history.path || stat(path, &info) != 0 || !S_ISREG(info.st_mode))
+    if (!path || !*path || strlen(path) >= sizeof shared_history.path) return;
+    if (stat(path, &info) != 0 || !S_ISREG(info.st_mode)) {
+        // Bash read nothing at startup: once another shell creates the file, all of it is new.
+        if (!shared_history.started) {
+            memcpy(shared_history.path, path, strlen(path) + 1);
+            shared_history.started = shared_history.missing = true;
+        }
         return;
-    bool same = shared_history.started && strcmp(path, shared_history.path) == 0 &&
-                info.st_dev == shared_history.device && info.st_ino == shared_history.inode;
-    if (!same || info.st_size < shared_history.offset) {
-        // Bash read the file at startup; a file rewritten since then is new from its current end on.
+    }
+    bool same_path = shared_history.started && strcmp(path, shared_history.path) == 0;
+    if (same_path && shared_history.missing) {
+        shared_history.missing = false;
+        shared_history.device = info.st_dev;
+        shared_history.inode = info.st_ino;
+        shared_history.offset = 0;
+    } else if (!same_path || info.st_dev != shared_history.device || info.st_ino != shared_history.inode ||
+               info.st_size < shared_history.offset) {
+        // Bash read the file at startup; one rewritten since, as `history -w` after `history -c` does, or
+        // another HISTFILE, is new from its current end on, and lines kept from before are dropped.
+        shared_history_forget();
         memcpy(shared_history.path, path, strlen(path) + 1);
         shared_history.device = info.st_dev;
         shared_history.inode = info.st_ino;
         shared_history.offset = info.st_size;
         shared_history.started = true;
+        shared_history.missing = false;
         return;
     }
     if (info.st_size == shared_history.offset) return;
@@ -515,6 +542,10 @@ static void shared_history_refresh(void)
 static const char *shared_prefix(void)
 {
     shared_history_refresh();
+    // A longer prefix than one no line matched matches none either, until new lines arrive.
+    size_t known = strlen(shared_history.unmatched);
+    if (shared_history.unmatched[0] && shared_history.unmatched_count == shared_history.count &&
+        (size_t)rl_end >= known && memcmp(rl_line_buffer, shared_history.unmatched, known) == 0) return NULL;
     for (size_t i = shared_history.count; i-- > 0;) {
         const char *line = shared_history.lines[i];
         if (strncmp(line, rl_line_buffer, (size_t)rl_end) != 0 || !line[rl_end]) continue;
@@ -523,6 +554,11 @@ static const char *shared_prefix(void)
         if (size > 1024 || binit_cells(suffix, size) < 0) continue;
         if (suggestion_ignore[0] && fnmatch(suggestion_ignore, line, 0) == 0) continue;
         return suffix;
+    }
+    if ((size_t)rl_end < sizeof shared_history.unmatched) {
+        memcpy(shared_history.unmatched, rl_line_buffer, (size_t)rl_end);
+        shared_history.unmatched[rl_end] = '\0';
+        shared_history.unmatched_count = shared_history.count;
     }
     return NULL;
 }
@@ -542,7 +578,16 @@ static const char *history_prefix(bool previous, bool directory)
 
 static const char *history_suggestion(void)
 {
-    if (!suggestion_eligible()) return NULL;
+    if (!suggestion_eligible()) {
+        // Where HISTFILE ends when the first prompt appears: what other shells add from then on is new to
+        // this one. Their lines are read at the first key of a line, which may come long after its prompt.
+        if (suggestions_enabled && !shared_history.started && !rl_end && interactive_shell && !executing_builtin &&
+            !running_trap && !parse_and_execute_level && get_current_prompt_level() == 1) {
+            shared_history_refresh();
+            shared_history.due = true;
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < suggestion_strategy_count; ++i) {
         enum suggestion_strategy strategy = suggestion_strategies[i];
         const char *suffix;
@@ -1144,20 +1189,23 @@ static void prepare_redisplay(void)
 }
 
 /* With `set -b` Bash prints a finished job's notice from its SIGCHLD handler, in the middle of the line being
-   typed, and leaves the line broken. While the editor reads a line Binit holds that setting; Readline's signal
-   hook then prints the notices above the prompt and redraws the line, and any notice left is printed by Bash
-   before the next prompt, as without `set -b`. */
+   typed, and leaves the line broken. While the editor reads a line Binit holds that setting; while a job runs
+   the idle poll prints its notice above the prompt and redraws the line, and any notice left is printed by
+   Bash before the next prompt, as without `set -b`. */
 extern int asynchronous_notification;
 /* Bash 5.3 takes the job to report, -1 for all; 5.2 takes no argument and ignores it. Both print only while
    `interactive` is set, which it is not while Readline reads a line. */
 extern void notify_and_cleanup(int);
 extern int count_all_jobs(void);
-static bool notices_held, notice_hook_installed;
-static rl_hook_func_t *notice_previous_hook;
+static bool notices_held, notice_watch;
 
 static void show_job_notices(void)
 {
-    if (!notices_held || !rl_outstream) return;
+    if (!notices_held || !rl_outstream || active) return;
+    // Only while a job lives, and once more after the last one ends, to print its notice.
+    int living = count_all_jobs();
+    if (!living && !notice_watch) return;
+    notice_watch = living > 0;
     int ends[2];
     if (pipe2(ends, O_CLOEXEC) != 0) return;
     // A full pipe drops the rest of a notice instead of blocking the shell.
@@ -1181,17 +1229,10 @@ static void show_job_notices(void)
     close(ends[0]);
     if (!size) return;
     rl_clear_visible_line();
-    fwrite(text, 1, size, stderr);
-    fflush(stderr);
+    fwrite(text, 1, size, rl_outstream);
+    fflush(rl_outstream);
     rl_on_new_line();
     rl_forced_update_display();
-}
-
-static int notice_signal_hook(void)
-{
-    int result = notice_previous_hook ? notice_previous_hook() : 0;
-    show_job_notices();
-    return result;
 }
 
 static void hold_job_notices(void)
@@ -1200,16 +1241,12 @@ static void hold_job_notices(void)
         parse_and_execute_level) return;
     asynchronous_notification = 0;
     notices_held = true;
-    // Bash restarts the key read after SIGCHLD, so the signal hook may not run: with a job running, the
-    // idle poll looks for its notice too.
-    if (count_all_jobs() > 0) {
+    // Bash restarts the key read after SIGCHLD, so no Readline hook runs then: with a job running, the
+    // idle poll looks for its notice.
+    notice_watch = count_all_jobs() > 0;
+    if (notice_watch) {
         notice_poll = true;
         install_poll_hook();
-    }
-    if (!notice_hook_installed) {
-        notice_previous_hook = rl_signal_event_hook;
-        rl_signal_event_hook = notice_signal_hook;
-        notice_hook_installed = true;
     }
 }
 
@@ -1217,7 +1254,9 @@ static void release_job_notices(void)
 {
     if (!notices_held) return;
     notices_held = false;
-    asynchronous_notification = 1;
+    notice_watch = false;
+    // `set -b` typed in a key binding while the line was read stays on; a `set +b` there is not seen.
+    if (!asynchronous_notification) asynchronous_notification = 1;
     if (notice_poll) {
         notice_poll = false;
         if (!suggestion_poll && !highlighting_poll && !poll_explicit) remove_poll_hook();

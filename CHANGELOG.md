@@ -7,8 +7,9 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 ### Added
 
 - Suggestions include commands other open shells saved to `HISTFILE`, read
-  once per prompt; before, a command run in another terminal was suggested
-  only after a new shell started.
+  at the first key of each line; before, a command run in another terminal
+  was suggested only after a new shell started. A command purged from the
+  file with `history -c` and `history -w` is no longer suggested.
 - Ctrl-L clears the screen in vi insert mode too, where Readline inserts it
   as text, while it still has that default binding.
 - Added `binit editor report`. After Ctrl-C on a line that looked wrong, it

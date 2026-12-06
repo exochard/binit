@@ -118,15 +118,17 @@ characters or runs over 1,024 bytes; an older match still shows.
 
 Bash keeps each shell's history in memory, so on its own a command run in
 another terminal is not suggested until a new shell starts. Suggestions also
-read the lines other shells append to `HISTFILE`, once per prompt and only
-the new part of the file. The `history` strategy looks first at this
+read the lines other shells append to `HISTFILE`: the new part of the file
+is read once per line, at its first key. The `history` strategy looks first at this
 session's commands not yet written to the file, then at what all shells
 appended since this one started, newest first, then at the history Bash
 loaded at startup. With `history -a` in `PROMPT_COMMAND`, the usual way to
 save each command at once, that is the order all your shells ran them in.
 Up, Ctrl-R and the `previous` and `directory` strategies keep using this
 shell's own list. The lines kept from the file stop at 100,000, dropping the
-oldest half when full.
+oldest half when full. When the file is rewritten, as `history -c` followed
+by `history -w` does, the lines kept from it are dropped, so a purged command
+is no longer suggested.
 
 The overlays follow Readline's own line wrapping. On a wrapped line, highlighting
 covers every row and the colors are rewritten as one run, so the terminal keeps

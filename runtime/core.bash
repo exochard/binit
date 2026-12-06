@@ -632,7 +632,7 @@ __binit_editor_report() {
     local __binit_report_version __binit_report_hooks __binit_report_plugins='' __binit_report_id
     printf -v __binit_report_file '%s/editor-%(%Y%m%d-%H%M%S)T-%s.txt' "$__binit_report_dir" -1 "$$"
     __binit_report_version=$(command "$__binit_manager" --version 2>/dev/null) || __binit_report_version=unknown
-    __binit_report_hooks=$(declare -p PROMPT_COMMAND 2>/dev/null) || __binit_report_hooks=unset
+    __binit_report_hooks=$(declare -p PROMPT_COMMAND 2>/dev/null) || __binit_report_hooks='unset'
     for __binit_report_id in "${!__binit_state[@]}"; do
         __binit_report_plugins+=" $__binit_report_id=${__binit_state[$__binit_report_id]}"
     done

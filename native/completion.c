@@ -158,6 +158,8 @@ static bool poll_installed;
 static bool poll_running;
 static bool poll_removal_deferred;
 static bool poll_explicit;
+/* The idle poll also runs while a job may print a `set -b` notice during the line. */
+static bool notice_poll;
 static long last_poll;
 static rl_hook_func_t *previous_event_hook;
 static bool suggestions_enabled;
@@ -732,7 +734,7 @@ static void highlight_work_reset(void)
     binit_path_worker_close(BINIT_PATH_HIGHLIGHT);
     highlight_wanted.size = highlight_pending.size = highlight_resolved.size = 0;
     highlight_shown_count = 0;
-    if (highlighting_poll && !suggestion_poll && !poll_explicit) remove_poll_hook();
+    if (highlighting_poll && !suggestion_poll && !poll_explicit && !notice_poll) remove_poll_hook();
     set_highlighting_poll(false);
 }
 
@@ -1141,6 +1143,87 @@ static void prepare_redisplay(void)
     prepare_resize();
 }
 
+/* With `set -b` Bash prints a finished job's notice from its SIGCHLD handler, in the middle of the line being
+   typed, and leaves the line broken. While the editor reads a line Binit holds that setting; Readline's signal
+   hook then prints the notices above the prompt and redraws the line, and any notice left is printed by Bash
+   before the next prompt, as without `set -b`. */
+extern int asynchronous_notification;
+/* Bash 5.3 takes the job to report, -1 for all; 5.2 takes no argument and ignores it. Both print only while
+   `interactive` is set, which it is not while Readline reads a line. */
+extern void notify_and_cleanup(int);
+extern int count_all_jobs(void);
+static bool notices_held, notice_hook_installed;
+static rl_hook_func_t *notice_previous_hook;
+
+static void show_job_notices(void)
+{
+    if (!notices_held || !rl_outstream) return;
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC) != 0) return;
+    // A full pipe drops the rest of a notice instead of blocking the shell.
+    fcntl(ends[1], F_SETFL, fcntl(ends[1], F_GETFL) | O_NONBLOCK);
+    fflush(stderr);
+    int saved = dup(STDERR_FILENO);
+    if (saved >= 0 && dup2(ends[1], STDERR_FILENO) >= 0) {
+        int was_interactive = interactive;
+        interactive = 1;
+        notify_and_cleanup(-1);
+        interactive = was_interactive;
+        fflush(stderr);
+        dup2(saved, STDERR_FILENO);
+    }
+    if (saved >= 0) close(saved);
+    close(ends[1]);
+    char text[8192];
+    size_t size = 0;
+    ssize_t got;
+    while (size < sizeof text && (got = read(ends[0], text + size, sizeof text - size)) > 0) size += (size_t)got;
+    close(ends[0]);
+    if (!size) return;
+    rl_clear_visible_line();
+    fwrite(text, 1, size, stderr);
+    fflush(stderr);
+    rl_on_new_line();
+    rl_forced_update_display();
+}
+
+static int notice_signal_hook(void)
+{
+    int result = notice_previous_hook ? notice_previous_hook() : 0;
+    show_job_notices();
+    return result;
+}
+
+static void hold_job_notices(void)
+{
+    if (notices_held || !asynchronous_notification || !interactive_shell || executing_builtin || running_trap ||
+        parse_and_execute_level) return;
+    asynchronous_notification = 0;
+    notices_held = true;
+    // Bash restarts the key read after SIGCHLD, so the signal hook may not run: with a job running, the
+    // idle poll looks for its notice too.
+    if (count_all_jobs() > 0) {
+        notice_poll = true;
+        install_poll_hook();
+    }
+    if (!notice_hook_installed) {
+        notice_previous_hook = rl_signal_event_hook;
+        rl_signal_event_hook = notice_signal_hook;
+        notice_hook_installed = true;
+    }
+}
+
+static void release_job_notices(void)
+{
+    if (!notices_held) return;
+    notices_held = false;
+    asynchronous_notification = 1;
+    if (notice_poll) {
+        notice_poll = false;
+        if (!suggestion_poll && !highlighting_poll && !poll_explicit) remove_poll_hook();
+    }
+}
+
 static void suggestion_redisplay(void)
 {
     // rl_redisplay runs pending signals when it finishes, so a resize can force a nested update here.
@@ -1148,6 +1231,7 @@ static void suggestion_redisplay(void)
     if (poll_removal_deferred && !poll_running) remove_poll_hook();
     history_scan_forget();
     line_snapshot_due = true;
+    hold_job_notices();
     prepare_redisplay();
     redisplay_running = true;
     if (previous_redisplay && previous_redisplay != suggestion_redisplay) previous_redisplay();
@@ -1201,6 +1285,7 @@ static void install_editor_display(void)
 
 static void remove_editor_display(void)
 {
+    release_job_notices();
     rl_voidfunc_t **display = editor_display_slot();
     if (*display == suggestion_redisplay) *display = previous_redisplay;
     previous_redisplay = NULL;
@@ -1288,7 +1373,7 @@ static void disable_suggestions(void)
 {
     suggestions_enabled = false;
     suggestion_visible = false;
-    if (suggestion_poll && !poll_explicit && !highlighting_poll) remove_poll_hook();
+    if (suggestion_poll && !poll_explicit && !highlighting_poll && !notice_poll) remove_poll_hook();
     suggestion_poll = false;
     suggestion_preview_enabled = false;
     suggestion_preview_line[0] = suggestion_preview_value[0] = '\0';
@@ -1373,7 +1458,7 @@ static void suggestion_update_poll(void)
     bool needed = suggestions_enabled &&
         ((suggestion_preview_enabled && binit_worker_has_provider()) || path_suggestion.enabled);
     if (needed) install_poll_hook();
-    if (!needed && suggestion_poll && !poll_explicit && !highlighting_poll) remove_poll_hook();
+    if (!needed && suggestion_poll && !poll_explicit && !highlighting_poll && !notice_poll) remove_poll_hook();
     suggestion_poll = needed;
 }
 
@@ -2605,6 +2690,7 @@ static void history_deprep(void)
         return;
     }
     history_deprep_running = true;
+    release_job_notices();
     local_unmatched[0] = '\0';
     shared_history.due = true;
     if (rl_outstream) {
@@ -4086,7 +4172,7 @@ static void refresh_highlighting(void)
         highlight_pending.size = 0;
     }
     if (!highlight_wanted.size || same_highlight_request(&highlight_wanted, &highlight_resolved)) {
-        if (!suggestion_poll && !poll_explicit) remove_poll_hook();
+        if (!suggestion_poll && !poll_explicit && !notice_poll) remove_poll_hook();
         set_highlighting_poll(false);
         return;
     }
@@ -4109,6 +4195,7 @@ static int poll_hook(void)
         poll_running = false;
         (*rl_signal_event_hook)();
     }
+    show_job_notices();
     bool input = pump_ready_input();
     if (poll_running || poll_removal_deferred) return 0;
     poll_running = true;
@@ -4461,7 +4548,7 @@ EXPORT int binit_complete_builtin(WORD_LIST *arguments)
     if (strcmp(action, "poll") == 0) return enable_poll();
     if (strcmp(action, "poll-off") == 0) {
         poll_explicit = false;
-        if (!suggestion_poll && !highlighting_poll) remove_poll_hook();
+        if (!suggestion_poll && !highlighting_poll && !notice_poll) remove_poll_hook();
         return EXECUTION_SUCCESS;
     }
     if (strcmp(action, "off") == 0) {disable_menu(); return EXECUTION_SUCCESS;}

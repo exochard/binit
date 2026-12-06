@@ -98,6 +98,8 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Fixed
 
+- With `set -b`, a finished job's notice no longer breaks the line being
+  typed: Binit prints it above the prompt and redraws the line.
 - Stopped marking the command word being typed as missing while a command
   begins with it: `gre` stays the command color until it is finished, and
   turns red only when no alias, function, builtin, keyword or program in

@@ -22,6 +22,17 @@ that ran. Opening a completion or history picker also hides the suggestion;
 the picker displays the actual input line. `binit editor` reports the enabled
 features and native availability.
 
+## Job notices
+
+With `set -b`, Bash reports a finished background job at once, from its
+signal handler, in the middle of the line being typed, and does not redraw
+the line. While the editor reads a line, Binit holds that setting and prints
+the notice itself: the line is cleared, `[1]+  Done  sleep 5` is printed,
+and the prompt and line are drawn again below it with their colors and
+suggestion. A notice it has not printed by the time the line ends is printed
+by Bash before the next prompt, as without `set -b`. A multi-line prompt
+keeps its upper lines above the notice. Without `set -b` nothing changes.
+
 ## When the editor looks wrong
 
 Press Ctrl-C on the line that looked wrong, then run `binit editor report`.

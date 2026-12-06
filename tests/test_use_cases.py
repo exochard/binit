@@ -201,6 +201,29 @@ def append_history(*lines):
 SHARED = "HISTFILE=$PWD/shared-history\n: > \"$HISTFILE\"\n"
 
 
+def screen_has(text):
+    def check(view):
+        if text not in view.session.text:
+            raise AssertionError(f'{text!r} not on the screen:\n{view.session.text}')
+    return check
+
+
+def row_ends_with(text):
+    """The cursor row, before the ghost text, ends with the typed `text`."""
+    def check(view):
+        typed = view.text[:view.column]
+        if not typed.endswith(text):
+            raise AssertionError(f'row {view.text!r}, expected the typed text to end with {text!r}')
+    return check
+
+
+def all_of(*checks):
+    def check(view):
+        for each in checks:
+            each(view)
+    return check
+
+
 def report_says(*lines, command=False):
     """The editor report, written by the last step to report.txt, holds each line."""
     def check(view):
@@ -248,6 +271,10 @@ CASES = [
     Case('SG14 the ghost text is drawn again after Ctrl-L clears the screen', setups=('emacs',),
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x0c', expect_ghost('atus'))]),
+    Case('IN8b with set -b a job notice prints above the prompt and the line is redrawn intact',
+         rc='set -b\n' + history_file(['git status']),
+         steps=[('sleep 0.4 &\r', None), ('git st', expect_ghost('atus')),
+                ('', after(1.0, all_of(screen_has('Done'), expect_ghost('atus'), row_ends_with('git st'))))]),
     Case('SG14b Ctrl-L clears the screen in vi insert mode too and keeps the ghost text', setups=('vi', 'dense'),
          rc='binit_complete editor keys on\n' + history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x0c', expect_ghost('atus')), ('', line_is('git st'))]),

@@ -11,7 +11,17 @@ import unittest
 from dataclasses import dataclass, field
 from typing import Callable
 
+import pyte
 from test_completion import Session
+
+# tmux asks for the cursor position with the private form of the query, which pyte does not take. pyte also
+# answers the secondary device attributes query (CSI > c) as a primary one, which tmux passes to the shell as
+# typed keys; neither Bash nor Binit asks for device attributes, so none are answered. A terminal that does
+# not answer tmux's queries makes tmux hold a lone Esc until the next key, so the tmux cases leave Esc timing
+# to a real terminal.
+_report_device_status = pyte.Screen.report_device_status
+pyte.Screen.report_device_status = lambda self, mode, private=False: _report_device_status(self, mode)
+pyte.Screen.report_device_attributes = lambda self, *args, **kwargs: None
 
 PROMPT = 'READY> '
 REPEATS = int(os.environ.get('BINIT_USE_CASE_REPEATS', '1'))
@@ -46,6 +56,15 @@ eval "$(direnv hook bash)"
 eval "$(atuin init bash --disable-up-arrow --disable-ctrl-r)"
 '''
 TOOL_COMMANDS = ('fzf', 'zoxide', 'direnv', 'atuin')
+
+# The same shell run again inside tmux, with a private server and a 10 ms escape time.
+TMUX_RC = r'''
+if [[ -z ${TMUX-} ]]; then
+    printf '%s\n' 'set -g default-terminal tmux-256color' 'set -s escape-time 10' 'set -g status off' > tmux.conf
+    export TMUX_TMPDIR=$PWD
+    exec tmux -f "$PWD/tmux.conf" new-session "bash --noprofile --rcfile '$PWD/rc' -i"
+fi
+'''
 
 SETUPS = {
     'emacs': dict(mode='emacs', extra='', ready=PROMPT),
@@ -421,6 +440,21 @@ CASES = [
                 ('\x1bc', fzf_open), ('inner', None), ('\r', None), ('pwd\r', screen_has('/sub/inner'))]),
     Case('IN10 zoxide learns a directory through its prompt hook', setups=('tools',),
          steps=[('cd sub/inner\r', None), ('cd /\r', None), ('z inner\r', None), ('pwd\r', screen_has('/sub/inner'))]),
+    Case('IN6 a nested Bash without Binit shows no ghost text or stray escapes, and the outer shell works after exit',
+         rc=history_file(['git status']),
+         steps=[('bash --norc --noprofile -i\r', None), ('echo inner-$((6*7))\r', screen_has('inner-42')),
+                ('git st', all_of(no_ghost, screen_lacks('^['), screen_lacks('[?'))), ('\x03', None),
+                ('exit\r', None), ('git st', expect_ghost('atus'))]),
+    Case('IN7 inside tmux the ghost text, colors, accepting and the menu work as outside', highlight=True,
+         setups=('emacs', 'vi'), rows=24,
+         rc=TMUX_RC + "touch alpha-1.txt alpha-2.txt\n" + history_file(['git status']),
+         steps=[('git st', all_of(expect_ghost('atus'), styles([('git', 'cyan')]))), ('\x1b[C', line_is('git status')),
+                ('\x03', None), ('cat alp', None), ('\t', menu_shows('alpha-1.txt', 'alpha-2.txt')),
+                ('\t', None), ('\r', line_is('cat alpha-2.txt '))]),
+    Case('IN9 with LANG=C ghost text and colors work, and an entry the locale cannot show is skipped', highlight=True,
+         setups=('emacs', 'vi'), rc="export LC_ALL=C LANG=C\n" + history_file(['echo hello', 'echo h\u00e9llo', 'git status']),
+         steps=[('git st', all_of(expect_ghost('atus'), styles([('git', 'cyan')]))), ('\x03', None),
+                ('echo h', expect_ghost('ello'))]),
     Case('IN9b with LANG=C a UTF-8 prompt is left to Readline and the report says why', setups=('dense',),
          rc="export LC_ALL=C LANG=C\n" + history_file(['git status']),
          steps=[('git st', no_ghost), ('\x03', None),

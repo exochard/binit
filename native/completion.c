@@ -669,14 +669,12 @@ static uint8_t highlight_command(char *name, bool quoted)
     return builtin ? HL_BUILTIN : HL_COMMAND;
 }
 
-/* Whether a keyword, builtin, alias or function name begins with the command word being typed. */
-static bool local_command_begins(const char *prefix)
+/* The last command word no local name began with; cleared when a line ends, as names may change. */
+static char local_unmatched[256];
+
+static bool local_command_scan(const char *prefix, size_t length, const char **keywords, size_t keyword_count)
 {
-    static const char *keywords[] = {"if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while",
-                                     "until", "do", "done", "function", "time", "coproc"};
-    size_t length = strlen(prefix);
-    if (!length) return false;
-    for (size_t i = 0; i < sizeof keywords / sizeof *keywords; ++i)
+    for (size_t i = 0; i < keyword_count; ++i)
         if (strncmp(keywords[i], prefix, length) == 0) return true;
     for (int i = 0; i < num_shell_builtins; ++i)
         if (shell_builtins[i].name && (shell_builtins[i].flags & BUILTIN_ENABLED) &&
@@ -692,6 +690,20 @@ static bool local_command_begins(const char *prefix)
         found = strncmp((*function)->name, prefix, length) == 0;
     free(functions);
     return found;
+}
+
+/* Whether a keyword, builtin, alias or function name begins with the command word being typed. */
+static bool local_command_begins(const char *prefix)
+{
+    static const char *keywords[] = {"if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while",
+                                     "until", "do", "done", "function", "time", "coproc"};
+    // Typing on: a word that extends one no local name began with needs no second scan.
+    size_t length = strlen(prefix);
+    if (!length) return false;
+    if (local_unmatched[0] && strncmp(prefix, local_unmatched, strlen(local_unmatched)) == 0) return false;
+    bool begins = local_command_scan(prefix, length, keywords, sizeof keywords / sizeof *keywords);
+    if (!begins && length < sizeof local_unmatched) memcpy(local_unmatched, prefix, length + 1);
+    return begins;
 }
 
 /* The lookup kind for each role: a command, a file read, an argument, the argument being typed and a
@@ -2417,9 +2429,13 @@ static bool overlay_prompt(void)
 
 /* What the editor showed for the last two lines that were accepted or interrupted. binit report prints
    the one before its own command line, so a line that looked wrong can be described after Ctrl-C. */
+/* Bash's trap strings, indexed by signal; the DEBUG trap follows the signals. Bash clears it inside
+   a function, so the shell side of binit editor report cannot read it. */
+extern char *trap_list[];
+
 struct line_snapshot {
     bool taken, interrupted;
-    char line[4097], prompt[1024], ghost[1025];
+    char line[4097], prompt[1024], ghost[1025], debug_trap[512];
     size_t end, point;
     int level, rows, columns;
     const char *keymap, *layout, *ghost_problem;
@@ -2431,7 +2447,8 @@ static size_t line_snapshot_latest;
 
 static void take_line_snapshot(bool interrupted)
 {
-    if (!line_snapshot_due || !rl_line_buffer || executing_builtin || parse_and_execute_level) return;
+    if (!line_snapshot_due || !rl_line_buffer || !interactive_shell || executing_builtin || running_trap ||
+        parse_and_execute_level) return;
     line_snapshot_due = false;
     line_snapshot_latest ^= 1u;
     struct line_snapshot *snapshot = &line_snapshots[line_snapshot_latest];
@@ -2445,6 +2462,10 @@ static void take_line_snapshot(bool interrupted)
     snapshot->point = rl_point > 0 ? (size_t)rl_point : 0;
     snprintf(snapshot->prompt, sizeof snapshot->prompt, "%s", rl_display_prompt ? rl_display_prompt : "");
     snapshot->level = get_current_prompt_level();
+    const char *debug = trap_list[NSIG];
+    // Bash keeps SIG_DFL and SIG_IGN, not strings, for a default or ignored trap.
+    snprintf(snapshot->debug_trap, sizeof snapshot->debug_trap, "%s",
+             (uintptr_t)debug <= 1u ? (debug ? "ignored" : "none") : debug);
     rl_get_screen_size(&snapshot->rows, &snapshot->columns);
     Keymap map = rl_get_keymap();
     snapshot->keymap = rl_editing_mode == 1 ? "emacs" : map == vi_movement_keymap ? "vi-command" : "vi-insert";
@@ -2465,6 +2486,7 @@ static void history_deprep(void)
         return;
     }
     history_deprep_running = true;
+    local_unmatched[0] = '\0';
     if (rl_outstream) {
         take_line_snapshot(RL_ISSTATE(RL_STATE_SIGHANDLER) != 0);
         if (RL_ISSTATE(RL_STATE_SIGHANDLER)) {
@@ -4139,17 +4161,20 @@ static void print_editor_report(void)
     static const struct {const char *name, *sequence;} keys[] = {{"tab", "\t"}, {"enter", "\r"}, {"space", " "},
         {"right", "\033[C"}, {"end", "\033[F"}, {"ctrl-f", "\006"}, {"ctrl-e", "\005"}, {"ctrl-r", "\022"},
         {"up", "\033[A"}, {"ctrl-right", "\033[1;5C"}};
-    const struct line_snapshot *snapshot = &line_snapshots[line_snapshot_latest ^ 1u];
+    // The report describes the line before its own command; run from a key or a hook, it has none.
+    const struct line_snapshot *snapshot = &line_snapshots[line_snapshot_latest];
+    if (snapshot->taken && strstr(snapshot->line, "editor report")) snapshot = &line_snapshots[line_snapshot_latest ^ 1u];
     printf("%-14s%s\n%-14s%s\n", "suggestions", suggestions_enabled ? "on" : "off",
            "highlighting", highlighting_enabled ? "on" : "off");
     if (!snapshot->taken) {
-        printf("%-14s%s\n", "line", "none recorded");
+        printf("%-14s%s\n", "line", history_deprep_active ? "none recorded" : "none recorded: suggestions and highlighting are off");
     } else {
         report_text("line", snapshot->line, snapshot->end);
         printf("%-14s%zu of %zu\n", "cursor", snapshot->point, snapshot->end);
         printf("%-14s%s\n", "ended", snapshot->interrupted ? "ctrl-c" : "enter");
         report_text("prompt", snapshot->prompt, strlen(snapshot->prompt));
         printf("%-14s%s\n", "prompt-line", snapshot->level == 2 ? "PS2" : "PS1");
+        report_text("debug-trap", snapshot->debug_trap, strlen(snapshot->debug_trap));
         printf("%-14s%d columns, %d rows\n", "screen", snapshot->columns, snapshot->rows);
         printf("%-14s%s\n", "keymap", snapshot->keymap);
         printf("%-14s%s\n", "layout", snapshot->layout[0] ? snapshot->layout : "ok");

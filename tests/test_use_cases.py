@@ -132,6 +132,29 @@ def styles(pairs):
     return check
 
 
+def ghost_shape(start, end):
+    """The ghost text starts with `start` and ends with `end` at the right margin."""
+    def check(view):
+        if not view.ghost.startswith(start) or not view.ghost.endswith(end):
+            raise AssertionError(f'ghost text {view.ghost!r}, expected {start!r}...{end!r}\nrow: {view.text!r}')
+    return check
+
+
+def screen_lacks(text):
+    def check(view):
+        if text in view.session.text:
+            raise AssertionError(f'{text!r} still on the screen:\n{view.session.text}')
+    return check
+
+
+def after(seconds, check):
+    """Waits before checking, for something that happens later on its own."""
+    def delayed(view):
+        view.session.pump(seconds)
+        check(type(view)(view.session))
+    return delayed
+
+
 def report_says(*lines, command=False):
     """The editor report, written by the last step to report.txt, holds each line."""
     def check(view):
@@ -186,6 +209,27 @@ CASES = [
          steps=[("echo 'a b'", styles([("'a", 'green')])), ('\x1b0wx', styles([('a b', 'default')]))]),
     Case('HL12 a line recalled with Up is colored at once', highlight=True, rc=history_file(["grep 'x' y"]),
          steps=[('\x1b[A', styles([('grep', 'cyan'), ("'x'", 'green')]))]),
+    Case('SG5 the ghost text continues after a Tab completion',
+         rc='touch alpha-file.txt\n' + history_file(['cat alpha-file.txt --number']),
+         steps=[('cat alp', expect_ghost('ha-file.txt --number')), ('\t', expect_ghost('--number'))]),
+    Case('SG10 multibyte text in the prefix and the suggestion', rc=history_file(['echo héllo wörld ✓']),
+         steps=[('echo hé', expect_ghost('llo wörld ✓'))]),
+    Case('SG11 a suggestion past the right margin is cut with an ellipsis and accepted whole',
+         rc=history_file([': ' + 'a' * 60 + ' ' + 'b' * 40]),
+         steps=[(': ' + 'a' * 60, ghost_shape(' bbbb', '…')),
+                ('\x1b[C', None), ('\x03', None)]),
+    Case('SG13 Enter leaves only the command in the scrollback', rc=history_file(['echo left-behind']),
+         steps=[('echo le', expect_ghost('ft-behind')), ('\r', screen_lacks('ft-behind'))]),
+    Case('HL3 quoting styles', highlight=True,
+         steps=[('''echo "a $(id -u) b" $'c\\n' `id`''', styles([('"a', 'green'), ("$'c", 'green')]))]),
+    Case('HL5 command position after separators', highlight=True,
+         steps=[('true && grep x || sort; uniq & wc', styles([('grep', 'cyan'), ('sort', 'cyan'), ('uniq', 'cyan'), ('wc', 'cyan')]))]),
+    Case('ED4 a bracketed paste of two lines is colored on both rows', highlight=True, setups=('emacs', 'dense'),
+         steps=[('\x1b[200~grep one x\nsort two\x1b[201~', styles([('sort', 'cyan'), ('two', 'default')]))]),
+    # With `set -b` Bash itself prints the job notice inside the line being typed and does not redraw it.
+    Case('IN8 a background job that ends while typing leaves the line and ghost text intact',
+         rc=history_file(['git status']),
+         steps=[('sleep 0.4 &\r', None), ('git st', expect_ghost('atus')), ('', after(1.0, expect_ghost('atus')))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),

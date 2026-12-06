@@ -4173,7 +4173,7 @@ static void print_editor_report(void)
     printf("%-14s%s\n%-14s%s\n", "suggestions", suggestions_enabled ? "on" : "off",
            "highlighting", highlighting_enabled ? "on" : "off");
     if (!snapshot->taken) {
-        printf("%-14s%s\n", "line", history_deprep_active ? "none recorded" : "none recorded: suggestions and highlighting are off");
+        printf("%-14s%s\n", "line", history_deprep_active ? "none recorded" : "none recorded, suggestions and highlighting are off");
     } else {
         report_text("line", snapshot->line, snapshot->end);
         printf("%-14s%zu of %zu\n", "cursor", snapshot->point, snapshot->end);

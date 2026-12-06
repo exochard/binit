@@ -28,7 +28,7 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
   searches these descriptions.
 - Tab on a pattern such as `*.log` lists the files it matches; `*` in that
   menu inserts all of them. A pattern without matches is retried with a
-  trailing `*`.
+  trailing `*`. A word ending in fzf's `**` trigger is left to fzf.
 - Added a fallback to the completion menu: when no candidate begins with the
   typed word, Tab opens the menu filtered by that text as a substring, then
   as letters in order.

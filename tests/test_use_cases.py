@@ -6,6 +6,7 @@ fails the case.
 """
 import os
 import re
+import shutil
 import unittest
 from dataclasses import dataclass, field
 from typing import Callable
@@ -34,10 +35,23 @@ bind -m vi-insert -x '"\C-t": :'
 bind -m vi-insert -x '"\ec": :'
 '''
 
+# Tools many shells load, each with a private home and without the user's own settings for them.
+TOOLS = r'''
+export HOME=$PWD XDG_CONFIG_HOME=$PWD/.config XDG_DATA_HOME=$PWD/.local/share XDG_STATE_HOME=$PWD/.local/state
+unset ${!FZF_@} ${!ATUIN_@} ${!_ZO_@}
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" sub/inner
+eval "$(fzf --bash)"
+eval "$(zoxide init bash)"
+eval "$(direnv hook bash)"
+eval "$(atuin init bash --disable-up-arrow --disable-ctrl-r)"
+'''
+TOOL_COMMANDS = ('fzf', 'zoxide', 'direnv', 'atuin')
+
 SETUPS = {
     'emacs': dict(mode='emacs', extra='', ready=PROMPT),
     'vi': dict(mode='vi', extra='', ready=PROMPT),
     'dense': dict(mode='vi', extra=None, ready='❯ ' + PROMPT),
+    'tools': dict(mode='vi', extra=TOOLS, ready=PROMPT),
 }
 SUGGESTIONS = 'binit_complete editor suggestions on\n'
 HIGHLIGHTING = 'binit_complete editor highlighting on\n'
@@ -196,6 +210,21 @@ def append_history(*lines):
         with open(session.directory / 'shared-history', 'a') as stream:
             stream.write(''.join(f'{line}\n' for line in lines))
     return act
+
+
+def fzf_open(view):
+    """fzf's finder is on the screen, showing its match count."""
+    if not re.search(r'\b\d+/\d+\b', view.session.text) or '>' not in view.session.text:
+        raise AssertionError(f'fzf is not open:\n{view.session.text}')
+
+
+def file_has(name, text):
+    def check(view):
+        path = view.session.directory / name
+        found = path.read_text(errors='replace') if path.exists() else ''
+        if text not in found:
+            raise AssertionError(f'{text!r} not in {name}: {found[-500:]!r}')
+    return check
 
 
 def rewrite_history(*lines):
@@ -360,6 +389,21 @@ CASES = [
          rc="HISTFILE=$PWD/shared-history\nrm -f \"$HISTFILE\"\n",
          steps=[('\r', None), (append_history('echo created-later'), None), ('\r', None),
                 ('echo created-', expect_ghost('later'))]),
+    Case('IN2 atuin records commands through its preexec hook while suggestions and colors work',
+         highlight=True, setups=('tools',), rc=history_file(['git status']),
+         steps=[('git st', expect_ghost('atus')), ('\x03', None), ('echo atuin-seen\r', None),
+                ('atuin history list --cmd-only > atuin.txt\r', file_has('atuin.txt', 'echo atuin-seen')),
+                ('grep x', styles([('grep', 'cyan')]))]),
+    Case("CP7 fzf's ** Tab opens fzf, and the picked file is inserted", setups=('tools',),
+         rc='touch alpha-file.txt beta-file.txt\n',
+         steps=[('cat **\t', all_of(fzf_open, screen_lacks('? keys'))), ('alpha-f', None),
+                ('\r', line_is('cat alpha-file.txt '))]),
+    Case("CP7b fzf's Ctrl-T inserts a file and Alt-C changes directory", setups=('tools',),
+         rc='touch alpha-file.txt beta-file.txt\n',
+         steps=[('\x14', fzf_open), ('alpha-f', None), ('\r', line_is('alpha-file.txt ')), ('\x03', None),
+                ('\x1bc', fzf_open), ('inner', None), ('\r', None), ('pwd\r', screen_has('/sub/inner'))]),
+    Case('IN10 zoxide learns a directory through its prompt hook', setups=('tools',),
+         steps=[('cd sub/inner\r', None), ('cd /\r', None), ('z inner\r', None), ('pwd\r', screen_has('/sub/inner'))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),
@@ -383,7 +427,8 @@ CASES = [
 ]
 
 
-KEY = re.compile(r'\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|.', re.S)
+# Alt with a letter is one key; write Esc and a vi command as separate steps.
+KEY = re.compile(r'\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|\x1b[a-z]|.', re.S)
 
 
 def type_keys(session, keys, delay):
@@ -426,6 +471,8 @@ class UseCaseTests(unittest.TestCase):
             for speed, delay in SPEEDS.items():
                 for attempt in range(REPEATS):
                     with self.subTest(case=case.id, setup=setup, speed=speed, attempt=attempt):
+                        if setup == 'tools' and not all(map(shutil.which, TOOL_COMMANDS)):
+                            self.skipTest('needs ' + ', '.join(TOOL_COMMANDS))
                         options = SETUPS[setup]
                         extra = dense_rc() if options['extra'] is None else options['extra']
                         enable = HIGHLIGHTING if case.highlight else ''

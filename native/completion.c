@@ -3198,6 +3198,13 @@ static bool glob_menu(struct context *ctx)
     memcpy(word, ctx->line + start, (size_t)(end - start));
     word[end - start] = '\0';
     if (strpbrk(word, "'\"$`") || !unquoted_glob_pattern_p(word)) return false;
+    // fzf's completion opens its own finder for a word ending with its trigger, `**` by default.
+    if (find_function("_fzf_complete")) {
+        const char *trigger = get_string_value("FZF_COMPLETION_TRIGGER");
+        if (!trigger) trigger = "**";
+        size_t length = strlen(trigger), typed = strlen(word);
+        if (typed >= length && strcmp(word + typed - length, trigger) == 0) return false;
+    }
     // As Bash's glob-complete-word does, a pattern that matches nothing is tried again with `*` after it.
     char **matches = NULL;
     size_t count = 0;

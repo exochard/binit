@@ -49,6 +49,8 @@ would expand it to, following `nocaseglob`, `dotglob`, `extglob` and
 `globstar`. A pattern that matches nothing is tried again with `*` after it,
 as Bash's `glob-complete-word` does. Enter puts the chosen file in place of
 the pattern and `*` puts every match, each quoted as one word.
+With fzf's completion loaded, a word ending in its trigger (`**` unless
+`FZF_COMPLETION_TRIGGER` sets another) is left to fzf, which opens its finder.
 
 Resizing closes the menu while preserving input. Terminal control characters
 in candidates are escaped for display; insertion retains the original value.

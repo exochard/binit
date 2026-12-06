@@ -1176,10 +1176,13 @@ static void prepare_resize(void)
     seen_columns = columns;
     if (!resized || !resizing() || !rl_outstream) return;
     // Return to the start of the prompt and clear below, as Readline's own resize handling does, so the
-    // forced update replaces the old lines.  Terminals reflow wrapped input, so the new width places it.
+    // forced update replaces the old lines.  Terminals reflow wrapped input and the prompt's earlier lines,
+    // so the new width places both: a first line wider than the new width now spans several rows.
     struct binit_layout layout;
     int lines = current_layout(&layout, &rows, &columns) ? layout.cursor.row : 0;
-    for (const char *p = rl_display_prompt; p && *p; ++p) lines += *p == '\n';
+    int prompt_rows = binit_prompt_rows(rl_display_prompt ? rl_display_prompt : "", columns);
+    if (prompt_rows >= 0) lines += prompt_rows;
+    else for (const char *p = rl_display_prompt; p && *p; ++p) lines += *p == '\n';
     if (lines > 0) fprintf(rl_outstream, "\033[%dA", lines);
     fputs("\r\033[J", rl_outstream);
     // A foreign hook can redisplay while SIGWINCH is pending. Its ordinary update

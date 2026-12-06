@@ -37,13 +37,43 @@ int binit_cells(const char *text, size_t size)
 
 /* Readline cuts the prompt at the last newline anywhere in it and treats SOH..STX as zero width.
    A stray STX after that cut (its SOH was before the newline) is a control character: -1. */
+static int prompt_span_cells(const char *p, const char *end);
+
 int binit_prompt_cells(const char *prompt)
 {
     size_t length = strnlen(prompt, 8193);
     if (length > 8192) return -1;
     const char *newline = strrchr(prompt, '\n');
-    const char *p = newline ? newline + 1 : prompt;
-    const char *end = prompt + length;
+    return prompt_span_cells(newline ? newline + 1 : prompt, prompt + length);
+}
+
+int binit_prompt_rows(const char *prompt, int columns)
+{
+    size_t length = strnlen(prompt, 8193);
+    if (length > 8192 || columns < 1) return -1;
+    const char *last = strrchr(prompt, '\n');
+    int rows = 0;
+    for (const char *start = prompt; last && start <= last;) {
+        const char *newline = memchr(start, '\n', (size_t)(last - start) + 1);
+        // A carriage return goes back to the line's first column, so the widest piece sets its rows.
+        int cells = 0;
+        for (const char *piece = start; piece <= newline;) {
+            const char *stop = memchr(piece, '\r', (size_t)(newline - piece));
+            if (!stop) stop = newline;
+            int width = prompt_span_cells(piece, stop);
+            if (width < 0) return -1;
+            if (width > cells) cells = width;
+            piece = stop + 1;
+        }
+        // A line exactly as wide as the terminal leaves the cursor at its margin; the newline then takes one row.
+        rows += cells == 0 ? 1 : (cells + columns - 1) / columns;
+        start = newline + 1;
+    }
+    return rows;
+}
+
+static int prompt_span_cells(const char *p, const char *end)
+{
     int width = 0;
     while (p < end) {
         if (*p == '\001') {

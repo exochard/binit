@@ -99,6 +99,10 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Fixed
 
+- Resizing a terminal that reflows text, such as Kitty or tmux, no longer
+  leaves clipped copies of a multi-line prompt's first line on screen.
+  The redraw now counts the rows that line takes at the new width, and
+  handles a prompt that ends its first line with `\r\n`.
 - With `set -b`, a finished job's notice no longer breaks the line being
   typed: Binit prints it above the prompt and redraws the line.
 - Stopped marking the command word being typed as missing while a command

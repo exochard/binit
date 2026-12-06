@@ -21,6 +21,8 @@ struct binit_layout {
 int binit_cells(const char *text, size_t size);
 /* Cells of the prompt's last line, or -1 when it holds unmeasurable escapes. */
 int binit_prompt_cells(const char *prompt);
+/* Terminal rows the prompt's lines before its last take at columns, or -1 when they hold unmeasurable escapes. */
+int binit_prompt_rows(const char *prompt, int columns);
 /* Lays out line after prompt_cells cells the way Readline wraps it; false when it cannot be trusted. */
 bool binit_layout(int prompt_cells, int columns, const char *line, size_t size, size_t point, struct binit_layout *out);
 /* Bytes of the longest whole-character prefix within cells; *used receives its width. */

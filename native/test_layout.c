@@ -105,6 +105,21 @@ static void test_prompt(void)
     assert(binit_prompt_cells("\001a\002\n\001b\002x") == 1);
     assert(binit_prompt_cells("\xff") == -1 && binit_prompt_cells("\t") == -1 && binit_prompt_cells("") == 0);
     assert(binit_prompt_cells("\xe7\x95\x8c> ") == 4);
+    /* Rows of the lines before the last, after the terminal reflows them to the new width. */
+    assert(binit_prompt_rows("> ", 80) == 0);
+    assert(binit_prompt_rows("~/p [main]\n> ", 80) == 1);
+    assert(binit_prompt_rows("~/p [main]\n> ", 4) == 3);
+    assert(binit_prompt_rows("abcd\n> ", 4) == 1);
+    assert(binit_prompt_rows("abcde\n> ", 4) == 2);
+    assert(binit_prompt_rows("\n\n> ", 10) == 2);
+    assert(binit_prompt_rows("\001\033[36m\002~/project\001\033[0m\002\n\001\033[35m\002> ", 5) == 2);
+    assert(binit_prompt_rows("\033[36mab\033[0m\ncd\n> ", 1) == 4);
+    assert(binit_prompt_rows("\xe7\x95\x8c\xe7\x95\x8c\n> ", 3) == 2);
+    assert(binit_prompt_rows("\033]0;t\007ab\n> ", 80) == -1);
+    assert(binit_prompt_rows("a\n> ", 0) == -1);
+    assert(binit_prompt_rows("~/p [main]\r\n> ", 4) == 3);
+    assert(binit_prompt_rows("abcdef\rxy\r\n> ", 4) == 2);
+    assert(binit_prompt_rows("\001\033[36m\002~/project\001\033[0m\002\r\n\001\033[35m\002> ", 5) == 2);
     static char big[8200];
     memset(big, 'a', sizeof big - 1);
     assert(binit_prompt_cells(big) == -1);

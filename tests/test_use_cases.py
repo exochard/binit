@@ -5,6 +5,7 @@ BINIT_USE_CASE_REPEATS to run each combination several times; one failure
 fails the case.
 """
 import os
+import re
 import unittest
 from dataclasses import dataclass, field
 from typing import Callable
@@ -15,9 +16,28 @@ PROMPT = 'READY> '
 REPEATS = int(os.environ.get('BINIT_USE_CASE_REPEATS', '1'))
 SPEEDS = {'burst': None, 'typed': .03, 'slow': .2}
 
+# A setup like many real ones: vi mode, a two-line colored prompt built by a PROMPT_COMMAND array, a
+# DEBUG trap such as bash-preexec installs for atuin, key bindings such as fzf adds, and a long history.
+DENSE = r'''
+bind 'set completion-ignore-case on'
+bind 'set show-all-if-ambiguous on'
+bind 'set menu-complete-display-prefix on'
+bind 'set keyseq-timeout 50'
+HISTCONTROL=ignoreboth:erasedups
+__dense_status() { __dense_last=$?; }
+__dense_prompt() { PS1='\[\e[36m\]\w \[\e[90m\][main ?1]\[\e[0m\]\n\[\e[37m\]❯\[\e[0m\] READY> '; }
+__dense_seen=()
+__dense_preexec() { [[ $BASH_COMMAND == __dense_* || $BASH_COMMAND == 'history -a' ]] || __dense_seen+=("$BASH_COMMAND"); }
+trap '__dense_preexec' DEBUG
+PROMPT_COMMAND=(__dense_status 'history -a' __dense_prompt)
+bind -m vi-insert -x '"\C-t": :'
+bind -m vi-insert -x '"\ec": :'
+'''
+
 SETUPS = {
-    'emacs': dict(mode='emacs', extra=''),
-    'vi': dict(mode='vi', extra=''),
+    'emacs': dict(mode='emacs', extra='', ready=PROMPT),
+    'vi': dict(mode='vi', extra='', ready=PROMPT),
+    'dense': dict(mode='vi', extra=None, ready='❯ ' + PROMPT),
 }
 SUGGESTIONS = 'binit_complete editor suggestions on\n'
 HIGHLIGHTING = 'binit_complete editor highlighting on\n'
@@ -73,9 +93,14 @@ class Case:
     id: str
     steps: list
     rc: str = ''
-    setups: tuple = ('emacs', 'vi')
+    setups: tuple = ('emacs', 'vi', 'dense')
     highlight: bool = False
     suggestions: bool = True
+    framework: bool = False
+
+
+def dense_rc():
+    return DENSE + history_file([f'make target-{i}' for i in range(20000)])
 
 
 def history_file(lines):
@@ -107,6 +132,23 @@ def styles(pairs):
     return check
 
 
+def report_says(*lines, command=False):
+    """The editor report, written by the last step to report.txt, holds each line."""
+    def check(view):
+        directory = view.session.directory
+        path = directory / 'report.txt'
+        if command and path.exists():
+            # binit editor report prints the path of the file it wrote.
+            path = directory / path.read_text().strip()
+        if not path.is_file():
+            raise AssertionError(f'no report at {path}')
+        text = path.read_text()
+        for line in lines:
+            if line not in text:
+                raise AssertionError(f'{line!r} not in the report:\n{text}')
+    return check
+
+
 CASES = [
     Case('SG1 a match older than the newest 1000 entries',
          rc=history_file(['git status'] + [f'echo filler {i}' for i in range(3000)]),
@@ -133,14 +175,46 @@ CASES = [
          steps=[("echo 'a\r", None), ("b' | grep x", styles([("b'", 'green'), ('grep', 'cyan')]))]),
     Case('HL8d after Ctrl-C at PS2 the next command starts fresh', highlight=True,
          steps=[("echo 'a\r", None), ('\x03', None), ('grep x', styles([('grep', 'cyan')]))]),
+    # Readline binds Ctrl-L to self-insert in vi insert mode, so this is an Emacs case.
+    Case('SG14 the ghost text is drawn again after Ctrl-L clears the screen', setups=('emacs',),
+         rc=history_file(['git status']),
+         steps=[('git st', expect_ghost('atus')), ('\x0c', expect_ghost('atus'))]),
+    Case('HL11 colors follow a deleted word', highlight=True, setups=('emacs', 'dense'),
+         steps=[("grep 'x", styles([("'x", 'green')])), ('\x7f\x7f', None),
+                ('y | sort', styles([('y', 'default'), ('sort', 'cyan')]))]),
+    Case('HL11b colors follow a vi command-mode edit', highlight=True, setups=('vi', 'dense'),
+         steps=[("echo 'a b'", styles([("'a", 'green')])), ('\x1b0wx', styles([('a b', 'default')]))]),
+    Case('HL12 a line recalled with Up is colored at once', highlight=True, rc=history_file(["grep 'x' y"]),
+         steps=[('\x1b[A', styles([('grep', 'cyan'), ("'x'", 'green')]))]),
+    Case('RP1 the editor report describes the interrupted line before it',
+         rc=history_file(['git status']),
+         steps=[('git st', expect_ghost('atus')), ('\x03', None),
+                ('builtin binit_complete editor report > report.txt\r',
+                 report_says("line          'git st'", 'cursor        6 of 6', 'ended         ctrl-c',
+                             'layout        ok', "suggestion    'atus'", 'prompt-line   PS1'))]),
+    Case('RP2 the editor report gives the reason when no suggestion shows',
+         steps=[('echo nothing-like-this', no_ghost), ('\x03', None),
+                ('builtin binit_complete editor report > report.txt\r', report_says('suggestion    none: no-match'))]),
+    Case('RP3 the editor report lists the colors of the line', highlight=True,
+         steps=[("echo 'a", None), ('\x03', None),
+                ('builtin binit_complete editor report > report.txt\r', report_says("0-4 builtin    'echo'", "5-7 string     '\\'a'"))]),
+    Case('RP4 binit editor report writes the file and prints its path', framework=True, setups=('emacs',),
+         rc='XDG_STATE_HOME=$PWD/state\n',
+         steps=[('echo before', None), ('\x03', None),
+                ('binit editor report > report.txt\r',
+                 report_says("line          'echo before'", 'bash          5.', "ps1           '${BINIT_PROMPT_TEXT}READY> '", command=True))]),
 ]
 
 
+KEY = re.compile(r'\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Z]|.', re.S)
+
+
 def type_keys(session, keys, delay):
+    """Sends keys one at a time; a terminal sends each key's escape sequence in one write."""
     if delay is None:
         session.send(keys)
         return
-    for key in keys:
+    for key in KEY.findall(keys):
         session.send(key)
         session.pump(delay)
 
@@ -169,10 +243,11 @@ class UseCaseTests(unittest.TestCase):
                 for attempt in range(REPEATS):
                     with self.subTest(case=case.id, setup=setup, speed=speed, attempt=attempt):
                         options = SETUPS[setup]
+                        extra = dense_rc() if options['extra'] is None else options['extra']
                         enable = HIGHLIGHTING if case.highlight else ''
-                        with Session(extra=options['extra'] + case.rc + (SUGGESTIONS if case.suggestions else '') + enable, mode=options['mode'],
-                                     values=0) as session:
-                            session.wait(lambda: session.screen.display[session.screen.cursor.y].startswith(PROMPT))
+                        with Session(extra=extra + case.rc + (SUGGESTIONS if case.suggestions else '') + enable, mode=options['mode'],
+                                     values=0, framework=case.framework) as session:
+                            session.wait(lambda: session.screen.display[session.screen.cursor.y].startswith(options['ready']))
                             for keys, check in case.steps:
                                 type_keys(session, keys, delay)
                                 if check is None:

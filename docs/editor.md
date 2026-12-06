@@ -22,6 +22,20 @@ that ran. Opening a completion or history picker also hides the suggestion;
 the picker displays the actual input line. `binit editor` reports the enabled
 features and native availability.
 
+## When the editor looks wrong
+
+Press Ctrl-C on the line that looked wrong, then run `binit editor report`.
+It saves what the editor showed for that line to a file under
+`$XDG_STATE_HOME/binit/reports` and prints the file's path. The report holds
+the line and cursor, the prompt and its row (PS1 or PS2), the screen size,
+the keymap, the colors of each word, the suggestion or the reason there was
+none (`cursor-not-at-end`, `no-match`, `continuation-line`...), why the
+overlays were left to Readline when they were (`prompt-has-unmarked-escapes`,
+`line-taller-than-screen`...), the Readline settings and keys Binit reads,
+the versions, `PROMPT_COMMAND`, the DEBUG trap and the plugins. The file
+contains the typed line, so it is readable only by you and stays on the
+machine until you share it.
+
 ## Abbreviations
 
 An abbreviation is a command name that expands as you type, as in fish.

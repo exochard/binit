@@ -116,7 +116,7 @@ pub(super) fn complete() -> Result<()> {
             ["completions", "list" | "enable" | "disable", "--plugin"] => &["@live"],
             ["completions", "unregister"] => &["@completions"],
             ["completion"] => &["on", "off", "status"],
-            ["editor"] => &["status"],
+            ["editor"] => &["status", "report"],
             ["on" | "off"] => &["before-load", "after-load"],
             ["on" | "off", "before-load" | "after-load"] | ["report" | "load" | "unload"] => {
                 &["@live"]
@@ -323,7 +323,9 @@ pub(super) fn handle(args: &[OsString]) -> Result<bool> {
         Some("completion") => {
             "usage: binit completion [on|off|status]\n\nRequires an initialized shell."
         }
-        Some("editor") => "usage: binit editor [status]\n\nRequires an initialized shell.",
+        Some("editor") => {
+            "usage: binit editor [status|report]\n\nreport saves what the editor showed for the previous line.\nRequires an initialized shell."
+        }
         Some("logs") => {
             "usage: binit logs [--json]\n\nSet BINIT_LOGS=1 before initializing Binit to record lifecycle events."
         }

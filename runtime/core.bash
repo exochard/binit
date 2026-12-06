@@ -622,6 +622,35 @@ __binit_complete() {
     return 1
 }
 
+# Saves what the editor showed for the line before this command, with the settings that shape it, and
+# prints the file's path. The file stays on this machine; it holds the typed line and the prompt.
+__binit_editor_report() {
+    local __binit_report_dir=${XDG_STATE_HOME:-$HOME/.local/state}/binit/reports __binit_report_file
+    local __binit_report_version __binit_report_hooks __binit_report_trap __binit_report_plugins='' __binit_report_id
+    printf -v __binit_report_file '%s/editor-%(%Y%m%d-%H%M%S)T-%s.txt' "$__binit_report_dir" -1 "$$"
+    __binit_report_version=$(command "$__binit_manager" --version 2>/dev/null) || __binit_report_version=unknown
+    __binit_report_hooks=$(declare -p PROMPT_COMMAND 2>/dev/null) || __binit_report_hooks=unset
+    __binit_report_trap=$(trap -p DEBUG)
+    for __binit_report_id in "${!__binit_state[@]}"; do
+        __binit_report_plugins+=" $__binit_report_id=${__binit_state[$__binit_report_id]}"
+    done
+    (
+        umask 077
+        mkdir -p -- "$__binit_report_dir" || exit 1
+        {
+            printf '%-14s%s\n' binit "$__binit_report_version" bash "$BASH_VERSION" term "${TERM-}" \
+                locale "${LC_ALL:-${LC_CTYPE:-${LANG-}}}" plugins "${__binit_report_plugins# }" \
+                prompt-hooks "$__binit_report_hooks" debug-trap "${__binit_report_trap:-none}"
+            printf '%-14s%s\n' ps1 "${PS1@Q}" ps2 "${PS2@Q}"
+            builtin binit_complete editor report
+        } > "$__binit_report_file"
+    ) || {
+        printf 'binit: cannot write %s\n' "$__binit_report_file" >&2
+        return 1
+    }
+    printf '%s\n' "$__binit_report_file"
+}
+
 __binit_has_completion() {
     builtin binit_complete status >/dev/null 2>&1
 }
@@ -904,12 +933,12 @@ binit() {
             return 1
         fi
     elif [[ ${1-} == editor ]]; then
-        if (( $# > 2 )) || [[ ${2-status} != status ]]; then
-            printf 'usage: binit editor [status]\n' >&2
+        if (( $# > 2 )) || [[ ! ${2-status} =~ ^(status|report)$ ]]; then
+            printf 'usage: binit editor [status|report]\n' >&2
             return 2
         fi
         if __binit_has_completion; then
-            builtin binit_complete editor status
+            if [[ ${2-status} == report ]]; then __binit_editor_report; else builtin binit_complete editor status; fi
         else
             printf 'binit: native editor unavailable in this shell\n' >&2
             return 1

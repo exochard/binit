@@ -185,6 +185,12 @@ static bool highlighting_enabled;
 static char entered_lines[4096];
 static size_t entered_length;
 static bool entered_known;
+/* The colors of the last painted line, for binit report. */
+static uint8_t painted_colors[4096];
+static size_t painted_length;
+/* Set by each redisplay: Bash can leave the input twice after Ctrl-C, and the second time the overlays
+   are already erased, so only the first exit from a line is recorded. */
+static bool line_snapshot_due;
 static bool overlay_prompt(void);
 static bool highlighting_poll;
 static bool suggestion_visible, ghost_on_blank_row;
@@ -435,6 +441,18 @@ static const char *history_suggestion(void)
     return NULL;
 }
 
+/* Why no suggestion shows for the current line, for binit report. */
+static const char *suggestion_problem(void)
+{
+    if (!suggestions_enabled) return "suggestions-off";
+    if (get_current_prompt_level() != 1) return "continuation-line";
+    if (rl_end <= 0) return "empty-line";
+    if (rl_point != rl_end) return "cursor-not-at-end";
+    if (rl_end > suggestion_limit) return "line-over-BINIT_SUGGESTION_LIMIT";
+    if (binit_cells(rl_line_buffer, (size_t)rl_end) < 0) return "line-has-control-characters";
+    return "no-match";
+}
+
 static int mode_cells(void)
 {
     if (!option("show-mode-in-prompt") || rl_display_prompt != rl_prompt) return 0;
@@ -445,19 +463,29 @@ static int mode_cells(void)
 }
 
 /* Where Readline has drawn the line, or false when the overlays cannot be placed with confidence. */
+/* Why the last current_layout call left the line to Readline, for binit report. */
+static const char *layout_problem = "";
+
 static bool current_layout(struct binit_layout *layout, int *rows, int *columns)
 {
     const char *up = rl_get_termcap("up");
+    layout_problem = "terminal-cannot-move-up";
     if (!rl_line_buffer || !rl_instream || !up || !*up) return false;
     rl_get_screen_size(rows, columns); /* Readline wraps at its own idea of the width */
     int prompt = binit_prompt_cells(rl_display_prompt ? rl_display_prompt : ""), mode = mode_cells();
+    layout_problem = prompt < 0 ? "prompt-has-unmarked-escapes" : "mode-string-has-unmarked-escapes";
     if (prompt < 0 || mode < 0) return false;
     // Readline marks an edited history line with '*' before the prompt.
     if (option("mark-modified-lines") && current_history() && rl_undo_list) ++prompt;
-    if (!binit_layout(prompt + mode, *columns, rl_line_buffer, (size_t)rl_end, (size_t)rl_point, layout) || layout->rows > *rows - 1)
-        return false;
+    layout_problem = "line-has-tabs-or-control-characters";
+    if (!binit_layout(prompt + mode, *columns, rl_line_buffer, (size_t)rl_end, (size_t)rl_point, layout)) return false;
+    layout_problem = "line-taller-than-screen";
+    if (layout->rows > *rows - 1) return false;
     // In horizontal-scroll mode Readline scrolls a long line instead of wrapping it.
-    return !option("horizontal-scroll-mode") || (layout->rows == 1 && layout->end.column < *columns - 1);
+    layout_problem = "horizontal-scroll-mode";
+    if (option("horizontal-scroll-mode") && (layout->rows != 1 || layout->end.column >= *columns - 1)) return false;
+    layout_problem = "";
+    return true;
 }
 
 /* The overlays are drawn after Readline's redisplay and only ever move relative to Readline's cursor:
@@ -820,6 +848,8 @@ static bool paint_colors(const struct binit_layout *layout, int columns, int *ro
     } else if (alias_context_unknown(text)) memset(colors, 0, (size_t)rl_end);
     else if (!binit_highlight(text, length, all)) return false;
     if (highlighting_errors) binit_highlight_errors(text, length, all);
+    memcpy(painted_colors, colors, (size_t)rl_end);
+    painted_length = (size_t)rl_end;
     move_to(row, 0, layout->column[0]);
     unsigned int color = 0;
     bool styled_plain = highlight_overrides[HL_PLAIN][0] != '\0';
@@ -955,6 +985,7 @@ static void suggestion_redisplay(void)
     if (redisplay_running) {prepare_resize(); rl_redisplay(); return;}
     if (poll_removal_deferred && !poll_running) remove_poll_hook();
     history_scan_forget();
+    line_snapshot_due = true;
     prepare_redisplay();
     redisplay_running = true;
     if (previous_redisplay && previous_redisplay != suggestion_redisplay) previous_redisplay();
@@ -2353,6 +2384,49 @@ static bool overlay_prompt(void)
     return level == 1 || (level == 2 && entered_known && entered_length > 0);
 }
 
+/* What the editor showed for the last two lines that were accepted or interrupted. binit report prints
+   the one before its own command line, so a line that looked wrong can be described after Ctrl-C. */
+struct line_snapshot {
+    bool taken, interrupted;
+    char line[4097], prompt[1024], ghost[1025];
+    size_t end, point;
+    int level, rows, columns;
+    const char *keymap, *layout, *ghost_problem;
+    bool colored;
+    uint8_t colors[4096];
+};
+static struct line_snapshot line_snapshots[2];
+static size_t line_snapshot_latest;
+
+static void take_line_snapshot(bool interrupted)
+{
+    if (!line_snapshot_due || !rl_line_buffer || executing_builtin || parse_and_execute_level) return;
+    line_snapshot_due = false;
+    line_snapshot_latest ^= 1u;
+    struct line_snapshot *snapshot = &line_snapshots[line_snapshot_latest];
+    size_t end = rl_end > 0 ? (size_t)rl_end : 0;
+    if (end >= sizeof snapshot->line) end = sizeof snapshot->line - 1;
+    snapshot->taken = true;
+    snapshot->interrupted = interrupted;
+    memcpy(snapshot->line, rl_line_buffer, end);
+    snapshot->line[end] = '\0';
+    snapshot->end = end;
+    snapshot->point = rl_point > 0 ? (size_t)rl_point : 0;
+    snprintf(snapshot->prompt, sizeof snapshot->prompt, "%s", rl_display_prompt ? rl_display_prompt : "");
+    snapshot->level = get_current_prompt_level();
+    rl_get_screen_size(&snapshot->rows, &snapshot->columns);
+    Keymap map = rl_get_keymap();
+    snapshot->keymap = rl_editing_mode == 1 ? "emacs" : map == vi_movement_keymap ? "vi-command" : "vi-insert";
+    struct binit_layout layout;
+    int rows, columns;
+    snapshot->layout = current_layout(&layout, &rows, &columns) ? "" : layout_problem;
+    const char *suffix = history_suggestion();
+    snprintf(snapshot->ghost, sizeof snapshot->ghost, "%s", suffix ? suffix : "");
+    snapshot->ghost_problem = suffix ? suggestion_visible ? "" : "found-but-not-drawn" : suggestion_problem();
+    snapshot->colored = colors_painted && painted_length == end;
+    if (snapshot->colored) memcpy(snapshot->colors, painted_colors, end);
+}
+
 static void history_deprep(void)
 {
     if (history_deprep_running) {
@@ -2361,6 +2435,7 @@ static void history_deprep(void)
     }
     history_deprep_running = true;
     if (rl_outstream) {
+        take_line_snapshot(RL_ISSTATE(RL_STATE_SIGHANDLER) != 0);
         if (RL_ISSTATE(RL_STATE_SIGHANDLER)) {
             // After ^C the column is unknown, so the one place that saves and restores the cursor is here.
             if (suggestion_visible) fputs("\033[J", rl_outstream);
@@ -3983,6 +4058,96 @@ static int enable_menu(void)
     return EXECUTION_SUCCESS;
 }
 
+/* A value quoted on one line, with control characters and quotes escaped. */
+static void report_quoted(const char *text, size_t length)
+{
+    putchar('\'');
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)text[i];
+        if (c == '\\' || c == '\'') printf("\\%c", c);
+        else if (c < 0x20 || c == 0x7f) printf("\\x%02x", c);
+        else putchar(c);
+    }
+    puts("'");
+}
+
+static void report_text(const char *name, const char *text, size_t length)
+{
+    printf("%-14s", name);
+    report_quoted(text, length);
+}
+
+static const char *binding_name(rl_command_func_t *function)
+{
+    if (!function) return "unbound";
+    if (function == native_complete) return "binit-complete";
+    if (function == history_tab) return "binit-history-or-complete";
+    if (function == accept_or_forward_char || function == accept_or_self_insert || function == accept_or_end_of_line)
+        return "binit-accept-suggestion";
+    if (function == accept_word_or_forward_word) return "binit-accept-word";
+    if (function == binit_history_search) return "binit-history-search";
+    static char name[64];
+    const char **names = rl_funmap_names();
+    const char *found = "shell-command-or-other";
+    for (size_t i = 0; names && names[i]; ++i)
+        if (rl_named_function(names[i]) == function) {
+            snprintf(name, sizeof name, "%s", names[i]);
+            found = name;
+            break;
+        }
+    free(names);
+    return found;
+}
+
+/* The state behind the line before this command, and the settings that shape it. */
+static void print_editor_report(void)
+{
+    static const char *variables[] = {"editing-mode", "show-mode-in-prompt", "horizontal-scroll-mode",
+        "mark-modified-lines", "completion-ignore-case", "show-all-if-ambiguous", "menu-complete-display-prefix",
+        "enable-bracketed-paste", "bind-tty-special-chars", "keyseq-timeout", "colored-stats"};
+    static const struct {const char *name, *sequence;} keys[] = {{"tab", "\t"}, {"enter", "\r"}, {"space", " "},
+        {"right", "\033[C"}, {"end", "\033[F"}, {"ctrl-f", "\006"}, {"ctrl-e", "\005"}, {"ctrl-r", "\022"},
+        {"up", "\033[A"}, {"ctrl-right", "\033[1;5C"}};
+    const struct line_snapshot *snapshot = &line_snapshots[line_snapshot_latest ^ 1u];
+    printf("%-14s%s\n%-14s%s\n", "suggestions", suggestions_enabled ? "on" : "off",
+           "highlighting", highlighting_enabled ? "on" : "off");
+    if (!snapshot->taken) {
+        printf("%-14s%s\n", "line", "none recorded");
+    } else {
+        report_text("line", snapshot->line, snapshot->end);
+        printf("%-14s%zu of %zu\n", "cursor", snapshot->point, snapshot->end);
+        printf("%-14s%s\n", "ended", snapshot->interrupted ? "ctrl-c" : "enter");
+        report_text("prompt", snapshot->prompt, strlen(snapshot->prompt));
+        printf("%-14s%s\n", "prompt-line", snapshot->level == 2 ? "PS2" : "PS1");
+        printf("%-14s%d columns, %d rows\n", "screen", snapshot->columns, snapshot->rows);
+        printf("%-14s%s\n", "keymap", snapshot->keymap);
+        printf("%-14s%s\n", "layout", snapshot->layout[0] ? snapshot->layout : "ok");
+        if (snapshot->ghost[0]) report_text("suggestion", snapshot->ghost, strlen(snapshot->ghost));
+        if (snapshot->ghost_problem[0])
+            printf("%-14s%s%s\n", snapshot->ghost[0] ? "" : "suggestion", snapshot->ghost[0] ? "" : "none: ",
+                   snapshot->ghost_problem);
+#ifdef BINIT_HIGHLIGHT
+        if (!snapshot->colored) printf("%-14snone\n", "colors");
+        for (size_t start = 0, i = 1; snapshot->colored && start < snapshot->end; ++i) {
+            if (i < snapshot->end && snapshot->colors[i] == snapshot->colors[start]) continue;
+            uint8_t color = snapshot->colors[start];
+            char label[64];
+            snprintf(label, sizeof label, "%s", color < HL_COLOR_COUNT ? highlight_styles[color].name : "unknown");
+            printf("%-14s%zu-%zu %-11s", start ? "" : "colors", start, i, label);
+            report_quoted(snapshot->line + start, i - start);
+            start = i;
+        }
+#endif
+    }
+    for (size_t i = 0; i < sizeof variables / sizeof *variables; ++i) {
+        const char *value = rl_variable_value(variables[i]);
+        printf("%-14s%s %s\n", i ? "" : "readline", variables[i], value ? value : "unset");
+    }
+    Keymap map = rl_get_keymap_by_name(rl_editing_mode == 1 ? "emacs-standard" : "vi-insert");
+    for (size_t i = 0; map && i < sizeof keys / sizeof *keys; ++i)
+        printf("%-14s%-11s%s\n", i ? "" : "keys", keys[i].name, binding_name(bound_function(map, keys[i].sequence)));
+}
+
 EXPORT int binit_complete_builtin(WORD_LIST *arguments)
 {
     const char *action = arguments ? arguments->word->word : "status";
@@ -3994,6 +4159,10 @@ EXPORT int binit_complete_builtin(WORD_LIST *arguments)
     if (strcmp(action, "editor") == 0) {
         WORD_LIST *feature = arguments->next;
         WORD_LIST *setting = feature ? feature->next : NULL;
+        if (feature && !setting && strcmp(feature->word->word, "report") == 0) {
+            print_editor_report();
+            return EXECUTION_SUCCESS;
+        }
         if (feature && !setting && strcmp(feature->word->word, "status") == 0) {
             // A table of state, as ps and git config print theirs: names and values, nothing about Binit itself.
             const char *menu = enabled ? terminal_support < 0 ? "unavailable" : "on" : "off";

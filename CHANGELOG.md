@@ -6,6 +6,10 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Added
 
+- Added `binit editor report`. After Ctrl-C on a line that looked wrong, it
+  saves what the editor showed for that line to a private file: the line,
+  cursor, prompt, colors of each word, the suggestion or why there was none,
+  why the overlays were left to Readline, and the settings and keys involved.
 - Added abbreviations: entries of a `BINIT_ABBREVIATIONS` associative array
   expand in command position when Space or Enter follows them, so history
   keeps the full command.

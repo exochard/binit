@@ -923,17 +923,33 @@ pub(super) fn resolve_highlight_paths() -> Result<()> {
         } else {
             literal
         };
+        let in_path = |check: &dyn Fn(&Path) -> bool| {
+            if name.contains(&b'/') {
+                check(target)
+            } else {
+                search == b"1"
+                    && path
+                        .split(|&byte| byte == b':')
+                        .any(|part| check(&Path::new(OsStr::from_bytes(part)).join(literal)))
+            }
+        };
         let result = match kind {
             b'c' => {
-                let found = if name.contains(&b'/') {
-                    accessible_executable(target)
+                if in_path(&accessible_executable) {
+                    b'e'
                 } else {
-                    search == b"1"
-                        && path.split(|&byte| byte == b':').any(|part| {
-                            accessible_executable(&Path::new(OsStr::from_bytes(part)).join(literal))
-                        })
-                };
-                if found { b'e' } else { b'm' }
+                    b'm'
+                }
+            }
+            // The command word being typed: 'r' while a command in PATH begins with it.
+            b'b' => {
+                if in_path(&accessible_executable) {
+                    b'e'
+                } else if in_path(&begins_a_name) {
+                    b'r'
+                } else {
+                    b'm'
+                }
             }
             b'p' | b'a' => existence(target),
             b'o' => match existence(target) {

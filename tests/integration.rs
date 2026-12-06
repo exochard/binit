@@ -4433,3 +4433,26 @@ fn review_output_prints_package_and_project_names_without_terminal_controls() {
         assert!(!text.contains(['\u{1b}', '\u{7}', '\u{202e}']), "{text:?}");
     }
 }
+
+#[test]
+fn highlight_paths_keep_a_command_being_typed_while_a_program_begins_with_it() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let directory = TempDir::new().unwrap();
+    let program = directory.path().join("frobnicate");
+    fs::write(&program, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_binit"))
+        .arg("__highlight-paths")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut frame = b"1\0".to_vec();
+    frame.extend_from_slice(directory.path().as_os_str().as_encoded_bytes());
+    frame.extend_from_slice(b"\0/nonexistent\0bfrob\0bfrobnicate\0bqqqzz\0cfrob\0");
+    child.stdin.take().unwrap().write_all(&frame).unwrap();
+    let output = child.wait_with_output().unwrap();
+    // Typed prefix of a program, the whole program, no program, and a finished word that names none.
+    assert_eq!(output.stdout, b"remm");
+}

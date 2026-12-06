@@ -669,8 +669,33 @@ static uint8_t highlight_command(char *name, bool quoted)
     return builtin ? HL_BUILTIN : HL_COMMAND;
 }
 
+/* Whether a keyword, builtin, alias or function name begins with the command word being typed. */
+static bool local_command_begins(const char *prefix)
+{
+    static const char *keywords[] = {"if", "then", "else", "elif", "fi", "case", "esac", "for", "select", "while",
+                                     "until", "do", "done", "function", "time", "coproc"};
+    size_t length = strlen(prefix);
+    if (!length) return false;
+    for (size_t i = 0; i < sizeof keywords / sizeof *keywords; ++i)
+        if (strncmp(keywords[i], prefix, length) == 0) return true;
+    for (int i = 0; i < num_shell_builtins; ++i)
+        if (shell_builtins[i].name && (shell_builtins[i].flags & BUILTIN_ENABLED) &&
+            strncmp(shell_builtins[i].name, prefix, length) == 0) return true;
+    bool found = false;
+    alias_t **aliases = expand_aliases ? all_aliases() : NULL;
+    for (alias_t **alias = aliases; alias && *alias && !found; ++alias)
+        found = strncmp((*alias)->name, prefix, length) == 0;
+    free(aliases);
+    if (found) return true;
+    SHELL_VAR **functions = all_visible_functions();
+    for (SHELL_VAR **function = functions; function && *function && !found; ++function)
+        found = strncmp((*function)->name, prefix, length) == 0;
+    free(functions);
+    return found;
+}
+
 /* The lookup kind for each role: a command, a file read, an argument, the argument being typed and a
-   file written. */
+   file written. The command word being typed is 'b': it is not missing while a command begins with it. */
 static char highlight_kind(enum binit_highlight_role role)
 {
     static const char kinds[] = {[HL_COMMAND_NAME] = 'c', [HL_PATH_NAME] = 'p', [HL_ARGUMENT_NAME] = 'a',
@@ -686,7 +711,8 @@ static uint8_t highlight_path_color(char kind, char result)
     switch (result) {
         case 'e': return HL_EXTERNAL;
         case 'm': return HL_MISSING;
-        case 'p': case 'r': return HL_PATH;
+        case 'r': return kind == 'b' ? HL_COMMAND : HL_PATH;
+        case 'p': return HL_PATH;
         case 'n': return kind == 'p' || kind == 'o' ? HL_MISSING_PATH : HL_PLAIN;
         default: return HL_PLAIN;
     }
@@ -714,6 +740,11 @@ static void highlight_live(uint8_t *colors, const struct binit_highlight_tokens 
         bool command = scope.role == HL_COMMAND_NAME;
         char kind = highlight_kind(scope.role);
         uint8_t color = command ? highlight_command(name, quoted) : HL_PLAIN;
+        // A command name being typed stays the command color while a local name begins with it.
+        if (command && color == HL_COMMAND && scope.end == (size_t)rl_point) {
+            if (local_command_begins(name)) continue;
+            kind = 'b';
+        }
         if (color != HL_COMMAND && command) {
             if (i == 0 && color == HL_ALIAS && find_alias(name) && alias_reshapes(find_alias(name))) {
                 memset(colors, HL_PLAIN, (size_t)rl_end);

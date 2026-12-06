@@ -158,7 +158,9 @@ a Git subcommand. `sudo`, `env`, `command`, `exec`, `nice`, `time`, `timeout`,
 they run.
 
 Name and path checks run after the next idle interval, for up to 64 literal
-words and at most one second per request. A command that is not found is red.
+words and at most one second per request. A command that is not found is red. The command word being typed stays the
+command color while an alias, function, builtin, keyword or program in `PATH`
+begins with it: `gre` is not marked, while `gre ` and `qqq` are red.
 An argument that names an existing file is underlined and any other argument
 stays plain, so a URL or `origin/main` is never marked. The word being typed
 is also underlined while it begins an existing name. A file read by `<` is

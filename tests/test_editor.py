@@ -408,24 +408,27 @@ class EditorTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
     def test_extended_highlighting_keeps_a_word_color_while_it_is_typed(self):
         # Each key repaints a word with its last resolved color until its own lookup answers, so a
-        # missing command stays red as it grows and a word that becomes valid changes color once.
+        # missing command stays red as it grows and a word that becomes valid changes color once. The
+        # word being typed is not missing while a command begins with it: `sha256su` has the command color.
         extra = (
             "BINIT_HIGHLIGHT_EXTENDED=1\n"
             "BINIT_HIGHLIGHT_STYLES='command=96,external=92,missing=91'\n"
             "binit_complete editor highlighting on\n"
         )
         for mode in ('emacs', 'vi'):
-            for typed, more, painted in (('binit-no-such', '-command-783', b'\x1b[91mbinit-no-such-command-783'),
-                                         ('sha256su', 'm', b'\x1b[92msha256sum')):
+            for typed, first, more, painted in (
+                    ('binit-no-such', b'\x1b[91m', '-command-783', b'\x1b[91mbinit-no-such-command-783'),
+                    ('sha256su', b'\x1b[96m', 'm', b'\x1b[92msha256sum')):
                 with self.subTest(mode=mode, word=typed + more), Session(extra=extra, framework=True, mode=mode) as session:
                     session.send(typed)
-                    session.wait(lambda: b'\x1b[91m' + typed.encode() in session.transcript)
+                    session.wait(lambda: first + typed.encode() in session.transcript)
                     session.transcript.clear()
                     for key in more:
                         session.send(key)
                         session.pump(.03)
                     session.wait(lambda: painted in session.transcript)
-                    self.assertNotIn(b'\x1b[96m', session.transcript)
+                    if first == b'\x1b[91m':
+                        self.assertNotIn(b'\x1b[96m', session.transcript)
 
     @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
     def test_extended_highlighting_starts_a_different_word_unresolved(self):

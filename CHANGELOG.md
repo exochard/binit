@@ -93,6 +93,10 @@ Changes are grouped by release following [Keep a Changelog](https://keepachangel
 
 ### Fixed
 
+- Stopped marking the command word being typed as missing while a command
+  begins with it: `gre` stays the command color until it is finished, and
+  turns red only when no alias, function, builtin, keyword or program in
+  `PATH` begins with it.
 - Suggestions now search the whole history instead of the newest 1,000
   entries, so `git st` still suggests a `git status` run long ago. An entry
   too long to display or holding control characters is skipped; before, it

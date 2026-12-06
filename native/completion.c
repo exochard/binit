@@ -326,11 +326,25 @@ static const char *highlight_alias_value(const char *word, size_t length)
 }
 #endif
 
+/* Whether every character of the typed line has a width. A tab does: the layout expands it to the next
+   multiple of eight columns, as Readline draws it. */
+static bool line_measurable(const char *text, size_t size)
+{
+    for (size_t start = 0; start <= size;) {
+        const char *tab = memchr(text + start, '\t', size - start);
+        size_t end = tab ? (size_t)(tab - text) : size;
+        if (binit_cells(text + start, end - start) < 0) return false;
+        if (!tab) break;
+        start = end + 1;
+    }
+    return true;
+}
+
 static bool suggestion_eligible(void)
 {
     if (!suggestions_enabled || active || !interactive_shell || executing_builtin || running_trap || parse_and_execute_level || get_current_prompt_level() != 1 ||
         rl_point != rl_end || rl_end <= 0 || rl_end > suggestion_limit || !rl_line_buffer) return false;
-    return binit_cells(rl_line_buffer, (size_t)rl_end) >= 0;
+    return line_measurable(rl_line_buffer, (size_t)rl_end);
 }
 
 /* The newest entry that begins with the last searched prefix. A longer prefix can match only there or
@@ -615,7 +629,7 @@ static const char *suggestion_problem(void)
     if (rl_end <= 0) return "empty-line";
     if (rl_point != rl_end) return "cursor-not-at-end";
     if (rl_end > suggestion_limit) return "line-over-BINIT_SUGGESTION_LIMIT";
-    if (binit_cells(rl_line_buffer, (size_t)rl_end) < 0) return "line-has-control-characters";
+    if (!line_measurable(rl_line_buffer, (size_t)rl_end)) return "line-has-control-characters";
     return "no-match";
 }
 

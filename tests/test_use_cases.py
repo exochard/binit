@@ -278,6 +278,23 @@ def row_ends_with(text):
     return check
 
 
+def screen_styles(pairs):
+    """Pairs of (text anywhere on the screen, the foreground of its first cell), for wrapped lines."""
+    def check(view):
+        screen = view.session.screen
+        for word, want in pairs:
+            for y in range(screen.lines):
+                row = ''.join(screen.buffer[y][x].data for x in range(screen.columns))
+                at = row.find(word)
+                if at >= 0:
+                    if screen.buffer[y][at].fg != want:
+                        raise AssertionError(f'{word!r} is {screen.buffer[y][at].fg}, expected {want}\n{view.session.text}')
+                    break
+            else:
+                raise AssertionError(f'{word!r} not on the screen:\n{view.session.text}')
+    return check
+
+
 def all_of(*checks):
     def check(view):
         for each in checks:
@@ -509,6 +526,10 @@ CASES = [
          rc=history_file(['git status']),
          steps=[('printf foo\r', None), ('git st', all_of(expect_ghost('atus'), row_ends_with('git st'),
                                                          styles([('git', 'cyan')])))]),
+    Case('HL17 a tab in the line keeps the colors and the ghost text', highlight=True, setups=('emacs',),
+         rc=history_file(['echo a\tb | grep x | sort']),
+         steps=[('echo a\x16\tb | gr', all_of(styles([('echo', 'cyan')]), expect_ghost('ep x | sort'))),
+                ('ep x', screen_styles([('grep', 'cyan')]))]),
     Case('RP1 the editor report describes the interrupted line before it',
          rc=history_file(['git status']),
          steps=[('git st', expect_ghost('atus')), ('\x03', None),

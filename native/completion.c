@@ -2737,7 +2737,9 @@ static void history_deprep(void)
     }
     history_deprep_running = true;
     release_job_notices();
+#ifdef BINIT_HIGHLIGHT
     local_unmatched[0] = '\0';
+#endif
     shared_history.due = true;
     if (rl_outstream) {
         take_line_snapshot(RL_ISSTATE(RL_STATE_SIGHANDLER) != 0);

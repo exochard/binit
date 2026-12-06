@@ -82,8 +82,9 @@ over links that split it, such as a slow SSH connection. There,
 anything else keeps 10. A sequence that arrives after the wait reaches the
 command line as typed text. Ctrl-G closes either panel without waiting.
 
-Suggestions use up to 1,000 recent entries from the current shell's Readline
-history. Entries with terminal control characters are not displayed. The
+Suggestions search the current shell's whole Readline history, newest entry
+first. An entry is skipped when the rest of it holds terminal control
+characters or runs over 1,024 bytes; an older match still shows. The
 overlays follow Readline's own line wrapping. On a wrapped line, highlighting
 covers every row and the colors are rewritten as one run, so the terminal keeps
 the line joined for selection. A suggestion that does not fit before the right

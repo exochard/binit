@@ -319,15 +319,75 @@ static bool suggestion_eligible(void)
     return binit_cells(rl_line_buffer, (size_t)rl_end) >= 0;
 }
 
+/* The newest entry that begins with the last searched prefix. A longer prefix can match only there or
+   in an older entry, so typing on scans each entry at most once instead of the whole history per key.
+   The history's length, array and last line identify it; Readline also rewrites an entry in place when a
+   recalled line is edited, so browsing history drops the cache (history_scan_forget). */
+static struct {
+    char prefix[4097];
+    size_t length;
+    int newest;
+    int history_length;
+    HIST_ENTRY **entries;
+    uint64_t last_line;
+} prefix_scan = {.newest = -2};
+
+static uint64_t history_line_hash(HIST_ENTRY **entries)
+{
+    uint64_t hash = 1469598103934665603u;
+    const char *line = history_length > 0 && entries[history_length - 1]->line ? entries[history_length - 1]->line : "";
+    for (const unsigned char *p = (const unsigned char *)line; *p; ++p) hash = (hash ^ *p) * 1099511628211u;
+    return hash;
+}
+
+static void history_scan_forget(void)
+{
+    if (where_history() != history_length) prefix_scan.newest = -2;
+}
+
+static int history_scan_start(HIST_ENTRY **entries, uint64_t last_line)
+{
+    size_t length = (size_t)rl_end;
+    if (prefix_scan.newest != -2 && where_history() == history_length && prefix_scan.history_length == history_length &&
+        prefix_scan.entries == entries &&
+        prefix_scan.last_line == last_line &&
+        prefix_scan.length <= length && memcmp(prefix_scan.prefix, rl_line_buffer, prefix_scan.length) == 0)
+        return prefix_scan.newest;
+    return history_length - 1;
+}
+
+static void history_scan_record(HIST_ENTRY **entries, int start, uint64_t last_line)
+{
+    size_t length = (size_t)rl_end;
+    if (length >= sizeof prefix_scan.prefix || where_history() != history_length) {
+        prefix_scan.newest = -2;
+        return;
+    }
+    int newest = -1;
+    for (int i = start; i >= 0; --i)
+        if (entries[i]->line && strncmp(entries[i]->line, rl_line_buffer, length) == 0) {
+            newest = i;
+            break;
+        }
+    memcpy(prefix_scan.prefix, rl_line_buffer, length);
+    prefix_scan.length = length;
+    prefix_scan.newest = newest;
+    prefix_scan.history_length = history_length;
+    prefix_scan.entries = entries;
+    prefix_scan.last_line = last_line;
+}
+
 static const char *history_prefix(bool previous, bool directory)
 {
     HIST_ENTRY **entries = history_list();
     if (!entries) return NULL;
-    int lower = history_length > 1000 ? history_length - 1000 : 0;
     const char *fallback = NULL;
     const char *last = history_length > 0 ? entries[history_length - 1]->line : NULL;
     const char *cwd = directory ? get_string_value("PWD") : NULL;
-    for (int i = history_length - 1; i >= lower; --i) {
+    uint64_t last_line = history_line_hash(entries);
+    int start = history_scan_start(entries, last_line);
+    history_scan_record(entries, start, last_line);
+    for (int i = prefix_scan.newest == -2 ? start : prefix_scan.newest; i >= 0; --i) {
         const char *line = entries[i]->line;
         if (!line || strncmp(line, rl_line_buffer, (size_t)rl_end) != 0 || !line[rl_end]) continue;
         if (directory) {
@@ -336,7 +396,8 @@ static const char *history_prefix(bool previous, bool directory)
         }
         const char *suffix = line + rl_end;
         size_t size = strnlen(suffix, 1025);
-        if (size > 1024 || binit_cells(suffix, size) < 0) return NULL;
+        // An entry that cannot be shown is skipped; an older one may still match.
+        if (size > 1024 || binit_cells(suffix, size) < 0) continue;
         if (suggestion_ignore[0] && fnmatch(suggestion_ignore, line, 0) == 0) continue;
         if (!previous) return suffix;
         if (!fallback) fallback = suffix;
@@ -866,6 +927,7 @@ static void suggestion_redisplay(void)
     // rl_redisplay runs pending signals when it finishes, so a resize can force a nested update here.
     if (redisplay_running) {prepare_resize(); rl_redisplay(); return;}
     if (poll_removal_deferred && !poll_running) remove_poll_hook();
+    history_scan_forget();
     prepare_redisplay();
     redisplay_running = true;
     if (previous_redisplay && previous_redisplay != suggestion_redisplay) previous_redisplay();

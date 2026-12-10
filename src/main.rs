@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 mod acquire;
 mod candidate;
 mod checks;
+mod command_meta;
 mod completion_worker;
 mod diagnose;
 mod engine;

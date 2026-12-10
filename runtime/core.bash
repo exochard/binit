@@ -19,7 +19,7 @@ declare -gA __binit_delay_ms=() __binit_deadline=() __binit_event=() __binit_whe
 declare -gA __binit_watch_value=() __binit_watch_dirty=() __binit_before_callbacks=() __binit_after_callbacks=()
 declare -gA __binit_owned_functions=() __binit_owned_aliases=() __binit_completion_spec=() __binit_completion_disabled=()
 declare -gA __binit_provider_count=() __binit_provider_args=() __binit_provider_owner=() __binit_provider_spec=()
-declare -gA __binit_segment_owner=() __binit_owned_segment_value=()
+declare -gA __binit_segment_owner=() __binit_owned_segment_value=() __binit_segment_style=()
 declare -gA __binit_audit_status=() __binit_audit_nested=()
 declare -gA __binit_audit_before=() __binit_audit_after=() __binit_audit_attributes=()
 declare -ga __binit_line_counts=() __binit_line_args=()
@@ -141,7 +141,8 @@ __binit_watch_snapshot() {
     if [[ $- != *T* ]] && builtin binit_complete effects plain >/dev/null 2>&1; then
         __binit_watch_command=$(builtin type -t stat; builtin type -p stat; builtin type -t command) 2>/dev/null
         case $__binit_watch_command in
-            $'file\n/usr/bin/stat\nbuiltin'|$'file\n/bin/stat\nbuiltin') __binit_watch_native=1 ;;
+            $'file\n/usr/bin/stat\nbuiltin'|$'file\n/bin/stat\nbuiltin'|$'file\n/usr/local/bin/stat\nbuiltin'|$'file\n/run/current-system/'*'/bin/stat\nbuiltin'|$'file\n/nix/store/'*'/bin/stat\nbuiltin'|$'file\n/opt/homebrew/'*'/stat\nbuiltin')
+                __binit_watch_native=1 ;;
         esac
     fi
     for __binit_watch_path in "${__binit_watch_paths[@]}"; do
@@ -254,7 +255,7 @@ __binit_unload() {
     __binit_unload_keep=()
     for __binit_unload_name in "${__binit_segments[@]}"; do
         if [[ ${__binit_segment_owner[$__binit_unload_name]-} == "$__binit_unload_id" ]]; then
-            unset '__binit_segment_value[$__binit_unload_name]' '__binit_segment_owner[$__binit_unload_name]' '__binit_owned_segment_value[$__binit_unload_name]'
+            unset '__binit_segment_value[$__binit_unload_name]' '__binit_segment_owner[$__binit_unload_name]' '__binit_owned_segment_value[$__binit_unload_name]' '__binit_segment_style[$__binit_unload_name]'
         else
             __binit_unload_keep+=("$__binit_unload_name")
         fi
@@ -315,7 +316,7 @@ binit_on() {
 }
 
 binit_segment() {
-    local id=${1-} value=${2-} LC_ALL=C owner=${__binit_loading:-$__binit_callback_owner}
+    local id=${1-} value=${2-} style=${3-} has_style=$(( $# >= 3 )) LC_ALL=C owner=${__binit_loading:-$__binit_callback_owner}
     [[ -n $id ]] || return 1
     if [[ ! -v __binit_segment_value[$id] ]]; then
         __binit_segments+=("$id")
@@ -334,6 +335,13 @@ binit_segment() {
         [[ ${#value} != "$1" ]]
     do :; done
     __binit_segment_value[$id]=${value:0:80}
+    if (( has_style )); then
+        if [[ $style =~ ^[0-9]+(\;[0-9]+)*$ && ${#style} -le 24 ]]; then
+            __binit_segment_style[$id]=$style
+        else
+            unset '__binit_segment_style[$id]'
+        fi
+    fi
     if [[ -n $owner && ${__binit_segment_owner[$id]-} == "$owner" ]]; then
         __binit_owned_segment_value[$id]=${__binit_segment_value[$id]}
     fi
@@ -559,9 +567,26 @@ __binit_prompt_dispatch() {
     fi
     for __binit_prompt_dispatch_callback in "${__binit_prompt_hooks[@]}"; do __binit_call "$__binit_prompt_dispatch_callback"; done
     BINIT_PROMPT_TEXT=''
+    local __binit_prompt_fmt=${BINIT_PROMPT_SEGMENT_FORMAT-'[%s]'}
+    local __binit_prompt_sep=${BINIT_PROMPT_SEPARATOR-' '}
+    local __binit_prompt_color=1 __binit_prompt_style='' __binit_prompt_part=''
+    if [[ -n ${NO_COLOR-} || ${TERM-} == dumb ]]; then __binit_prompt_color=0; fi
     for __binit_prompt_dispatch_id in "${__binit_segments[@]}"; do
         __binit_prompt_dispatch_value=${__binit_segment_value[$__binit_prompt_dispatch_id]}
-        if [[ -n $__binit_prompt_dispatch_value ]]; then BINIT_PROMPT_TEXT+="[$__binit_prompt_dispatch_value] "; fi
+        [[ -n $__binit_prompt_dispatch_value ]] || continue
+        if [[ $__binit_prompt_fmt == *'%s'* ]]; then
+            __binit_prompt_part="${__binit_prompt_fmt%%\%s*}${__binit_prompt_dispatch_value}${__binit_prompt_fmt#*\%s}"
+        else
+            __binit_prompt_part="[$__binit_prompt_dispatch_value]"
+        fi
+        __binit_prompt_style=${__binit_segment_style[$__binit_prompt_dispatch_id]-}
+        if [[ ${BINIT_PROMPT_STYLES@a} == *A* && -v BINIT_PROMPT_STYLES[$__binit_prompt_dispatch_id] ]]; then
+            __binit_prompt_style=${BINIT_PROMPT_STYLES[$__binit_prompt_dispatch_id]}
+        fi
+        if (( __binit_prompt_color )) && [[ $__binit_prompt_style =~ ^[0-9]+(\;[0-9]+)*$ && ${#__binit_prompt_style} -le 24 ]]; then
+            __binit_prompt_part=$'\001\033['"${__binit_prompt_style}"$'m\002'"${__binit_prompt_part}"$'\001\033[0m\002'
+        fi
+        BINIT_PROMPT_TEXT+="${__binit_prompt_part}${__binit_prompt_sep}"
     done
     return "$__binit_prompt_dispatch_status"
 }

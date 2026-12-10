@@ -20,16 +20,26 @@ struct bracket {
 struct decoration {
     struct binit_highlight_tokens *tokens;
     binit_highlight_alias_fn alias;
+    const char *extra_subcommands;
     size_t cursor, depth, overflow;
     struct bracket brackets[128];
     struct bracket opening, closing;
 };
 
-/* Where a simple command's words stand: before `--`, after `git` (whose first non-option word is a
-   subcommand), or after a precommand whose command word has not come yet. */
+struct cli_schema {
+    const char *cmd;
+    const char *const *valued_opts;
+    const char *const *subs;
+    bool dynamic;
+};
+
+/* Where a simple command's words stand: before `--`, after a subcommand CLI (whose first non-option
+   word is a subcommand), or after a precommand whose command word has not come yet. */
 struct command_state {
-    bool options, git, git_value, pre_value;
+    bool options, sub_pending, sub_value, pre_value;
+    const struct cli_schema *schema;
     const struct binit_precommand *pre;
+    char cmd_name[32];
     unsigned char positionals;
 };
 
@@ -83,7 +93,27 @@ static void token(struct decoration *extra, TSNode node, enum binit_highlight_ro
     uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
     struct binit_highlight_tokens *tokens = extra->tokens;
     if (tokens->count == BINIT_HIGHLIGHT_TOKENS || start >= end || end > BINIT_HIGHLIGHT_LIMIT) return;
-    tokens->items[tokens->count++] = (struct binit_highlight_token){(uint16_t)start, (uint16_t)end, role};
+    struct binit_highlight_token *item = &tokens->items[tokens->count++];
+    item->start = (uint16_t)start;
+    item->end = (uint16_t)end;
+    item->role = role;
+    item->command[0] = '\0';
+}
+
+static void subcommand_token(struct decoration *extra, TSNode node, const char *cmd)
+{
+    uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+    struct binit_highlight_tokens *tokens = extra->tokens;
+    if (tokens->count == BINIT_HIGHLIGHT_TOKENS || start >= end || end > BINIT_HIGHLIGHT_LIMIT || !cmd || !*cmd)
+        return;
+    struct binit_highlight_token *item = &tokens->items[tokens->count++];
+    item->start = (uint16_t)start;
+    item->end = (uint16_t)end;
+    item->role = HL_SUBCOMMAND_NAME;
+    size_t len = strlen(cmd);
+    if (len >= sizeof item->command) len = sizeof item->command - 1u;
+    memcpy(item->command, cmd, len);
+    item->command[len] = '\0';
 }
 
 static void delimiters(struct decoration *extra, TSNode node)
@@ -129,24 +159,313 @@ static bool text_equals(const char *text, size_t length, const char *word)
     return strlen(word) == length && memcmp(text, word, length) == 0;
 }
 
-static bool git_subcommand(const char *word, size_t length)
+static const char *const opt_none[] = {NULL};
+static const char *const opt_git[] = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", NULL};
+static const char *const opt_docker[] = {"-H", "--host", "-c", "--context", "--config", "-l", "--log-level", NULL};
+static const char *const opt_kubectl[] = {"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-s", "--server", NULL};
+static const char *const opt_cargo[] = {"-C", "--config", "--manifest-path", "--target-dir", "--color", NULL};
+static const char *const opt_systemctl[] = {"-H", "--host", "-M", "--machine", "--root", "-t", "--type", "-p", "--property", NULL};
+static const char *const opt_gh[] = {"-R", "--repo", NULL};
+static const char *const opt_tmux[] = {"-f", "-L", "-S", "-T", "-c", NULL};
+static const char *const opt_jj[] = {"-R", "--repository", "--config", "--config-file", "--color", NULL};
+static const char *const opt_binit[] = {"--state", "--config", NULL};
+static const char *const opt_uv[] = {"--directory", "--project", "--python", "--cache-dir", "--config-file", NULL};
+static const char *const opt_aws[] = {"--profile", "--region", "--output", "--endpoint-url", NULL};
+static const char *const opt_helm[] = {"-n", "--namespace", "--kube-context", "--kubeconfig", NULL};
+static const char *const opt_virsh[] = {"-c", "--connect", NULL};
+static const char *const opt_nix[] = {"--option", "--extra-experimental-features", NULL};
+
+static const char *const sub_git[] = {
+    "add", "am", "apply", "archive", "backfill", "bisect", "blame", "branch", "bundle", "cat-file",
+    "checkout", "cherry", "cherry-pick", "clean", "clone", "commit", "config", "describe", "diff",
+    "difftool", "fetch", "format-patch", "fsck", "gc", "grep", "help", "init", "lfs", "log",
+    "ls-files", "ls-remote", "ls-tree", "maintenance", "merge", "mergetool", "mv", "notes", "prune",
+    "pull", "push", "range-diff", "rebase", "reflog", "remote", "reset", "restore", "rev-list",
+    "rev-parse", "revert", "rm", "shortlog", "show", "sparse-checkout", "stash", "status",
+    "submodule", "switch", "tag", "version", "worktree", NULL
+};
+static const char *const sub_docker[] = {
+    "attach", "build", "builder", "buildx", "commit", "compose", "config", "container", "context",
+    "cp", "create", "diff", "events", "exec", "export", "history", "image", "images", "import",
+    "info", "inspect", "kill", "load", "login", "logout", "logs", "manifest", "network", "node",
+    "pause", "plugin", "pod", "port", "ps", "pull", "push", "rename", "restart", "rm", "rmi",
+    "run", "save", "search", "secret", "service", "stack", "start", "stats", "stop", "swarm",
+    "system", "tag", "top", "unpause", "update", "version", "volume", "wait", NULL
+};
+static const char *const sub_kubectl[] = {
+    "annotate", "api-resources", "api-versions", "apply", "attach", "auth", "autoscale",
+    "certificate", "cluster-info", "completion", "config", "cordon", "cp", "create", "debug",
+    "delete", "describe", "diff", "drain", "edit", "events", "exec", "explain", "expose", "get",
+    "kustomize", "label", "logs", "options", "patch", "plugin", "port-forward", "proxy", "replace",
+    "rollout", "run", "scale", "set", "taint", "top", "uncordon", "version", "wait", NULL
+};
+static const char *const sub_cargo[] = {
+    "add", "bench", "build", "check", "clean", "clippy", "doc", "fetch", "fix", "fmt", "generate-lockfile",
+    "info", "init", "install", "locate-project", "login", "logout", "metadata", "miri", "new",
+    "owner", "package", "pkgid", "publish", "read-manifest", "remove", "report", "run", "rustc",
+    "rustdoc", "search", "test", "tree", "uninstall", "update", "vendor", "verify-project",
+    "version", "yank", NULL
+};
+static const char *const sub_systemctl[] = {
+    "add-requires", "add-wants", "cancel", "cat", "clean", "condrestart", "daemon-reexec",
+    "daemon-reload", "default", "disable", "edit", "emergency", "enable", "freeze", "halt",
+    "help", "hibernate", "hybrid-sleep", "is-active", "is-enabled", "is-failed", "is-system-running",
+    "isolate", "kexec", "kill", "link", "list-automounts", "list-dependencies", "list-jobs",
+    "list-machines", "list-paths", "list-sockets", "list-timers", "list-unit-files", "list-units",
+    "mask", "poweroff", "preset", "preset-all", "reboot", "reenable", "reload", "reload-or-restart",
+    "rescue", "reset-failed", "restart", "revert", "service-log-level", "set-default",
+    "set-environment", "set-property", "show", "show-environment", "start", "status", "stop",
+    "suspend", "switch-root", "thaw", "try-reload-or-restart", "try-restart", "unmask",
+    "unset-environment", "whoami", NULL
+};
+static const char *const sub_gh[] = {
+    "alias", "api", "attestation", "auth", "browse", "cache", "codespace", "completion", "config",
+    "extension", "gist", "gpg-key", "issue", "label", "org", "pr", "preview", "project", "release",
+    "repo", "ruleset", "run", "search", "secret", "ssh-key", "status", "variable", "workflow", NULL
+};
+static const char *const sub_tmux[] = {
+    "attach", "attach-session", "bind-key", "capture-pane", "choose-buffer", "choose-client",
+    "choose-tree", "clear-history", "command-prompt", "confirm-before", "copy-mode", "detach",
+    "detach-client", "display-message", "display-popup", "find-window", "has-session",
+    "join-pane", "kill-pane", "kill-server", "kill-session", "kill-window", "last-pane",
+    "last-window", "list-buffers", "list-clients", "list-commands", "list-keys", "list-panes",
+    "list-sessions", "list-windows", "ls", "move-pane", "move-window", "new", "new-session",
+    "new-window", "next-layout", "next-window", "paste-buffer", "pipe-pane", "previous-window",
+    "rename-session", "rename-window", "resize-pane", "respawn-pane", "rotate-window",
+    "run-shell", "select-layout", "select-pane", "select-window", "send-keys", "set",
+    "set-environment", "set-hook", "set-option", "set-window-option", "show", "show-environment",
+    "show-options", "source-file", "split-window", "swap-pane", "swap-window", "switch-client",
+    "unbind-key", NULL
+};
+static const char *const sub_apt[] = {
+    "autoremove", "autopurge", "build-dep", "changelog", "check", "clean", "depends", "dist-upgrade",
+    "download", "dselect-upgrade", "edit-sources", "full-upgrade", "install", "list", "policy",
+    "purge", "rdepends", "reinstall", "remove", "satisfy", "search", "show", "showpkg", "source",
+    "update", "upgrade", NULL
+};
+static const char *const sub_dnf[] = {
+    "alias", "autoremove", "check", "check-update", "clean", "deplist", "distro-sync", "downgrade",
+    "download", "group", "history", "info", "install", "list", "makecache", "mark", "module",
+    "provides", "reinstall", "remove", "repoinfo", "repolist", "repoquery", "search", "shell",
+    "swap", "system-upgrade", "update", "updateinfo", "upgrade", "upgrade-minimal", NULL
+};
+static const char *const sub_brew[] = {
+    "analytics", "autoremove", "bundle", "cat", "cleanup", "commands", "config", "deps", "desc",
+    "doctor", "edit", "fetch", "formula", "home", "info", "install", "leaves", "link", "list",
+    "log", "migrate", "missing", "options", "outdated", "pin", "postinstall", "readall",
+    "reinstall", "search", "services", "shellenv", "tap", "tap-info", "uninstall", "unlink",
+    "unpin", "untap", "update", "upgrade", "uses", NULL
+};
+static const char *const sub_nix[] = {
+    "build", "bundle", "config", "copy", "derivation", "develop", "doctor", "edit", "eval",
+    "flake", "fmt", "hash", "help", "key", "log", "nar", "path-info", "print-dev-env", "profile",
+    "realisation", "registry", "repl", "run", "search", "shell", "show-config", "store", "upgrade-nix",
+    "why-depends", NULL
+};
+static const char *const sub_ip[] = {
+    "addr", "address", "addrlabel", "fou", "gue", "ila", "ioam", "l2tp", "link", "macsec",
+    "maddress", "monitor", "mptcp", "mroute", "mrule", "neighbour", "neigh", "netconf", "netns",
+    "nexthop", "ntable", "route", "rule", "sr", "stats", "tap", "tcpmetrics", "token", "tunnel",
+    "tuntap", "vrf", "xfrm", NULL
+};
+static const char *const sub_nmcli[] = {
+    "agent", "c", "con", "connection", "d", "dev", "device", "g", "gen", "general", "help",
+    "m", "mon", "monitor", "n", "net", "networking", "r", "rad", "radio", NULL
+};
+static const char *const sub_jj[] = {
+    "abandon", "absorb", "backout", "bookmark", "branch", "commit", "config", "describe", "diff",
+    "diffedit", "duplicate", "edit", "evolog", "file", "fix", "git", "help", "interdiff", "log",
+    "metaedit", "new", "next", "op", "operation", "parallelize", "prev", "rebase", "resolve",
+    "restore", "revert", "root", "show", "sign", "simplify-parents", "sparse", "split", "squash",
+    "status", "tag", "undo", "unsign", "util", "version", "workspace", NULL
+};
+static const char *const sub_binit[] = {
+    "add", "audit", "bench", "check", "clean", "completion", "config", "diagnose", "disable",
+    "dispatch", "doctor", "edit", "editor", "emit", "enable", "engine", "help", "history", "init",
+    "install", "jump", "list", "load", "lock", "manifest", "migrate", "outdated", "pin", "plugins",
+    "prepare", "profile", "reload", "remove", "restore", "rollback", "search", "shell", "show",
+    "status", "sync", "trust", "unload", "unpin", "update", "verify", "version", NULL
+};
+static const char *const sub_rustup[] = {
+    "check", "completions", "component", "default", "doc", "man", "override", "run", "self",
+    "set", "show", "target", "toolchain", "update", "which", NULL
+};
+static const char *const sub_uv[] = {
+    "add", "auth", "build", "cache", "export", "help", "init", "lock", "pip", "publish", "python",
+    "remove", "run", "self", "sync", "tool", "tree", "venv", "version", NULL
+};
+static const char *const sub_npm[] = {
+    "access", "add", "adduser", "audit", "bugs", "build", "cache", "ci", "completion", "config",
+    "create", "dedupe", "deprecate", "diff", "dist-tag", "dlx", "docs", "doctor", "edit", "env",
+    "exec", "explain", "explore", "fetch", "find-dupes", "fund", "help", "import", "info", "init",
+    "install", "link", "list", "login", "logout", "ls", "outdated", "owner", "pack", "patch",
+    "ping", "pkg", "prefix", "profile", "prune", "publish", "query", "rebuild", "remove", "repo",
+    "restart", "root", "run", "search", "set", "setup", "shrinkwrap", "star", "stars", "start",
+    "stop", "store", "team", "test", "token", "uninstall", "unpublish", "unstar", "update",
+    "upgrade", "version", "view", "whoami", "why", NULL
+};
+static const char *const sub_pip[] = {
+    "cache", "check", "completion", "config", "debug", "download", "freeze", "hash", "help",
+    "index", "inspect", "install", "list", "lock", "search", "show", "uninstall", "wheel", NULL
+};
+static const char *const sub_go[] = {
+    "bug", "build", "clean", "doc", "env", "fix", "fmt", "generate", "get", "help", "install",
+    "list", "mod", "run", "telemetry", "test", "tool", "version", "vet", "work", NULL
+};
+static const char *const sub_aws[] = {
+    "acm", "apigateway", "autoscaling", "bedrock", "cloudformation", "cloudfront", "cloudtrail",
+    "cloudwatch", "codebuild", "codepipeline", "cognito-idp", "configure", "dynamodb", "ec2",
+    "ecr", "ecs", "eks", "elasticache", "elb", "elbv2", "emr", "events", "glue", "help", "iam",
+    "kinesis", "kms", "lambda", "logs", "organizations", "rds", "route53", "s3", "s3api",
+    "sagemaker", "secretsmanager", "ses", "sns", "sqs", "ssm", "sso", "stepfunctions", "sts",
+    "support", "wafv2", NULL
+};
+static const char *const sub_terraform[] = {
+    "apply", "console", "destroy", "fmt", "force-unlock", "get", "graph", "import", "init",
+    "login", "logout", "metadata", "modules", "output", "plan", "providers", "refresh", "show",
+    "state", "taint", "test", "untaint", "validate", "version", "workspace", NULL
+};
+static const char *const sub_helm[] = {
+    "completion", "create", "dependency", "env", "get", "help", "history", "install", "lint",
+    "list", "package", "plugin", "pull", "push", "registry", "repo", "rollback", "search", "show",
+    "status", "template", "test", "uninstall", "upgrade", "verify", "version", NULL
+};
+static const char *const sub_virsh[] = {
+    "attach-device", "attach-disk", "attach-interface", "autostart", "blockcommit", "blockcopy",
+    "blockpull", "capabilities", "console", "create", "define", "desc", "destroy", "detach-device",
+    "detach-disk", "domblklist", "domifaddr", "dominfo", "domname", "domstate", "domstats",
+    "dumpxml", "edit", "help", "list", "migrate", "net-create", "net-define", "net-destroy",
+    "net-dumpxml", "net-edit", "net-info", "net-list", "net-start", "net-undefine", "nodeinfo",
+    "pool-create", "pool-define", "pool-destroy", "pool-info", "pool-list", "pool-refresh",
+    "pool-start", "reboot", "reset", "restore", "resume", "save", "setmaxmem", "setmem",
+    "setvcpus", "shutdown", "snapshot-create", "snapshot-create-as", "snapshot-delete",
+    "snapshot-list", "snapshot-revert", "start", "suspend", "undefine", "vcpuinfo", "version",
+    "vol-create-as", "vol-delete", "vol-info", "vol-list", "vol-path", NULL
+};
+static const char *const sub_flatpak[] = {
+    "build", "build-bundle", "build-commit-from", "build-export", "build-finish", "build-import-bundle",
+    "build-init", "build-sign", "build-update-repo", "config", "create-usb", "document-export",
+    "document-info", "document-list", "document-unexport", "documents", "enter", "history",
+    "info", "install", "kill", "list", "make-current", "mask", "override", "permission-remove",
+    "permission-reset", "permission-set", "permission-show", "permissions", "pin", "ps",
+    "remote-add", "remote-delete", "remote-info", "remote-ls", "remote-modify", "remotes",
+    "repair", "repo", "run", "search", "uninstall", "update", NULL
+};
+
+static const struct cli_schema cli_schemas[] = {
+    {"git", opt_git, sub_git, true},
+    {"docker", opt_docker, sub_docker, true},
+    {"podman", opt_docker, sub_docker, true},
+    {"kubectl", opt_kubectl, sub_kubectl, true},
+    {"cargo", opt_cargo, sub_cargo, true},
+    {"systemctl", opt_systemctl, sub_systemctl, false},
+    {"gh", opt_gh, sub_gh, true},
+    {"tmux", opt_tmux, sub_tmux, false},
+    {"apt", opt_none, sub_apt, false},
+    {"apt-get", opt_none, sub_apt, false},
+    {"dnf", opt_none, sub_dnf, false},
+    {"brew", opt_none, sub_brew, true},
+    {"nix", opt_nix, sub_nix, true},
+    {"ip", opt_none, sub_ip, false},
+    {"nmcli", opt_none, sub_nmcli, false},
+    {"jj", opt_jj, sub_jj, true},
+    {"binit", opt_binit, sub_binit, false},
+    {"rustup", opt_none, sub_rustup, false},
+    {"uv", opt_uv, sub_uv, false},
+    {"npm", opt_none, sub_npm, false},
+    {"pnpm", opt_none, sub_npm, false},
+    {"yarn", opt_none, sub_npm, false},
+    {"pip", opt_none, sub_pip, false},
+    {"pip3", opt_none, sub_pip, false},
+    {"go", opt_none, sub_go, false},
+    {"aws", opt_aws, sub_aws, false},
+    {"terraform", opt_none, sub_terraform, false},
+    {"tofu", opt_none, sub_terraform, false},
+    {"helm", opt_helm, sub_helm, true},
+    {"virsh", opt_virsh, sub_virsh, false},
+    {"flatpak", opt_none, sub_flatpak, false},
+};
+
+static const struct cli_schema *find_cli_schema(const char *word, size_t length)
 {
-    static const char *const commands[] = {
-        "add", "am", "apply", "archive", "backfill", "bisect", "blame", "branch", "bundle", "cat-file",
-        "checkout", "cherry", "cherry-pick", "clean", "clone", "commit", "config", "describe", "diff",
-        "difftool", "fetch", "format-patch", "fsck", "gc", "grep", "help", "init", "lfs", "log",
-        "ls-files", "ls-remote", "ls-tree", "maintenance", "merge", "mergetool", "mv", "notes", "prune",
-        "pull", "push", "range-diff", "rebase", "reflog", "remote", "reset", "restore", "rev-list",
-        "rev-parse", "revert", "rm", "shortlog", "show", "sparse-checkout", "stash", "status",
-        "submodule", "switch", "tag", "version", "worktree"
-    };
-    for (size_t i = 0; i < sizeof(commands) / sizeof(*commands); ++i)
-        if (text_equals(word, length, commands[i])) return true;
+    for (size_t i = 0; i < sizeof cli_schemas / sizeof *cli_schemas; ++i)
+        if (text_equals(word, length, cli_schemas[i].cmd)) return &cli_schemas[i];
+    return NULL;
+}
+
+static bool schema_has_valued_opt(const struct cli_schema *schema, const char *word, size_t length)
+{
+    if (!schema) return false;
+    for (size_t i = 0; schema->valued_opts[i]; ++i)
+        if (text_equals(word, length, schema->valued_opts[i])) return true;
     return false;
 }
 
+static bool schema_has_subcommand(const struct cli_schema *schema, const char *word, size_t length)
+{
+    if (!schema) return false;
+    for (size_t i = 0; schema->subs[i]; ++i)
+        if (text_equals(word, length, schema->subs[i])) return true;
+    return false;
+}
+
+/* Check user-supplied BINIT_SUBCOMMANDS ("cmd:sub1,sub2;cmd2:*" or "cmd=sub1,sub2"). */
+static bool extra_has_command(const char *spec, const char *cmd, size_t cmd_len)
+{
+    if (!spec || !*spec) return false;
+    for (const char *p = spec; *p;) {
+        const char *semi = strchr(p, ';');
+        const char *end = semi ? semi : p + strlen(p);
+        const char *sep = memchr(p, ':', (size_t)(end - p));
+        if (!sep) sep = memchr(p, '=', (size_t)(end - p));
+        if (sep && (size_t)(sep - p) == cmd_len && memcmp(p, cmd, cmd_len) == 0) return true;
+        p = semi ? semi + 1 : end;
+    }
+    return false;
+}
+
+static bool extra_has_subcommand(const char *spec, const char *cmd, const char *word, size_t length)
+{
+    if (!spec || !*spec || !cmd || !*cmd) return false;
+    size_t cmd_len = strlen(cmd);
+    for (const char *p = spec; *p;) {
+        const char *semi = strchr(p, ';');
+        const char *end = semi ? semi : p + strlen(p);
+        const char *sep = memchr(p, ':', (size_t)(end - p));
+        if (!sep) sep = memchr(p, '=', (size_t)(end - p));
+        if (sep && (size_t)(sep - p) == cmd_len && memcmp(p, cmd, cmd_len) == 0) {
+            for (const char *s = sep + 1; s < end;) {
+                const char *comma = memchr(s, ',', (size_t)(end - s));
+                const char *item_end = comma ? comma : end;
+                size_t item_len = (size_t)(item_end - s);
+                if ((item_len == 1 && s[0] == '*') ||
+                    (item_len == length && memcmp(s, word, length) == 0))
+                    return true;
+                s = comma ? comma + 1 : end;
+            }
+        }
+        p = semi ? semi + 1 : end;
+    }
+    return false;
+}
+
+static bool is_plain_subcommand_candidate(const char *word, size_t length)
+{
+    if (!length || length > 64) return false;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)word[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '+'))
+            return false;
+    }
+    return true;
+}
+
 /* Words Binit reads, in the order Bash reads them. */
-enum word_kind { WORD_ARGUMENT, WORD_VALUE, WORD_OPTION, WORD_ASSIGNMENT, WORD_SUBCOMMAND, WORD_COMMAND };
+enum word_kind {
+    WORD_ARGUMENT, WORD_VALUE, WORD_OPTION, WORD_ASSIGNMENT,
+    WORD_SUBCOMMAND, WORD_SUBCOMMAND_CANDIDATE, WORD_COMMAND
+};
 
 static void enter_command(struct command_state *, const char *, size_t, struct decoration *, unsigned int);
 
@@ -155,8 +474,8 @@ static enum word_kind next_word(struct command_state *state, const char *word, s
 {
     // A quoted word never starts with `-`; `--git-dir=$HOME` is still an option.
     bool option = state->options && length > 1 && word[0] == '-';
-    if (state->git_value || state->pre_value) {
-        state->git_value = state->pre_value = false;
+    if (state->sub_value || state->pre_value) {
+        state->sub_value = state->pre_value = false;
         return WORD_VALUE;
     }
     if (option && text_equals(word, length, "--")) {
@@ -177,14 +496,19 @@ static enum word_kind next_word(struct command_state *state, const char *word, s
         return WORD_COMMAND;
     }
     if (option) {
-        if (state->git)
-            state->git_value = text_equals(word, length, "-C") || text_equals(word, length, "-c") ||
-                               text_equals(word, length, "--git-dir") || text_equals(word, length, "--work-tree");
+        if (state->sub_pending && state->schema)
+            state->sub_value = schema_has_valued_opt(state->schema, word, length);
         return WORD_OPTION;
     }
-    if (state->git) {
-        state->git = false;
-        return git_subcommand(word, length) ? WORD_SUBCOMMAND : WORD_ARGUMENT;
+    if (state->sub_pending) {
+        state->sub_pending = false;
+        const char *extra_subs = extra ? extra->extra_subcommands : NULL;
+        if (extra_has_subcommand(extra_subs, state->cmd_name, word, length) ||
+            schema_has_subcommand(state->schema, word, length))
+            return WORD_SUBCOMMAND;
+        if (plain && state->schema && state->schema->dynamic && is_plain_subcommand_candidate(word, length))
+            return WORD_SUBCOMMAND_CANDIDATE;
+        return WORD_ARGUMENT;
     }
     return WORD_ARGUMENT;
 }
@@ -248,9 +572,28 @@ static void enter_command(struct command_state *state, const char *word, size_t 
 {
     *state = (struct command_state){.options = true};
     const char *value = extra && extra->alias && depth < 8 ? extra->alias(word, length) : NULL;
-    if (value) alias_words(state, word, length, value, extra, depth + 1);
-    else if (text_equals(word, length, "git")) state->git = true;
-    else state->pre = binit_find_precommand(word, length);
+    if (value) {
+        alias_words(state, word, length, value, extra, depth + 1);
+        return;
+    }
+    const char *base = word;
+    size_t base_len = length;
+    for (size_t i = 0; i < length; ++i) {
+        if (word[i] == '/') {
+            base = word + i + 1;
+            base_len = length - i - 1;
+        }
+    }
+    state->schema = find_cli_schema(base, base_len);
+    const char *extra_subs = extra ? extra->extra_subcommands : NULL;
+    if (state->schema || extra_has_command(extra_subs, base, base_len)) {
+        state->sub_pending = true;
+        size_t copy = base_len < sizeof state->cmd_name - 1u ? base_len : sizeof state->cmd_name - 1u;
+        memcpy(state->cmd_name, base, copy);
+        state->cmd_name[copy] = '\0';
+    } else {
+        state->pre = binit_find_precommand(word, length);
+    }
 }
 
 static bool is_path(TSNode node)
@@ -279,7 +622,10 @@ static bool decorate_argument(TSNode child, const char *line, uint8_t *colors, u
             range(child, HL_OPTION, colors, length);
             return true;
         case WORD_SUBCOMMAND:
-            range(child, HL_GIT, colors, length);
+            range(child, HL_SUBCOMMAND, colors, length);
+            return true;
+        case WORD_SUBCOMMAND_CANDIDATE:
+            subcommand_token(extra, child, state->cmd_name);
             return true;
         case WORD_ASSIGNMENT:
             memset(colors + at, HL_VARIABLE, binit_assignment_name(line + at, end - at));
@@ -445,35 +791,183 @@ int binit_highlight(const char *line, size_t length, uint8_t *colors)
     return 1;
 }
 
-/* Mark only a second pipeline operator in a simple, unquoted command.
-   Bash accepts a trailing pipe while a line is being entered, so it is left alone. */
-void binit_highlight_errors(const char *line, size_t length, uint8_t *colors)
+static bool is_stray_closer(const char *type)
 {
-    if (!previous || previous_length != length || memcmp(previous_line, line, length) != 0 ||
-        !ts_node_has_error(ts_tree_root_node(previous))) return;
-    for (size_t i = 0; i < length; ++i) {
-        unsigned char c = (unsigned char)line[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' ||
-              c == '/' || c == ' ' || c == '\t' || c == '|')) return;
+    return same(type, ")") || same(type, "}") || same(type, "]") || same(type, "]]") ||
+           same(type, "))") || same(type, "fi") || same(type, "done") || same(type, "esac") ||
+           same(type, ";;") || same(type, ";&") || same(type, ";;&");
+}
+
+static bool is_binary_op(const char *type)
+{
+    return same(type, "|") || same(type, "||") || same(type, "|&") ||
+           same(type, "&&") || same(type, ";") || same(type, "&");
+}
+
+static bool is_redirect_op(const char *type)
+{
+    return same(type, "<") || same(type, ">") || same(type, ">>") || same(type, "&>") ||
+           same(type, "&>>") || same(type, "<>") || same(type, ">|") || same(type, "<<<") ||
+           same(type, "<<") || same(type, "<<-") || same(type, "<&") || same(type, ">&");
+}
+
+static bool slice_is_redirect_op(const char *s, size_t n)
+{
+    return (n == 1 && (s[0] == '<' || s[0] == '>')) ||
+           (n == 2 && (!memcmp(s, ">>", 2) || !memcmp(s, "&>", 2) || !memcmp(s, "<>", 2) ||
+                       !memcmp(s, ">|", 2) || !memcmp(s, "<<", 2) || !memcmp(s, "<&", 2) ||
+                       !memcmp(s, ">&", 2))) ||
+           (n == 3 && (!memcmp(s, "&>>", 3) || !memcmp(s, "<<<", 3) || !memcmp(s, "<<-", 3)));
+}
+
+static bool slice_is_stray_closer(const char *s, size_t n)
+{
+    return (n == 1 && (s[0] == ')' || s[0] == '}' || s[0] == ']')) ||
+           (n == 2 && (!memcmp(s, "]]", 2) || !memcmp(s, "))", 2) || !memcmp(s, "fi", 2) ||
+                       !memcmp(s, ";;", 2) || !memcmp(s, ";&", 2))) ||
+           (n == 3 && !memcmp(s, ";;&", 3)) ||
+           (n == 4 && (!memcmp(s, "done", 4) || !memcmp(s, "esac", 4)));
+}
+
+static bool slice_is_binary_op(const char *s, size_t n)
+{
+    return (n == 1 && (s[0] == '|' || s[0] == ';' || s[0] == '&')) ||
+           (n == 2 && (!memcmp(s, "||", 2) || !memcmp(s, "|&", 2) || !memcmp(s, "&&", 2)));
+}
+
+static bool prev_non_ws_is_op(const char *line, size_t pos)
+{
+    while (pos > 0 && (line[pos - 1] == ' ' || line[pos - 1] == '\t')) --pos;
+    if (pos == 0) return true;
+    char c = line[pos - 1];
+    return c == '|' || c == '&' || c == ';' || c == '<' || c == '>' || c == '(' || c == '{' || c == '\n';
+}
+
+static bool error_is_unterminated_quote(TSNode error, const char *line, size_t length, size_t trimmed_end)
+{
+    uint32_t start = ts_node_start_byte(error), end = ts_node_end_byte(error);
+    if (end < trimmed_end) return false;
+    uint32_t count = ts_node_child_count(error);
+    if (!count && start < end && end <= length && (line[start] == '\'' || line[start] == '"')) return true;
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *type = ts_node_type(ts_node_child(error, i));
+        if (!same(type, "\"") && !same(type, "'")) continue;
+        uint32_t j = i + 1;
+        while (j < count && !same(ts_node_type(ts_node_child(error, j)), type)) ++j;
+        if (j == count) return true;
+        i = j;
     }
-    for (size_t i = 0; i < length; ++i) {
-        if (line[i] != '|') continue;
-        size_t next = i + 1;
-        if (next < length && line[next] == '|') ++next;
-        while (next < length && (line[next] == ' ' || line[next] == '\t')) ++next;
-        if (next < length && line[next] == '|') colors[next] = HL_SYNTAX_ERROR;
-        i = next ? next - 1 : next;
+    return false;
+}
+
+static size_t binary_op_at(const char *line, size_t pos, size_t length)
+{
+    if (pos >= length) return 0;
+    if (pos + 1 < length &&
+        ((line[pos] == '|' && (line[pos + 1] == '|' || line[pos + 1] == '&')) ||
+         (line[pos] == '&' && line[pos + 1] == '&')))
+        return 2;
+    if (line[pos] == '|' || line[pos] == ';' || line[pos] == '&') return 1;
+    return 0;
+}
+
+static bool is_stray_keyword_command(const char *s, size_t n)
+{
+    return (n == 2 && (!memcmp(s, "fi", 2) || !memcmp(s, "do", 2))) ||
+           (n == 4 && (!memcmp(s, "done", 4) || !memcmp(s, "esac", 4) ||
+                       !memcmp(s, "then", 4) || !memcmp(s, "elif", 4) || !memcmp(s, "else", 4)));
+}
+
+static void mark_errors(TSNode node, const char *line, size_t length, size_t trimmed_end,
+                        uint8_t *colors, unsigned int depth)
+{
+    if (depth > 128) return;
+    if (ts_node_is_error(node)) {
+        if (error_is_unterminated_quote(node, line, length, trimmed_end)) return;
+        uint32_t start = ts_node_start_byte(node), end = ts_node_end_byte(node);
+        uint32_t count = ts_node_child_count(node);
+        if (count == 0) {
+            if (start < end && end <= length) {
+                size_t span = (size_t)(end - start);
+                if (slice_is_stray_closer(line + start, span) ||
+                    (slice_is_binary_op(line + start, span) && prev_non_ws_is_op(line, start))) {
+                    memset(colors + start, HL_SYNTAX_ERROR, span);
+                } else if (slice_is_binary_op(line + start, span) || slice_is_redirect_op(line + start, span)) {
+                    size_t next = end;
+                    while (next < length && (line[next] == ' ' || line[next] == '\t')) ++next;
+                    size_t nlen = binary_op_at(line, next, length);
+                    if (nlen) memset(colors + next, HL_SYNTAX_ERROR, nlen);
+                }
+            }
+            return;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            TSNode child = ts_node_child(node, i);
+            const char *ctype = ts_node_type(child);
+            uint32_t cs = ts_node_start_byte(child), ce = ts_node_end_byte(child);
+            if (cs < ce && ce <= length) {
+                if (is_stray_closer(ctype)) {
+                    memset(colors + cs, HL_SYNTAX_ERROR, (size_t)(ce - cs));
+                    continue;
+                }
+                if (is_binary_op(ctype) || is_redirect_op(ctype)) {
+                    if (is_binary_op(ctype) && prev_non_ws_is_op(line, cs)) {
+                        memset(colors + cs, HL_SYNTAX_ERROR, (size_t)(ce - cs));
+                    } else {
+                        size_t next = ce;
+                        while (next < length && (line[next] == ' ' || line[next] == '\t')) ++next;
+                        size_t nlen = binary_op_at(line, next, length);
+                        if (nlen) memset(colors + next, HL_SYNTAX_ERROR, nlen);
+                    }
+                    continue;
+                }
+            }
+            mark_errors(child, line, length, trimmed_end, colors, depth + 1);
+        }
+        return;
+    }
+    if (ts_node_is_missing(node)) {
+        uint32_t pos = ts_node_start_byte(node);
+        while (pos < length && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+        size_t nlen = binary_op_at(line, pos, length);
+        if (nlen) memset(colors + pos, HL_SYNTAX_ERROR, nlen);
+        return;
+    }
+    if (same(ts_node_type(node), "command_name") && ts_node_child_count(node) == 1) {
+        TSNode child = ts_node_child(node, 0);
+        uint32_t cs = ts_node_start_byte(child), ce = ts_node_end_byte(child);
+        if (same(ts_node_type(child), "word") && cs < ce && ce <= length &&
+            is_stray_keyword_command(line + cs, (size_t)(ce - cs))) {
+            memset(colors + cs, HL_SYNTAX_ERROR, (size_t)(ce - cs));
+        }
+        return;
+    }
+    uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; ++i) {
+        mark_errors(ts_node_child(node, i), line, length, trimmed_end, colors, depth + 1);
     }
 }
 
+/* Walk the Tree-Sitter AST to flag genuine syntax errors (stray closers, stray keywords in
+   command position, doubled operators, broken redirections) even on lines containing quotes or
+   expansions, while leaving safe incomplete-at-end-of-line constructs unmarked while typing. */
+void binit_highlight_errors(const char *line, size_t length, uint8_t *colors)
+{
+    if (!previous || previous_length != length || memcmp(previous_line, line, length) != 0) return;
+    TSNode root = ts_tree_root_node(previous);
+    size_t trimmed_end = length;
+    while (trimmed_end > 0 && (line[trimmed_end - 1] == ' ' || line[trimmed_end - 1] == '\t')) --trimmed_end;
+    mark_errors(root, line, length, trimmed_end, colors, 0);
+}
+
 int binit_highlight_extended(const char *line, size_t length, size_t cursor, uint8_t *colors,
-                            struct binit_highlight_tokens *tokens, binit_highlight_alias_fn alias)
+                             struct binit_highlight_tokens *tokens, binit_highlight_alias_fn alias,
+                             const char *extra_subcommands)
 {
     tokens->count = 0;
     if (!parse(line, length)) return 0;
-    struct decoration extra = {.tokens = tokens, .alias = alias, .cursor = cursor, .depth = 0, .overflow = 0,
-                               .opening = {0}, .closing = {0}};
+    struct decoration extra = {.tokens = tokens, .alias = alias, .extra_subcommands = extra_subcommands,
+                               .cursor = cursor, .depth = 0, .overflow = 0, .opening = {0}, .closing = {0}};
     memset(colors, 0, length);
     paint(ts_tree_root_node(previous), line, colors, (uint32_t)length, 0, &extra);
     memset(colors + extra.opening.start, HL_BRACKET, extra.opening.width);

@@ -5,6 +5,7 @@
 //! manual-page options and `whatis` summaries, eliminating per-keystroke process spawns.
 
 use crate::Result;
+use crate::command_meta::{self, GitAliasCache};
 use crate::process;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -239,7 +240,12 @@ fn begins_a_name_rel(target: &Path) -> bool {
     begins_a_name_in(directory, prefix)
 }
 
-pub(crate) fn resolve_highlight(cache: &mut PathCache, cwd: &Path, frame: &[u8]) -> Vec<u8> {
+pub(crate) fn resolve_highlight(
+    cache: &mut PathCache,
+    git_aliases: &mut GitAliasCache,
+    cwd: &Path,
+    frame: &[u8],
+) -> Vec<u8> {
     if frame.last() != Some(&0) {
         return Vec::new();
     }
@@ -257,6 +263,28 @@ pub(crate) fn resolve_highlight(cache: &mut PathCache, cwd: &Path, frame: &[u8])
         };
         if results.len() == process::HIGHLIGHT_TOKEN_LIMIT || name.is_empty() {
             return Vec::new();
+        }
+        if kind == b's' {
+            let found = if let Some(sep) = name.iter().position(|&b| b == 0x1f) {
+                let cmd = std::str::from_utf8(&name[..sep]).ok();
+                let sub = std::str::from_utf8(&name[sep + 1..]).ok();
+                match (cmd, sub) {
+                    (Some(c), Some(s)) if search == b"1" => command_meta::has_dynamic_subcommand(
+                        cache,
+                        git_aliases,
+                        path_env,
+                        cwd,
+                        home,
+                        c,
+                        s,
+                    ),
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            results.push(if found { b's' } else { b'n' });
+            continue;
         }
         let has_slash = name.contains(&b'/');
         let target = if has_slash || !matches!(kind, b'c' | b'b') {
@@ -527,10 +555,112 @@ impl ManualCache {
         }
     }
 
-    fn lookup_options(&mut self, pages: &[&[u8]], path_env: &[u8], home: &Path) -> Vec<u8> {
+    fn lookup_options(
+        &mut self,
+        pages: &[&[u8]],
+        path_env: &[u8],
+        home: &Path,
+        allow_help_fallback: bool,
+    ) -> Vec<u8> {
         let abs_path = process::absolute_path(path_env);
         let stamp = Self::tool_stamp("man", &abs_path);
         let key = Self::key_hash("O", &abs_path, &stamp, pages);
+        let mut out = if let Some(cached) = self.memory.get(&key) {
+            cached.clone()
+        } else if let Some(disk) = Self::read_disk(home, &key) {
+            if self.memory.len() >= 512 {
+                self.memory.clear();
+            }
+            self.memory.insert(key.clone(), disk.clone());
+            disk
+        } else {
+            let mut fresh = b"O\n".to_vec();
+            let mut completed = true;
+            for &name in pages {
+                if !process::manual_name(name) {
+                    continue;
+                }
+                let mut cmd = Command::new("man");
+                cmd.args(["-P", "cat", "--"])
+                    .arg(OsStr::from_bytes(name))
+                    .env_clear()
+                    .env("PATH", &abs_path)
+                    .env("HOME", home)
+                    .env("MANWIDTH", "200")
+                    .env("LC_ALL", "C.UTF-8")
+                    .stdin(Stdio::null());
+                let started = Instant::now();
+                match process::capture_prompt_output(
+                    cmd,
+                    started + process::MANUAL_TIMEOUT,
+                    PAGE_LIMIT,
+                    true,
+                ) {
+                    Ok(Some(stdout)) => {
+                        let mut listed = Vec::new();
+                        for (opt, desc) in
+                            process::parse_manual_options(&String::from_utf8_lossy(&stdout))
+                        {
+                            if listed.len() + opt.len() + desc.len() + 2
+                                > process::OPTION_LIST_LIMIT
+                            {
+                                break;
+                            }
+                            listed.extend_from_slice(opt.as_bytes());
+                            listed.push(b'\t');
+                            listed.extend_from_slice(desc.as_bytes());
+                            listed.push(b'\n');
+                        }
+                        if !listed.is_empty() {
+                            fresh.extend_from_slice(&listed);
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        if started.elapsed() >= process::MANUAL_TIMEOUT {
+                            completed = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        completed = false;
+                        break;
+                    }
+                }
+            }
+            if !completed {
+                return Vec::new();
+            }
+            if self.memory.len() >= 512 {
+                self.memory.clear();
+            }
+            self.memory.insert(key.clone(), fresh.clone());
+            Self::write_disk(home, &key, &fresh);
+            fresh
+        };
+        if allow_help_fallback && out.len() <= 2 {
+            out = self.lookup_help_fallback(pages, &abs_path, home, out);
+        }
+        out
+    }
+
+    fn lookup_help_fallback(
+        &mut self,
+        pages: &[&[u8]],
+        abs_path: &OsStr,
+        home: &Path,
+        fallback: Vec<u8>,
+    ) -> Vec<u8> {
+        let Some(&base_bytes) = pages.last() else {
+            return fallback;
+        };
+        let Ok(base) = std::str::from_utf8(base_bytes) else {
+            return fallback;
+        };
+        let Some((binary, bin_stamp)) = command_meta::resolve_command_stamp(abs_path, base) else {
+            return fallback;
+        };
+        let key = Self::key_hash("H", abs_path, &bin_stamp, pages);
         if let Some(cached) = self.memory.get(&key) {
             return cached.clone();
         }
@@ -541,60 +671,25 @@ impl ManualCache {
             self.memory.insert(key, disk.clone());
             return disk;
         }
+        let sub = pages.first().and_then(|first| {
+            let text = std::str::from_utf8(first).ok()?;
+            let prefix = format!("{base}-");
+            text.strip_prefix(&prefix)
+        });
+        let parsed = sub
+            .and_then(|s| command_meta::capture_help_options(&binary, Some(s), abs_path, home))
+            .or_else(|| command_meta::capture_help_options(&binary, None, abs_path, home));
         let mut out = b"O\n".to_vec();
-        let mut completed = true;
-        for &name in pages {
-            if !process::manual_name(name) {
-                continue;
-            }
-            let mut cmd = Command::new("man");
-            cmd.args(["-P", "cat", "--"])
-                .arg(OsStr::from_bytes(name))
-                .env_clear()
-                .env("PATH", &abs_path)
-                .env("HOME", home)
-                .env("MANWIDTH", "200")
-                .env("LC_ALL", "C.UTF-8")
-                .stdin(Stdio::null());
-            let started = Instant::now();
-            match process::capture_prompt_output(
-                cmd,
-                started + process::MANUAL_TIMEOUT,
-                PAGE_LIMIT,
-                true,
-            ) {
-                Ok(Some(stdout)) => {
-                    let mut listed = Vec::new();
-                    for (opt, desc) in
-                        process::parse_manual_options(&String::from_utf8_lossy(&stdout))
-                    {
-                        if listed.len() + opt.len() + desc.len() + 2 > process::OPTION_LIST_LIMIT {
-                            break;
-                        }
-                        listed.extend_from_slice(opt.as_bytes());
-                        listed.push(b'\t');
-                        listed.extend_from_slice(desc.as_bytes());
-                        listed.push(b'\n');
-                    }
-                    if !listed.is_empty() {
-                        out.extend_from_slice(&listed);
-                        break;
-                    }
-                }
-                Ok(None) => {
-                    if started.elapsed() >= process::MANUAL_TIMEOUT {
-                        completed = false;
-                        break;
-                    }
-                }
-                Err(_) => {
-                    completed = false;
+        if let Some(options) = parsed {
+            for (opt, desc) in options {
+                if out.len() + opt.len() + desc.len() + 2 > process::OPTION_LIST_LIMIT {
                     break;
                 }
+                out.extend_from_slice(opt.as_bytes());
+                out.push(b'\t');
+                out.extend_from_slice(desc.as_bytes());
+                out.push(b'\n');
             }
-        }
-        if !completed {
-            return Vec::new();
         }
         if self.memory.len() >= 512 {
             self.memory.clear();
@@ -724,7 +819,9 @@ fn handle_options_payload(cache: &mut ManualCache, payload: &[u8]) -> Vec<u8> {
     let home = Path::new(OsStr::from_bytes(home_bytes));
     let rest: Vec<&[u8]> = fields.collect();
     if tag == b"O" {
-        cache.lookup_options(&rest, path_env, home)
+        cache.lookup_options(&rest, path_env, home, false)
+    } else if tag == b"H" {
+        cache.lookup_options(&rest, path_env, home, true)
     } else if tag == b"W" {
         cache.lookup_summaries(&rest, path_env, home)
     } else {
@@ -766,6 +863,7 @@ pub(super) fn run() -> Result<()> {
     });
 
     let mut path_cache = PathCache::new();
+    let mut git_aliases = GitAliasCache::new();
     let mut len_buf = [0u8; 4];
     while read_exact_or_eof(&mut reader, &mut len_buf)? {
         let body_len = u32::from_le_bytes(len_buf) as usize;
@@ -792,7 +890,7 @@ pub(super) fn run() -> Result<()> {
 
         match channel {
             CHANNEL_HIGHLIGHT => {
-                let reply = resolve_highlight(&mut path_cache, &cwd, payload);
+                let reply = resolve_highlight(&mut path_cache, &mut git_aliases, &cwd, payload);
                 let status = if reply.is_empty() { 1 } else { 0 };
                 if write_reply(&writer, req_id, channel, status, &reply).is_err() {
                     break;
@@ -874,8 +972,38 @@ mod tests {
             frame.push(0);
         }
         let mut cache = PathCache::new();
-        let res = resolve_highlight(&mut cache, dir.path(), &frame);
+        let mut aliases = GitAliasCache::new();
+        let res = resolve_highlight(&mut cache, &mut aliases, dir.path(), &frame);
         assert_eq!(res, b"pn");
+    }
+
+    #[test]
+    fn resolve_highlight_discovers_git_aliases_and_path_subcommands() {
+        let dir = crate::private_tempdir();
+        fs::write(
+            dir.path().join(".gitconfig"),
+            "[alias]\n  lg = log --oneline\n",
+        )
+        .unwrap();
+        let ext = dir.path().join("cargo-nextest");
+        fs::write(&ext, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&ext, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut frame = Vec::new();
+        for part in [
+            &b"1"[..],
+            dir.path().as_os_str().as_bytes(),
+            dir.path().as_os_str().as_bytes(),
+            b"sgit\x1flg",
+            b"scargo\x1fnextest",
+            b"sgit\x1fnotanalias",
+        ] {
+            frame.extend_from_slice(part);
+            frame.push(0);
+        }
+        let mut cache = PathCache::new();
+        let mut aliases = GitAliasCache::new();
+        let res = resolve_highlight(&mut cache, &mut aliases, dir.path(), &frame);
+        assert_eq!(res, b"ssn");
     }
 
     #[test]

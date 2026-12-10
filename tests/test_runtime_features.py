@@ -642,6 +642,26 @@ if declare -F shared_command >/dev/null; then exit 47; fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines().count('segment sample'), 1)
 
+    def test_styled_prompt_segments_and_custom_format_keep_sanitization(self):
+        self.plugin('sample', "refresh_sample() { binit_segment sample $'ok\\x1b[2J' '1;32'; }\nbinit_on prompt refresh_sample\n", 'load=startup')
+        self.sync()
+        script = (
+            'TERM=xterm-256color; unset NO_COLOR; '
+            'BINIT_PROMPT_SEGMENT_FORMAT="<%s>"; BINIT_PROMPT_SEPARATOR=" | "; '
+            '__binit_prompt_dispatch; '
+            'printf "STYLED:%q\\n" "$BINIT_PROMPT_TEXT"; '
+            'declare -A BINIT_PROMPT_STYLES=([sample]="38;5;214"); '
+            '__binit_prompt_dispatch; '
+            'printf "OVERRIDE:%q\\n" "$BINIT_PROMPT_TEXT"; '
+            'NO_COLOR=1; __binit_prompt_dispatch; '
+            'printf "NOCOLOR:%s\\n" "$BINIT_PROMPT_TEXT"'
+        )
+        result = self.shell(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(r"\001\E[1;32m\002<ok[2J>\001\E[0m\002 | ", result.stdout)
+        self.assertIn(r"\001\E[38;5;214m\002<ok[2J>\001\E[0m\002 | ", result.stdout)
+        self.assertIn("NOCOLOR:<ok[2J> | ", result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()

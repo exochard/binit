@@ -215,6 +215,47 @@ static void insert_files(int start, int end, char *const *files, size_t count)
     rl_end_undo_group();
 }
 
+static bool ends_with(const char *text, size_t text_len, const char *suffix, size_t suffix_len)
+{
+    return suffix_len > 0 && text_len >= suffix_len && memcmp(text + text_len - suffix_len, suffix, suffix_len) == 0;
+}
+
+/* Yield glob expansion to external fuzzy/custom completion triggers.
+   Honors BINIT_COMPLETION_TRIGGERS ("func:trigger,trigger2,...") and auto-detects
+   _fzf_complete / FZF_COMPLETION_TRIGGER (default "**") for backward compatibility. */
+static bool matches_completion_trigger(const char *word)
+{
+    size_t typed = strlen(word);
+    const char *spec = get_string_value("BINIT_COMPLETION_TRIGGERS");
+    if (spec && *spec) {
+        for (const char *p = spec; *p;) {
+            const char *comma = strchr(p, ',');
+            const char *end = comma ? comma : p + strlen(p);
+            const char *colon = memchr(p, ':', (size_t)(end - p));
+            if (colon) {
+                size_t fn_len = (size_t)(colon - p);
+                const char *trig = colon + 1;
+                size_t trig_len = (size_t)(end - trig);
+                if (fn_len > 0 && fn_len < 128 && ends_with(word, typed, trig, trig_len)) {
+                    char fn[128];
+                    memcpy(fn, p, fn_len);
+                    fn[fn_len] = '\0';
+                    if (find_function(fn)) return true;
+                }
+            } else if (ends_with(word, typed, p, (size_t)(end - p))) {
+                return true;
+            }
+            p = comma ? comma + 1 : end;
+        }
+    }
+    if (find_function("_fzf_complete")) {
+        const char *trigger = get_string_value("FZF_COMPLETION_TRIGGER");
+        if (!trigger) trigger = "**";
+        if (ends_with(word, typed, trigger, strlen(trigger))) return true;
+    }
+    return false;
+}
+
 static bool glob_menu(struct binit_context *ctx)
 {
     if (disallow_filename_globbing) return false;
@@ -224,12 +265,7 @@ static bool glob_menu(struct binit_context *ctx)
     memcpy(word, ctx->line + start, (size_t)(end - start));
     word[end - start] = '\0';
     if (strpbrk(word, "'\"$`") || !unquoted_glob_pattern_p(word)) return false;
-    if (find_function("_fzf_complete")) {
-        const char *trigger = get_string_value("FZF_COMPLETION_TRIGGER");
-        if (!trigger) trigger = "**";
-        size_t length = strlen(trigger), typed = strlen(word);
-        if (typed >= length && strcmp(word + typed - length, trigger) == 0) return false;
-    }
+    if (matches_completion_trigger(word)) return false;
     char **matches = NULL;
     size_t count = 0;
     for (int attempt = 0; attempt < 2 && !count; ++attempt) {
@@ -359,12 +395,15 @@ static const char *command_options(const struct binit_context *ctx, int start)
     char pages[3][96];
     size_t count = option_pages(ctx, start, pages);
     if (!count) return NULL;
+    const char *help_fb = get_string_value("BINIT_HELP_FALLBACK");
+    bool use_help = help_fb && strcmp(help_fb, "1") == 0;
     char key[sizeof option_cache[0].key];
-    snprintf(key, sizeof key, "%.95s|%.95s|%.95s", pages[0], count > 1 ? pages[1] : "", count > 2 ? pages[2] : "");
+    snprintf(key, sizeof key, "%c|%.90s|%.90s|%.90s", use_help ? 'H' : 'O',
+             pages[0], count > 1 ? pages[1] : "", count > 2 ? pages[2] : "");
     for (size_t i = 0; i < OPTION_CACHE; ++i)
         if (option_cache[i].list && !strcmp(option_cache[i].key, key)) return option_cache[i].list;
     const char *path = get_string_value("PATH"), *home = get_string_value("HOME");
-    const char *fields[] = {"O", path ? path : "", home ? home : "", pages[0], pages[1], pages[2]};
+    const char *fields[] = {use_help ? "H" : "O", path ? path : "", home ? home : "", pages[0], pages[1], pages[2]};
     char *reply = worker_reply(fields, 3u + count, 3u + count);
     if (reply && strncmp(reply, "O\n", 2) != 0) {
         free(reply);
@@ -428,23 +467,53 @@ static char *process_command(const char *pid)
 
 static bool takes_processes(const char *command)
 {
-    static const char *const names[] = {"gdb", "ionice", "kill", "lsof", "ltrace", "perf", "pmap", "prlimit",
-                                        "pstree", "pwdx", "renice", "reptyr", "strace", "taskset", "wait"};
+    static const char *const names[] = {
+        "gdb", "htop", "ionice", "kill", "lldb", "lsof", "ltrace", "perf", "pgrep",
+        "pmap", "prlimit", "ps", "pstree", "pwdx", "renice", "reptyr", "strace",
+        "taskset", "top", "wait", "watch"
+    };
     for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
         if (!strcmp(command, names[i])) return true;
+    const char *extra = get_string_value("BINIT_PROCESS_COMMANDS");
+    if (extra && *extra) {
+        size_t cmd_len = strlen(command);
+        for (const char *p = extra; *p;) {
+            while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+            if (!*p) break;
+            const char *end = p;
+            while (*end && *end != ' ' && *end != '\t' && *end != ',') ++end;
+            if ((size_t)(end - p) == cmd_len && memcmp(p, command, cmd_len) == 0) return true;
+            p = end;
+        }
+    }
     return false;
+}
+
+static bool is_numeric_pid(const char *value)
+{
+    size_t len = strlen(value);
+    return len > 0 && len <= 10 && strspn(value, "0123456789") == len;
 }
 
 static void describe_processes(struct binit_context *ctx)
 {
-    for (size_t i = 0; i < ctx->menu.total; ++i) {
-        const char *value = ctx->menu.values[i];
-        if (*value != '%' && (!*value || strlen(value) > 10 || strspn(value, "0123456789") != strlen(value))) return;
-    }
+    size_t pid_count = 0;
+    for (size_t i = 0; i < ctx->menu.total; ++i)
+        if (is_numeric_pid(ctx->menu.values[i])) ++pid_count;
+    if (!pid_count) return;
     const char **descriptions = calloc(ctx->menu.total, sizeof *descriptions);
     if (!descriptions) return;
-    for (size_t i = 0; i < ctx->menu.total; ++i)
-        if (*ctx->menu.values[i] != '%') descriptions[i] = process_command(ctx->menu.values[i]);
+    size_t found = 0;
+    for (size_t i = 0; i < ctx->menu.total; ++i) {
+        if (is_numeric_pid(ctx->menu.values[i])) {
+            descriptions[i] = process_command(ctx->menu.values[i]);
+            if (descriptions[i]) ++found;
+        }
+    }
+    if (!found) {
+        free(descriptions);
+        return;
+    }
     ctx->descriptions = descriptions;
     ctx->description_count = ctx->menu.total;
     ctx->menu.notes = descriptions;

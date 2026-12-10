@@ -6,6 +6,7 @@ static size_t suggestion_strategy_count = 1;
 static enum binit_suggestion_unit suggestion_accept;
 static int suggestion_limit = 4096;
 static const char *suggestion_style = "\033[2;3m";
+static char suggestion_style_buf[32];
 static char suggestion_ignore[1025], suggestion_completion_ignore[1025];
 static char suggestion_preview_line[4097], suggestion_preview_value[1025];
 static char suggestion_preview_directory[4097];
@@ -442,14 +443,22 @@ static bool suggestion_options(void)
     else if (!strcmp(unit, "word")) accept = SUGGEST_WORD;
     else if (!strcmp(unit, "character")) accept = SUGGEST_CHARACTER;
     else return false;
-    const char *escape;
+    const char *escape = NULL;
     if (!strcmp(style, "dim-italic")) escape = "\033[2;3m";
     else if (!strcmp(style, "dim")) escape = "\033[2m";
     else if (!strcmp(style, "italic")) escape = "\033[3m";
     else if (!strcmp(style, "plain")) escape = "\033[22m";
     else if (!strcmp(style, "bold")) escape = "\033[1m";
     else if (!strcmp(style, "underline")) escape = "\033[4m";
-    else return false;
+    else {
+        size_t slen = strlen(style);
+        bool ok = slen > 0 && slen < 24u && style[0] != ';' && style[slen - 1] != ';';
+        for (size_t i = 0; ok && i < slen; ++i)
+            if ((style[i] < '0' || style[i] > '9') && (style[i] != ';' || style[i - 1] == ';')) ok = false;
+        if (!ok) return false;
+        snprintf(suggestion_style_buf, sizeof suggestion_style_buf, "\033[%sm", style);
+        escape = suggestion_style_buf;
+    }
     memcpy(suggestion_strategies, order, count * sizeof *order);
     suggestion_strategy_count = count;
     suggestion_preview_enabled = preview;

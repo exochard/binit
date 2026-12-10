@@ -735,6 +735,44 @@ class CompletionTests(unittest.TestCase):
             row = next(row for row in session.screen.display if 'value one' in row and 'value two' in row)
             self.assertLess(row.index('value two'), 30)
 
+    def test_custom_process_commands_and_mixed_pid_descriptions(self):
+        extra = (
+            "BINIT_PROCESS_COMMANDS='myproc'\n"
+            "complete -W '-TERM $$ %1' myproc\n"
+        )
+        with Session(extra=extra, values=0) as session:
+            session.open("myproc ")
+            self.assertIn("-TERM", session.text)
+            self.assertRegex(session.text, r"\d+ +bash ")
+
+    def test_help_fallback_is_opt_in_and_parses_options(self):
+        extra = 'PATH="$PWD/fakebin:$PATH"\n'
+        with Session(extra=extra, values=0, framework=True) as session:
+            fakebin = session.directory / "fakebin"
+            fakebin.mkdir()
+            marker = session.directory / "help-ran"
+            tool = fakebin / "zzhelpoptdemo"
+            tool.write_text(
+                f"#!/bin/sh\n"
+                f"touch {shlex.quote(str(marker))}\n"
+                f"printf 'Options:\\n  -q, --quiet   Quiet mode\\n  --dry-run     Preview actions\\n'\n"
+            )
+            tool.chmod(0o755)
+            # Default: --help fallback is OFF, so Tab must NOT execute the binary.
+            session.send("zzhelpoptdemo --\t")
+            session.pump(0.35)
+            self.assertFalse(marker.exists())
+            session.send(b"\x03")
+            session.wait(lambda: session.text.count("READY>") >= 2)
+            # Opt-in: BINIT_HELP_FALLBACK=1 parses and completes --help options.
+            session.send("BINIT_HELP_FALLBACK=1\n")
+            session.wait(lambda: session.text.count("READY>") >= 3)
+            session.open("zzhelpoptdemo --")
+            self.assertTrue(marker.exists())
+            self.assertIn("--quiet", session.text)
+            self.assertIn("Quiet mode", session.text)
+            self.assertIn("--dry-run", session.text)
+
 
 if __name__ == "__main__":
     unittest.main()

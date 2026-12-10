@@ -1423,3 +1423,60 @@ class DaemonAndPromptWorkerTests(unittest.TestCase):
             self.assertNotIn('alpha-unique.txt', session.screen.display[prompt_row(session)])
             self.assertEqual(session.capture()[1], 'cat ./alpha-')
 
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_general_subcommands_patterns_and_sgr_ghost_style(self):
+        extra = (
+            'HOME="$PWD/fakehome"\n'
+            'PATH="$PWD/fakebin:$PATH"\n'
+            'BINIT_HIGHLIGHT_EXTENDED=1\n'
+            'BINIT_HIGHLIGHT_ERRORS=1\n'
+            'BINIT_HIGHLIGHT_STYLES="subcommand=1;35,syntax-error=1;31"\n'
+            'BINIT_HIGHLIGHT_PATTERNS="rm -rf *=1;37;41"\n'
+            'BINIT_SUBCOMMANDS="mycli:deploy"\n'
+            'BINIT_SUGGESTION_STYLE="38;5;242"\n'
+            'history -s "echo ghost-sgr-test"\n'
+            'binit_complete editor highlighting on\n'
+            'binit_complete editor suggestions on\n'
+        )
+        with Session(extra=extra, framework=True) as session:
+            (session.directory / 'fakehome').mkdir()
+            (session.directory / 'fakehome' / '.gitconfig').write_text('[alias]\n  lg = log --oneline\n')
+            (session.directory / 'fakebin').mkdir()
+            ext = session.directory / 'fakebin' / 'cargo-nextest'
+            ext.write_text('#!/bin/sh\n')
+            ext.chmod(0o755)
+            # Built-in non-git CLI subcommand (docker compose)
+            session.send('docker compose')
+            session.wait(lambda: b'\x1b[1;35mcompose' in session.transcript)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 2)
+            # User BINIT_SUBCOMMANDS
+            session.send('mycli deploy')
+            session.wait(lambda: b'\x1b[1;35mdeploy' in session.transcript)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 3)
+            # Dynamic Git alias from ~/.gitconfig via persistent daemon
+            session.send('git lg')
+            session.wait(lambda: b'\x1b[1;35mlg' in session.transcript)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 4)
+            # Dynamic <cmd>-<sub> on PATH via persistent daemon
+            session.send('cargo nextest')
+            session.wait(lambda: b'\x1b[1;35mnextest' in session.transcript)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 5)
+            # Custom highlight pattern (rm -rf *)
+            session.send('rm -rf /tmp/demo')
+            session.wait(lambda: b'\x1b[1;37;41mrm -rf /tmp/demo' in session.transcript)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 6)
+            # Tree-sitter syntax error with quotes
+            session.send('echo "hi" | | cat')
+            session.wait(lambda: b'\x1b[1;31m|' in session.transcript)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 7)
+            # Raw 256-color SGR suggestion style
+            session.send('echo ghost-s')
+            session.wait(lambda: b'\x1b[38;5;242mgr-test' in session.transcript)
+
+

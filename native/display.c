@@ -65,10 +65,20 @@ static const struct {
     [HL_SUBSTITUTION] = {"substitution", "35"},
     [HL_REDIRECTION] = {"redirection", "94"},
     [HL_BRACKET] = {"bracket", "1;33"},
-    [HL_GIT] = {"git", "1;34"},
+    [HL_SUBCOMMAND] = {"subcommand", "1;34"},
     [HL_SYNTAX_ERROR] = {"syntax-error", "1;31"},
 };
 static char highlight_overrides[HL_COLOR_COUNT][24];
+
+#define HIGHLIGHT_PATTERN_MAX 16u
+struct highlight_pattern {
+    char text[64];
+    size_t length;
+    bool prefix_wildcard;
+    char sgr[24];
+};
+static struct highlight_pattern highlight_patterns[HIGHLIGHT_PATTERN_MAX];
+static size_t highlight_pattern_count;
 
 #define HIGHLIGHT_FRAME_LIMIT 16384u
 struct highlight_request {
@@ -122,6 +132,16 @@ static bool highlight_same_word(size_t i, const char *name)
     return memcmp(highlight_shown[i].text, name, common) == 0;
 }
 
+static bool valid_sgr_slice(const char *value, const char *end)
+{
+    size_t size = (size_t)(end - value);
+    if (!size || size >= 24u || *value == ';' || end[-1] == ';') return false;
+    for (const char *ch = value; ch < end; ++ch) {
+        if ((*ch < '0' || *ch > '9') && (*ch != ';' || ch[-1] == ';')) return false;
+    }
+    return true;
+}
+
 static bool highlight_options(void)
 {
     const char *extended = get_string_value("BINIT_HIGHLIGHT_EXTENDED");
@@ -143,27 +163,62 @@ static bool highlight_options(void)
         const char *value = memchr(p, '=', (size_t)(end - p));
         if (!value) goto bad_style;
         size_t color = 0, name_size = (size_t)(value - p);
-        while (color < HL_COLOR_COUNT &&
-               (strlen(highlight_styles[color].name) != name_size ||
-                memcmp(p, highlight_styles[color].name, name_size) != 0)) ++color;
+        if (name_size == 3 && memcmp(p, "git", 3) == 0) {
+            color = HL_SUBCOMMAND;
+        } else {
+            while (color < HL_COLOR_COUNT &&
+                   (strlen(highlight_styles[color].name) != name_size ||
+                    memcmp(p, highlight_styles[color].name, name_size) != 0)) ++color;
+        }
         ++value;
         size_t size = (size_t)(end - value);
-        if (color == HL_COLOR_COUNT || !size || size >= sizeof styles[color] ||
-            styles[color][0] || *value == ';' || end[-1] == ';') goto bad_style;
-        for (const char *ch = value; ch < end; ++ch) {
-            if ((*ch < '0' || *ch > '9') && (*ch != ';' || ch[-1] == ';')) goto bad_style;
-        }
+        if (color == HL_COLOR_COUNT || styles[color][0] || !valid_sgr_slice(value, end)) goto bad_style;
         memcpy(styles[color], value, size);
         if (separator && !separator[1]) goto bad_style;
         p = separator ? separator + 1 : NULL;
     }
+    struct highlight_pattern patterns[HIGHLIGHT_PATTERN_MAX];
+    memset(patterns, 0, sizeof patterns);
+    size_t pat_count = 0;
+    const char *pat = get_string_value("BINIT_HIGHLIGHT_PATTERNS");
+    while (pat && *pat) {
+        const char *sep = pat + strcspn(pat, ",\n");
+        const char *end = sep;
+        if (end == pat) {
+            if (!*sep) break;
+            if (*sep == '\n') { pat = sep + 1; continue; }
+            goto bad_patterns;
+        }
+        const char *eq = memrchr(pat, '=', (size_t)(end - pat));
+        if (!eq || eq == pat || pat_count >= HIGHLIGHT_PATTERN_MAX) goto bad_patterns;
+        size_t plen = (size_t)(eq - pat);
+        if (plen >= sizeof patterns[0].text || !valid_sgr_slice(eq + 1, end)) goto bad_patterns;
+        struct highlight_pattern *slot = &patterns[pat_count++];
+        if (plen >= 2 && pat[plen - 1] == '*' && pat[plen - 2] == ' ') {
+            slot->prefix_wildcard = true;
+            --plen;
+        }
+        memcpy(slot->text, pat, plen);
+        slot->text[plen] = '\0';
+        slot->length = plen;
+        size_t slen = (size_t)(end - (eq + 1));
+        memcpy(slot->sgr, eq + 1, slen);
+        slot->sgr[slen] = '\0';
+        if (*sep == ',' && !sep[1]) goto bad_patterns;
+        pat = *sep ? sep + 1 : NULL;
+    }
     memcpy(highlight_overrides, styles, sizeof styles);
+    memcpy(highlight_patterns, patterns, sizeof patterns);
+    highlight_pattern_count = pat_count;
     highlighting_extended = !extended || !*extended || strcmp(extended, "1") == 0;
     highlighting_errors = errors && strcmp(errors, "1") == 0;
-    highlight_custom_styles = custom;
+    highlight_custom_styles = custom || pat_count > 0;
     return true;
 bad_style:
     fputs("binit: highlighting: invalid BINIT_HIGHLIGHT_STYLES\n", stderr);
+    return false;
+bad_patterns:
+    fputs("binit: highlighting: invalid BINIT_HIGHLIGHT_PATTERNS\n", stderr);
     return false;
 }
 
@@ -252,7 +307,7 @@ static bool local_command_begins(const char *prefix)
 static char highlight_kind(enum binit_highlight_role role)
 {
     static const char kinds[] = {[HL_COMMAND_NAME] = 'c', [HL_PATH_NAME] = 'p', [HL_ARGUMENT_NAME] = 'a',
-                                 [HL_PARTIAL_NAME] = 'q', [HL_OUTPUT_NAME] = 'o'};
+                                 [HL_PARTIAL_NAME] = 'q', [HL_OUTPUT_NAME] = 'o', [HL_SUBCOMMAND_NAME] = 's'};
     return kinds[role];
 }
 
@@ -263,6 +318,7 @@ static uint8_t highlight_path_color(char kind, char result)
         case 'm': return HL_MISSING;
         case 'r': return kind == 'b' ? HL_COMMAND : HL_PATH;
         case 'p': return HL_PATH;
+        case 's': return HL_SUBCOMMAND;
         case 'n': return kind == 'p' || kind == 'o' ? HL_MISSING_PATH : HL_PLAIN;
         default: return HL_PLAIN;
     }
@@ -303,7 +359,14 @@ static void highlight_live(uint8_t *colors, const struct binit_highlight_tokens 
             if (!request->size) return;
         } else {
             size_t at = request->size + 1u;
-            if (usable && highlight_field(request, kind, name)) {
+            const char *field_text = name;
+            char sub_buf[128];
+            if (scope.role == HL_SUBCOMMAND_NAME) {
+                int wrote = snprintf(sub_buf, sizeof sub_buf, "%s\x1f%s", scope.command, name);
+                if (wrote <= 0 || (size_t)wrote >= sizeof sub_buf) continue;
+                field_text = sub_buf;
+            }
+            if (usable && highlight_field(request, kind, field_text)) {
                 kinds[request->count] = kind;
                 names[request->count] = request->frame + at;
                 pending[request->count++] = scope;
@@ -378,8 +441,36 @@ static void paint_color(unsigned int *color, unsigned int wanted, bool styled_pl
         (highlighting_extended || highlighting_errors || highlight_custom_styles))
         fputs("\033[0m", rl_outstream);
     *color = wanted;
-    const char *style = highlight_overrides[wanted][0] ? highlight_overrides[wanted] : highlight_styles[wanted].sgr;
+    const char *style;
+    if (wanted >= HL_COLOR_COUNT && wanted < HL_COLOR_COUNT + highlight_pattern_count) {
+        style = highlight_patterns[wanted - HL_COLOR_COUNT].sgr;
+    } else if (wanted < HL_COLOR_COUNT) {
+        style = highlight_overrides[wanted][0] ? highlight_overrides[wanted] : highlight_styles[wanted].sgr;
+    } else {
+        style = "0";
+    }
     fprintf(rl_outstream, "\033[%sm", style);
+}
+
+static void apply_highlight_patterns(const char *text, size_t length, uint8_t *colors)
+{
+    for (size_t p = 0; p < highlight_pattern_count; ++p) {
+        const struct highlight_pattern *pat = &highlight_patterns[p];
+        if (!pat->length || pat->length > length) continue;
+        uint8_t code = (uint8_t)(HL_COLOR_COUNT + p);
+        for (size_t i = 0; i + pat->length <= length;) {
+            if (memcmp(text + i, pat->text, pat->length) != 0) {
+                ++i;
+                continue;
+            }
+            size_t end = i + pat->length;
+            if (pat->prefix_wildcard) {
+                while (end < length && !strchr(";|&`\n", text[end])) ++end;
+            }
+            memset(colors + i, code, end - i);
+            i = end;
+        }
+    }
 }
 
 static void paint_plain(unsigned int *color, bool styled_plain)
@@ -406,7 +497,7 @@ static bool paint_colors(const struct binit_layout *layout, int columns, int *ro
     if (highlighting_extended) {
         struct binit_highlight_tokens tokens;
         if (!binit_highlight_extended(text, length, offset + (size_t)rl_point, all, &tokens,
-                                      binit_ed_alias_lookup)) return false;
+                                      binit_ed_alias_lookup, get_string_value("BINIT_SUBCOMMANDS"))) return false;
         size_t kept = 0;
         for (size_t i = 0; i < tokens.count; ++i) {
             if (tokens.items[i].start < offset) continue;
@@ -420,6 +511,7 @@ static bool paint_colors(const struct binit_layout *layout, int columns, int *ro
     } else if (alias_context_unknown(text)) memset(colors, 0, (size_t)rl_end);
     else if (!binit_highlight(text, length, all)) return false;
     if (highlighting_errors) binit_highlight_errors(text, length, all);
+    if (highlight_pattern_count) apply_highlight_patterns(text, length, all);
     memcpy(painted_colors, colors, (size_t)rl_end);
     painted_length = (size_t)rl_end;
     binit_ed_move_to(row, 0, layout->column[0]);
@@ -925,7 +1017,9 @@ void binit_ed_print_report(void)
             if (i < snapshot->end && snapshot->colors[i] == snapshot->colors[start]) continue;
             uint8_t color = snapshot->colors[start];
             char label[64];
-            snprintf(label, sizeof label, "%s", color < HL_COLOR_COUNT ? highlight_styles[color].name : "unknown");
+            snprintf(label, sizeof label, "%s",
+                     color < HL_COLOR_COUNT ? highlight_styles[color].name :
+                     (color < HL_COLOR_COUNT + highlight_pattern_count ? "pattern" : "unknown"));
             printf("%-14s%zu-%zu %-11s", start ? "" : "colors", start, i, label);
             report_quoted(snapshot->line + start, i - start);
             start = i;

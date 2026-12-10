@@ -464,21 +464,29 @@ def cleanup_observation(pid):
     return {'resources': resources, 'fd_targets': targets, 'partial': partial}
 
 
-def cleanup_complete(observation, bound):
+def is_editor_daemon(pid):
+    try:
+        return b'__editor-daemon\x00' in (Path('/proc') / str(pid) / 'cmdline').read_bytes()
+    except OSError:
+        return False
+
+
+def cleanup_complete(observation, bound, expected_processes=1):
     resources = observation['resources']
     return (not observation['partial'] and not resources['partial']
-            and resources['processes'] == 1 and resources['discovered_processes'] == 1
+            and resources['processes'] == expected_processes
+            and resources['discovered_processes'] == expected_processes
             and resources['zombies'] == 0 and (bound is None or resources['fds_sum'] <= bound))
 
 
-def cleanup_quiescence(pid, bound, samples):
+def cleanup_quiescence(pid, bound, samples, expected_processes=1):
     """Keep the immediate sample and wait at most 100 ms for cleanup."""
     deadline = time.monotonic() + .1
     for index in range(21):
         observation = cleanup_observation(pid)
         samples.append(observation)
         observed_at = time.monotonic()
-        if observed_at <= deadline and cleanup_complete(observation, bound):
+        if observed_at <= deadline and cleanup_complete(observation, bound, expected_processes):
             return True
         remaining = deadline - observed_at
         if index == 20 or remaining <= 0:
@@ -489,9 +497,12 @@ def cleanup_quiescence(pid, bound, samples):
 
 def isolated_cancellation(shell, subject, directory, row, pairing=None):
     path = tag(shell, directory, 'isolated-cancel')
+    probe = cleanup_observation(shell.pid)['resources']
+    daemon_pids = [r['pid'] for r in probe['samples'] if r['pid'] != shell.pid and is_editor_daemon(r['pid'])]
+    expected_processes = 1 + (1 if len(daemon_pids) == 1 and subject in NATIVE_SUBJECTS else 0)
     baseline_samples = []
     row['traces']['isolated-baseline-observations'] = baseline_samples
-    if not cleanup_quiescence(shell.pid, None, baseline_samples):
+    if not cleanup_quiescence(shell.pid, None, baseline_samples, expected_processes):
         raise RuntimeError('isolated provider baseline is not a complete single-shell observation')
     baseline = baseline_samples[-1]
     resources_before = baseline['resources']
@@ -544,8 +555,10 @@ def isolated_cancellation(shell, subject, directory, row, pairing=None):
     row['traces']['isolated-slow-cancel'].update(isolated_effect(subject, actual, response_ms))
     cleanup_samples = []
     row['traces']['isolated-slow-cancel']['cleanup_observations'] = cleanup_samples
-    if not cleanup_quiescence(shell.pid, resources_before['fds_sum'], cleanup_samples):
+    if not cleanup_quiescence(shell.pid, resources_before['fds_sum'], cleanup_samples, expected_processes):
         raise RuntimeError('isolated provider owned child cleanup was not established')
+    if any(r['pid'] == provider_pid for r in cleanup_samples[-1]['resources']['samples']):
+        raise RuntimeError('isolated provider process still present after cleanup')
     row['traces']['isolated-slow-cancel']['resources_after'] = cleanup_samples[-1]['resources']
 
 
@@ -873,6 +886,8 @@ def main():
     parser.add_argument('--histories', nargs='+')
     parser.add_argument('--binit-history-range', choices=('full', 'recent'), default='full',
                         help='expected Ctrl-R range (recent for the 0.1.0 and 0.1.1 releases)')
+    parser.add_argument('--ble-entry-sha256',
+                        help='expected SHA-256 of locally built ble/out/ble.sh (defaults to frozen policy hash)')
     parser.add_argument('--skip-pairing', action='store_true', help='diagnostic only; does not qualify the corpus')
     args = parser.parse_args()
     args.work, args.output, args.sources, args.binary = (args.work.resolve(), args.output.resolve(),
@@ -901,7 +916,8 @@ def main():
         source_lock = json.loads(corpus.SPEC.read_text())
         result['source_receipts'] = corpus.verify_sources(args.sources, source_lock)
         source = args.sources / 'sources'
-        if digest(source / policy['sources']['ble_entry']) != policy['sources']['ble_entry_sha256']:
+        expected_ble = args.ble_entry_sha256 or policy['sources']['ble_entry_sha256']
+        if digest(source / policy['sources']['ble_entry']) != expected_ble:
             raise RuntimeError('ble.sh build output differs from frozen editor policy')
         result['inputs'] = identity(args, source)
         result['bash_version'] = subprocess.check_output([args.bash, '--version'], text=True).splitlines()[0]

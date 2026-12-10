@@ -5,6 +5,14 @@ use std::process::Command;
 fn main() {
     for file in [
         "native/completion.c",
+        "native/editor_internal.h",
+        "native/hooks.c",
+        "native/display.c",
+        "native/picker.c",
+        "native/complete.c",
+        "native/suggest.c",
+        "native/history.c",
+        "native/abbr.c",
         "native/menu.c",
         "native/menu.h",
         "native/effects.c",
@@ -112,6 +120,13 @@ fn module_command(headers: &std::path::Path, readline: &std::path::Path) -> Comm
         .arg(headers.join("builtins"))
         .args([
             "native/completion.c",
+            "native/hooks.c",
+            "native/display.c",
+            "native/picker.c",
+            "native/complete.c",
+            "native/suggest.c",
+            "native/history.c",
+            "native/abbr.c",
             "native/menu.c",
             "native/effects.c",
             "native/layout.c",

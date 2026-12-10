@@ -87,44 +87,19 @@ static struct {
 static size_t highlight_shown_count;
 static char local_unmatched[256];
 
+static const char *alias_only_lookup(const char *word, size_t length)
+{
+    char name[257];
+    if (!expand_aliases || !length || length >= sizeof name) return NULL;
+    memcpy(name, word, length);
+    name[length] = '\0';
+    const alias_t *alias = find_alias(name);
+    return alias ? alias->value : NULL;
+}
+
 static bool alias_reshapes(const alias_t *alias)
 {
-    static const char *const openers[] = {"!", "[[", "case", "coproc", "do", "elif", "else", "for",
-                                          "function", "if", "in", "select", "then", "time", "until", "while", "{"};
-    for (int depth = 0; alias && depth < 8; ++depth) {
-        const char *value = alias->value;
-        size_t length = strlen(value), segment = 0;
-        while (length && strchr(" \t\n", value[length - 1])) --length;
-        if (!length) return true;
-        char quote = 0;
-        for (size_t i = 0; i < length; ++i) {
-            if (quote) {
-                if (value[i] == quote) quote = 0;
-                else if (value[i] == '\\' && quote == '"') ++i;
-            } else if (value[i] == '\\') {
-                ++i;
-            } else if (value[i] == '\'' || value[i] == '"') {
-                quote = value[i];
-            } else if (strchr(";|&\n(", value[i])) {
-                segment = i + 1;
-            }
-        }
-        if (quote || strchr("|&;({\\", value[length - 1])) return true;
-        size_t start = length;
-        while (start > segment && !strchr(" \t", value[start - 1])) --start;
-        for (size_t i = 0; i < sizeof openers / sizeof *openers; ++i)
-            if (strlen(openers[i]) == length - start && !memcmp(value + start, openers[i], length - start)) return true;
-        while (segment < length && strchr(" \t", value[segment])) ++segment;
-        size_t head = strcspn(value + segment, " \t");
-        char name[257];
-        if (!head || head >= sizeof name) return false;
-        memcpy(name, value + segment, head);
-        name[head] = '\0';
-        const alias_t *next = find_alias(name);
-        if (!next || next == alias) return false;
-        alias = next;
-    }
-    return true;
+    return alias && binit_alias_reshapes_str(alias->name, alias->value, alias_only_lookup);
 }
 
 static bool alias_context_unknown(const char *line)
@@ -138,16 +113,6 @@ static bool alias_context_unknown(const char *line)
     name[length] = '\0';
     const alias_t *alias = find_alias(name);
     return alias && alias_reshapes(alias);
-}
-
-static const char *highlight_alias_value(const char *word, size_t length)
-{
-    char name[257];
-    if (!expand_aliases || !length || length >= sizeof name) return NULL;
-    memcpy(name, word, length);
-    name[length] = '\0';
-    const alias_t *alias = find_alias(name);
-    return alias ? alias->value : binit_ed_abbreviation_value(name);
 }
 
 static bool highlight_same_word(size_t i, const char *name)
@@ -237,26 +202,8 @@ static bool highlight_field(struct highlight_request *request, char kind, const 
 
 static bool highlight_literal(struct binit_highlight_token scope, char *name, bool *quoted)
 {
-    const char *start = rl_line_buffer + scope.start, *end = rl_line_buffer + scope.end;
-    char quote = (*start == '\'' || *start == '"') ? *start++ : '\0';
-    *quoted = quote != '\0';
-    if (quote && (start == end || *--end != quote)) return false;
-    if (start == end || (quote && *start == '~')) return false;
-    if (*start == '~' && start[1] != '/') return false;
-    char *out = name;
-    for (const char *p = start; p < end; ++p) {
-        if (quote == '"' && strchr("$\"\\`", *p)) return false;
-        if (quote == '\'' && *p == '\'') return false;
-        if (!quote && *p == '\\' && p + 1 < end) {
-            *quoted = true;
-            ++p;
-        } else if (!quote && strchr(" \t\r\n'\"`\\$*?[]{}<>()|&;!", *p)) {
-            return false;
-        }
-        *out++ = *p;
-    }
-    *out = '\0';
-    return !(*quoted && *name == '~');
+    return binit_unescape_literal(rl_line_buffer + scope.start, rl_line_buffer + scope.end,
+                                  name, BINIT_HIGHLIGHT_LIMIT + 1u, quoted);
 }
 
 static uint8_t highlight_command(char *name, bool quoted)
@@ -459,7 +406,7 @@ static bool paint_colors(const struct binit_layout *layout, int columns, int *ro
     if (highlighting_extended) {
         struct binit_highlight_tokens tokens;
         if (!binit_highlight_extended(text, length, offset + (size_t)rl_point, all, &tokens,
-                                      highlight_alias_value)) return false;
+                                      binit_ed_alias_lookup)) return false;
         size_t kept = 0;
         for (size_t i = 0; i < tokens.count; ++i) {
             if (tokens.items[i].start < offset) continue;

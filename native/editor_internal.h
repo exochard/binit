@@ -45,6 +45,7 @@
 #include "menu.h"
 #include "effects.h"
 #include "layout.h"
+#include "shell_parse.h"
 #include "worker.h"
 #include "prompt_worker.h"
 #ifdef BINIT_HIGHLIGHT
@@ -161,6 +162,8 @@ extern int find_reserved_word(char *);
 extern struct binit_context *binit_ed_active;
 
 /* hooks.c */
+const char *binit_ed_alias_lookup(const char *word, size_t length);
+const char *binit_ed_extra_precommands(void);
 int binit_ed_rl_option(const char *name);
 long binit_ed_milliseconds(void);
 int binit_ed_timeline_clock(void);

@@ -100,6 +100,12 @@ static void test_prompt(void)
     assert(binit_prompt_cells("\033[1;32mab\033[0m") == 2);
     assert(binit_prompt_cells("\033[1Aab") == -1);
     assert(binit_prompt_cells("\033]0;t\007ab") == -1);
+    /* Semantic prompt marks (OSC 133) and hyperlinks (OSC 8), BEL and ST terminated. */
+    assert(binit_prompt_cells("\033]133;A\007ab> ") == 4);
+    assert(binit_prompt_cells("\033]133;A;k=i\033\\ab> ") == 4);
+    assert(binit_prompt_cells("\033]8;;https://example.com\033\\link\033]8;;\033\\> ") == 6);
+    assert(binit_prompt_cells("\033]133;A") == -1);
+    assert(binit_prompt_rows("\033]133;A\007~/p\n\033]133;B\007> ", 80) == 1);
     assert(binit_prompt_cells("\001ab") == -1);
     assert(binit_prompt_cells("\001\n\002x") == -1); /* the cut leaves a stray STX */
     assert(binit_prompt_cells("\001a\002\n\001b\002x") == 1);

@@ -518,40 +518,19 @@ void binit_ed_refresh_completion_suggestion(void)
         binit_ed_redisplay();
 }
 
-static bool runs_next_word(const char *word, size_t length)
-{
-    static const char *const names[] = {"!", "builtin", "command", "do", "doas", "else", "env", "exec", "if",
-                                        "nice", "nohup", "sudo", "then", "time", "until", "watch", "while", "xargs"};
-    for (size_t i = 0; i < sizeof names / sizeof *names; ++i)
-        if (strlen(names[i]) == length && !memcmp(names[i], word, length)) return true;
-    return false;
-}
-
 static bool suggestion_word(const char *line, size_t end, size_t *start, bool *command)
 {
-    size_t i = end;
-    while (i > 0) {
-        if (strchr(" \t\n;|&(<>=", line[i - 1])) {
-            size_t slashes = 0;
-            while (i - 1 > slashes && line[i - 2 - slashes] == '\\') ++slashes;
-            if (!(slashes % 2)) break;
-        }
-        --i;
-    }
-    if (i == end || line[i] == '-' || (line[i] == '~' && (i + 1 == end || line[i + 1] != '/')) ||
-        (i > 0 && line[i - 1] == '=')) return false;
+    struct binit_command_context cmd;
+    if (!binit_analyze_command(line, end, end, binit_ed_alias_lookup, binit_ed_extra_precommands(), &cmd) ||
+        cmd.in_quote || cmd.in_arithmetic || cmd.word_start >= end)
+        return false;
+    size_t i = cmd.word_start;
+    if (line[i] == '-' || (line[i] == '~' && (i + 1 == end || line[i + 1] != '/'))) return false;
+    if (cmd.command_position && binit_assignment_name(line + i, end - i)) return false;
     for (size_t j = i; j < end; ++j)
-        if (strchr("'\"$`*?[{!", line[j]) || (unsigned char)line[j] < ' ') return false;
-    size_t before = i;
-    while (before > 0 && (line[before - 1] == ' ' || line[before - 1] == '\t')) --before;
+        if (strchr("'\"$`*?[{!=", line[j]) || (unsigned char)line[j] < ' ') return false;
     *start = i;
-    *command = before == 0 || strchr(";|&(\n", line[before - 1]);
-    if (!*command && before == i) return false;
-    if (!*command) {
-        size_t word = before;
-        while (word > 0 && !strchr(" \t\n;|&(", line[word - 1])) --word;
-        *command = runs_next_word(line + word, before - word);
-    }
+    *command = cmd.command_position;
     return true;
 }
 

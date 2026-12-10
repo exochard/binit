@@ -72,6 +72,24 @@ int binit_prompt_rows(const char *prompt, int columns)
     return rows;
 }
 
+static const char *skip_known_osc(const char *p, const char *end)
+{
+    /* Recognize zero-width semantic prompt marks (OSC 133) and hyperlinks (OSC 8),
+       terminated by BEL (\007) or ST (\033\\), without accepting arbitrary OSC payloads. */
+    if (p + 3 >= end || p[0] != '\033' || p[1] != ']') return NULL;
+    const char *body = NULL;
+    if (p + 6 <= end && memcmp(p + 2, "133;", 4) == 0) body = p + 6;
+    else if (p + 4 <= end && memcmp(p + 2, "8;", 2) == 0) body = p + 4;
+    else return NULL;
+    const char *limit = body + 2048 < end ? body + 2048 : end;
+    for (const char *q = body; q < limit; ++q) {
+        if (*q == '\007') return q + 1;
+        if (*q == '\033' && q + 1 < end && q[1] == '\\') return q + 2;
+        if ((unsigned char)*q < 0x20 || *q == 0x7f) return NULL;
+    }
+    return NULL;
+}
+
 static int prompt_span_cells(const char *p, const char *end)
 {
     int width = 0;
@@ -87,6 +105,12 @@ static int prompt_span_cells(const char *p, const char *end)
             while (p < end && ((*p >= '0' && *p <= '9') || *p == ';' || *p == ':')) ++p;
             if (p == end || *p != 'm') return -1;
             ++p;
+            continue;
+        }
+        if (*p == '\033' && p + 1 < end && p[1] == ']') {
+            const char *after = skip_known_osc(p, end);
+            if (!after) return -1;
+            p = after;
             continue;
         }
         size_t used;

@@ -26,6 +26,22 @@ static bool fast_poll_highlight, fast_poll_suggestion;
 static struct binit_binding word_keys[2], clear_key;
 static bool keys_enabled;
 
+const char *binit_ed_alias_lookup(const char *word, size_t length)
+{
+    char name[257];
+    if (!expand_aliases || !length || length >= sizeof name) return NULL;
+    memcpy(name, word, length);
+    name[length] = '\0';
+    const alias_t *alias = find_alias(name);
+    return alias ? alias->value : binit_ed_abbreviation_value(name);
+}
+
+const char *binit_ed_extra_precommands(void)
+{
+    const char *extra = get_string_value("BINIT_PRECOMMANDS");
+    return extra && *extra ? extra : NULL;
+}
+
 int binit_ed_rl_option(const char *name)
 {
     const char *value = rl_variable_value(name);

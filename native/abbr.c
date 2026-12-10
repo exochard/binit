@@ -26,34 +26,25 @@ static bool expand_abbreviation(int end)
     const char *line = rl_line_buffer;
     if (!line || end < 1 || end > rl_end || !interactive_shell || executing_builtin || running_trap ||
         parse_and_execute_level || get_current_prompt_level() != 1) return false;
-    int begin = end;
-    while (begin > 0 && !strchr(" \t\n;|&()<>'\"`$\\{}=", line[begin - 1])) --begin;
-    if (begin == end || end - begin > 64) return false;
-    int before = begin;
-    while (before > 0 && (line[before - 1] == ' ' || line[before - 1] == '\t')) --before;
-    if (before > 0) {
-        char separator = line[before - 1], previous = before > 1 ? line[before - 2] : '\0';
-        int escapes = 0;
-        while (before - 2 - escapes >= 0 && line[before - 2 - escapes] == '\\') ++escapes;
-        if (!strchr(";|&(\n", separator) || escapes % 2 || (separator == '&' && strchr("<>", previous)) ||
-            (separator == '(' && previous == '('))
-            return false;
-    }
-    bool single = false, twin = false;
-    for (int i = 0; i < begin; ++i) {
-        if (line[i] == '\\' && !single) ++i;
-        else if (line[i] == '\'' && !twin) single = !single;
-        else if (line[i] == '"' && !single) twin = !twin;
-    }
-    if (single || twin) return false;
+    struct binit_command_context cmd;
+    if (!binit_analyze_command(line, (size_t)rl_end, (size_t)end,
+                               binit_ed_alias_lookup, binit_ed_extra_precommands(), &cmd))
+        return false;
+    if (cmd.in_quote || cmd.in_arithmetic || cmd.word_quoted || cmd.word_has_expansion ||
+        !cmd.command_position || cmd.word_start >= (size_t)end)
+        return false;
+    size_t begin = cmd.word_start, length = (size_t)end - begin;
+    if (!length || length > 64) return false;
+    for (size_t i = begin; i < (size_t)end; ++i)
+        if (strchr(" \t\n;|&()<>'\"`$\\{}=", line[i])) return false;
     char word[65];
-    memcpy(word, line + begin, (size_t)(end - begin));
-    word[end - begin] = '\0';
+    memcpy(word, line + begin, length);
+    word[length] = '\0';
     const char *value = binit_ed_abbreviation_value(word);
     if (!value) return false;
     rl_begin_undo_group();
-    rl_delete_text(begin, end);
-    rl_point = begin;
+    rl_delete_text((int)begin, end);
+    rl_point = (int)begin;
     rl_insert_text(value);
     rl_end_undo_group();
     return true;

@@ -24,6 +24,7 @@
 #include "unwind_prot.h"
 #include "quit.h"
 #include <readline/readline.h>
+#include "shell_parse.h"
 #include "worker.h"
 
 #define OUTPUT_LIMIT ((size_t)1024 * 1024)
@@ -109,16 +110,13 @@ static bool completion_context(struct request *request)
 
 static bool preview_context(struct request *request)
 {
-    char *copy = strdup(request->line);
+    size_t line_len = strlen(request->line);
+    char *copy = malloc(line_len + 2u);
     if (!copy) return false;
-    char *words[64];
-    size_t count = 0;
-    char *save = NULL;
-    for (char *word = strtok_r(copy, " ", &save); word; word = strtok_r(NULL, " ", &save)) {
-        if (count >= 63) {free(copy); return false;}
-        words[count++] = word;
-    }
-    if (rl_end > 0 && request->line[rl_end - 1] == ' ') words[count++] = "";
+    const char *words[64];
+    bool trailing = false;
+    size_t count = binit_split_words(request->line, line_len, copy, line_len + 2u, words, 63, &trailing);
+    if (trailing && count < 64) words[count++] = "";
     if (count < 2) {free(copy); return false;}
     request->context = malloc(CONTEXT_LIMIT);
     char position[24], number[24], current[24];

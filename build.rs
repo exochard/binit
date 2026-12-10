@@ -13,6 +13,8 @@ fn main() {
         "native/suggest.c",
         "native/history.c",
         "native/abbr.c",
+        "native/shell_parse.c",
+        "native/shell_parse.h",
         "native/menu.c",
         "native/menu.h",
         "native/effects.c",
@@ -37,6 +39,7 @@ fn main() {
         "BINIT_READLINE_82_INCLUDE",
         "BINIT_SYNTAX_SOURCE",
         "BINIT_SYNTAX_RUNTIME",
+        "BINIT_NO_HIGHLIGHT",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
@@ -127,6 +130,7 @@ fn module_command(headers: &std::path::Path, readline: &std::path::Path) -> Comm
             "native/suggest.c",
             "native/history.c",
             "native/abbr.c",
+            "native/shell_parse.c",
             "native/menu.c",
             "native/effects.c",
             "native/layout.c",
@@ -200,11 +204,29 @@ fn verify_syntax(source: &std::path::Path, runtime: &std::path::Path) {
 }
 
 fn syntax_inputs(out: &std::path::Path) -> Option<(Vec<String>, Vec<PathBuf>)> {
-    let source = PathBuf::from(env::var_os("BINIT_SYNTAX_SOURCE")?);
-    let runtime = PathBuf::from(
-        env::var_os("BINIT_SYNTAX_RUNTIME")
-            .expect("set BINIT_SYNTAX_RUNTIME to the prepared pinned runtime"),
-    );
+    if env::var_os("BINIT_NO_HIGHLIGHT").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let (source, runtime) = match env::var_os("BINIT_SYNTAX_SOURCE") {
+        Some(source) => {
+            let runtime = PathBuf::from(
+                env::var_os("BINIT_SYNTAX_RUNTIME")
+                    .expect("set BINIT_SYNTAX_RUNTIME to the prepared pinned runtime"),
+            );
+            (PathBuf::from(source), runtime)
+        }
+        None => {
+            let default_source = PathBuf::from(".cache/syntax-prepared-v4");
+            let default_runtime = PathBuf::from(".cache/syntax-runtime-v4");
+            if default_source.join("src/parser.c").is_file()
+                && default_runtime.join("runtime.json").is_file()
+            {
+                (default_source, default_runtime)
+            } else {
+                return None;
+            }
+        }
+    };
     verify_syntax(&source, &runtime);
     for file in [
         "src/parser.c",

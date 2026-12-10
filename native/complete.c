@@ -281,112 +281,26 @@ static long option_milliseconds(void)
     return (long)now.tv_sec * 1000L + now.tv_nsec / 1000000L;
 }
 
-static bool option_name_char(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("._+-", c);
-}
-
-struct command_words {
-    bool command_position;
-    char base[96];
-    char first[2][96];
-    size_t arguments;
-};
-
-#define COMMAND_WORDS 24
-
-static bool command_words(const struct binit_context *ctx, int start, struct command_words *found)
-{
-    memset(found, 0, sizeof *found);
-    int from = start;
-    while (from > 0 && !strchr(";|&(\n", ctx->line[from - 1])) --from;
-    char words[COMMAND_WORDS][96];
-    size_t count = 0;
-    for (int i = from; i < start;) {
-        while (i < start && (ctx->line[i] == ' ' || ctx->line[i] == '\t')) ++i;
-        int begin = i;
-        while (i < start && ctx->line[i] != ' ' && ctx->line[i] != '\t') ++i;
-        if (i == begin) break;
-        size_t length = (size_t)(i - begin);
-        if (length >= sizeof words[0] || count == COMMAND_WORDS) return false;
-        memcpy(words[count], ctx->line + begin, length);
-        words[count][length] = '\0';
-        ++count;
-    }
-    static const struct {const char *name, *valued;} precommands[] = {
-        {"builtin", ""}, {"command", ""}, {"doas", "uC"}, {"env", "CSu"}, {"exec", "a"},
-        {"nice", "n"}, {"nohup", ""}, {"sudo", "CDghpRrTtUu"}, {"time", ""}};
-    const char *valued = NULL;
-    size_t at = 0, literal = COMMAND_WORDS;
-    for (int expansions = 0; at < count;) {
-        const char *word = words[at];
-        if (word[0] == '-') {
-            if (valued && word[1] && !word[2] && strchr(valued, word[1])) ++at;
-            ++at;
-            continue;
-        }
-        if (strchr(word, '=') && word[0] != '=') {++at; continue;}
-        bool skipped = false;
-        for (size_t i = 0; !skipped && i < sizeof precommands / sizeof *precommands; ++i)
-            if (!strcmp(word, precommands[i].name)) {valued = precommands[i].valued; skipped = true;}
-        if (skipped) {++at; continue;}
-        const alias_t *alias = expand_aliases && expansions < 4 && at != literal ? find_alias((char *)word) : NULL;
-        if (!alias) break;
-        char spliced[COMMAND_WORDS][96];
-        size_t used = 0;
-        for (const char *p = alias->value; *p && used < COMMAND_WORDS;) {
-            p += strspn(p, " \t");
-            size_t length = strcspn(p, " \t;|&");
-            if (!length) break;
-            if (length >= sizeof spliced[0]) return false;
-            memcpy(spliced[used], p, length);
-            spliced[used++][length] = '\0';
-            p += length;
-            if (*p && strchr(";|&", *p)) return false;
-        }
-        if (!used || count - 1u + used > COMMAND_WORDS) break;
-        if (!strcmp(spliced[0], word)) literal = at;
-        memmove(words[at + used], words[at + 1], (count - at - 1u) * sizeof words[0]);
-        memcpy(words[at], spliced, used * sizeof words[0]);
-        count += used - 1u;
-        ++expansions;
-    }
-    if (at >= count) {
-        found->command_position = true;
-        return true;
-    }
-    const char *command = words[at];
-    const char *base = strrchr(command, '/');
-    base = base ? base + 1 : command;
-    for (const char *p = base; *p; ++p) if (!option_name_char(*p)) return true;
-    if (!*base || *base == '-') return true;
-    snprintf(found->base, sizeof found->base, "%s", base);
-    for (size_t i = at + 1; i < count; ++i) {
-        if (words[i][0] == '-') continue;
-        if (found->arguments < 2) snprintf(found->first[found->arguments], sizeof found->first[0], "%s", words[i]);
-        ++found->arguments;
-    }
-    return true;
-}
-
 static size_t option_pages(const struct binit_context *ctx, int start, char pages[3][96])
 {
-    struct command_words words;
-    if (!command_words(ctx, start, &words) || !words.base[0]) return 0;
+    struct binit_command_context words;
+    if (!binit_analyze_command(ctx->line, strlen(ctx->line), (size_t)start,
+                               binit_ed_alias_lookup, binit_ed_extra_precommands(), &words) ||
+        !words.command[0]) return 0;
     size_t pages_found = 0;
-    for (size_t i = 0; i < 2 && i < words.arguments; ++i) {
-        const char *first = words.first[i];
+    for (size_t i = 0; i < 2 && i < words.arg_count; ++i) {
+        const char *first = words.first_args[i];
         bool plain = *first != '\0';
         for (const char *p = first; *p; ++p) plain &= (*p >= 'a' && *p <= 'z') || *p == '-';
-        size_t head = strlen(words.base), tail = strlen(first);
+        size_t head = strlen(words.command), tail = strlen(first);
         if (plain && head + tail + 2u <= sizeof pages[0]) {
-            memcpy(pages[pages_found], words.base, head);
+            memcpy(pages[pages_found], words.command, head);
             pages[pages_found][head] = '-';
             memcpy(pages[pages_found] + head + 1u, first, tail + 1u);
             ++pages_found;
         }
     }
-    snprintf(pages[pages_found++], sizeof pages[0], "%s", words.base);
+    snprintf(pages[pages_found++], sizeof pages[0], "%s", words.command);
     return pages_found;
 }
 
@@ -636,12 +550,13 @@ static void describe_summaries(struct binit_context *ctx, const char *command)
 static void describe_candidates(struct binit_context *ctx)
 {
     int start = word_start(ctx->line, ctx->point);
-    struct command_words words;
-    if (!ctx->menu.total || !command_words(ctx, start, &words)) return;
+    struct binit_command_context words;
+    if (!ctx->menu.total || !binit_analyze_command(ctx->line, strlen(ctx->line), (size_t)start,
+                                                   binit_ed_alias_lookup, binit_ed_extra_precommands(), &words)) return;
     if (ctx->line[start] != '-') {
-        if (takes_processes(words.base)) describe_processes(ctx);
+        if (takes_processes(words.command)) describe_processes(ctx);
         else if (words.command_position) describe_summaries(ctx, NULL);
-        else if (words.base[0] && !words.arguments && !ctx->filenames) describe_summaries(ctx, words.base);
+        else if (words.command[0] && !words.arg_count && !ctx->filenames) describe_summaries(ctx, words.command);
         return;
     }
     const char *list = command_options(ctx, start);

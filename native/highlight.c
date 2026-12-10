@@ -1,4 +1,5 @@
 #include "highlight.h"
+#include "shell_parse.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,29 +25,11 @@ struct decoration {
     struct bracket opening, closing;
 };
 
-/* Commands that run the command named by a later word. `values` lists the short options whose value
-   is the next word; `positionals` counts the operands before the command, as timeout's duration. */
-struct precommand {
-    const char *name, *values;
-    unsigned char positionals;
-    bool assignments;
-};
-
-static const struct precommand precommands[] = {
-    {"builtin", "", 0, false}, {"chronic", "", 0, false}, {"command", "", 0, false},
-    {"doas", "uC", 0, false}, {"eatmydata", "", 0, false}, {"env", "CPSu", 0, true},
-    {"exec", "a", 0, false}, {"flock", "wE", 1, false}, {"ionice", "cnp", 0, false},
-    {"nice", "n", 0, false}, {"nohup", "", 0, false}, {"pkexec", "u", 0, false},
-    {"setsid", "", 0, false}, {"stdbuf", "eio", 0, false}, {"sudo", "CDghprRtTuU", 0, true},
-    {"taskset", "", 1, false}, {"time", "", 0, false}, {"timeout", "ks", 1, false},
-    {"unbuffer", "", 0, false}, {"watch", "n", 0, false}, {"xargs", "adEILnPs", 0, false},
-};
-
 /* Where a simple command's words stand: before `--`, after `git` (whose first non-option word is a
    subcommand), or after a precommand whose command word has not come yet. */
 struct command_state {
     bool options, git, git_value, pre_value;
-    const struct precommand *pre;
+    const struct binit_precommand *pre;
     unsigned char positionals;
 };
 
@@ -162,22 +145,6 @@ static bool git_subcommand(const char *word, size_t length)
     return false;
 }
 
-static const struct precommand *find_precommand(const char *word, size_t length)
-{
-    for (size_t i = 0; i < sizeof precommands / sizeof *precommands; ++i)
-        if (text_equals(word, length, precommands[i].name)) return &precommands[i];
-    return NULL;
-}
-
-/* The length of NAME in NAME=value, as env and sudo accept before the command, or 0. */
-static size_t assignment_name(const char *word, size_t length)
-{
-    size_t i = 0;
-    while (i < length && (word[i] == '_' || (word[i] >= 'a' && word[i] <= 'z') || (word[i] >= 'A' && word[i] <= 'Z') ||
-                          (i && word[i] >= '0' && word[i] <= '9'))) ++i;
-    return i && i < length && word[i] == '=' ? i : 0;
-}
-
 /* Words Binit reads, in the order Bash reads them. */
 enum word_kind { WORD_ARGUMENT, WORD_VALUE, WORD_OPTION, WORD_ASSIGNMENT, WORD_SUBCOMMAND, WORD_COMMAND };
 
@@ -201,7 +168,7 @@ static enum word_kind next_word(struct command_state *state, const char *word, s
             if (length == 2 && strchr(state->pre->values, word[1])) state->pre_value = true;
             return WORD_OPTION;
         }
-        if (state->pre->assignments && plain && assignment_name(word, length)) return WORD_ASSIGNMENT;
+        if (state->pre->assignments && plain && binit_assignment_name(word, length)) return WORD_ASSIGNMENT;
         if (state->positionals < state->pre->positionals) {
             ++state->positionals;
             return WORD_ARGUMENT;
@@ -263,7 +230,7 @@ static void alias_words(struct command_state *state, const char *name, size_t na
         size_t length = (size_t)(p - word);
         if (!first) {
             next_word(state, word, length, plain, extra, depth);
-        } else if (!assignment_name(word, length)) {
+        } else if (!binit_assignment_name(word, length)) {
             first = false;
             if (length == name_length && !memcmp(word, name, length))
                 enter_command(state, word, length, NULL, depth);
@@ -283,7 +250,7 @@ static void enter_command(struct command_state *state, const char *word, size_t 
     const char *value = extra && extra->alias && depth < 8 ? extra->alias(word, length) : NULL;
     if (value) alias_words(state, word, length, value, extra, depth + 1);
     else if (text_equals(word, length, "git")) state->git = true;
-    else state->pre = find_precommand(word, length);
+    else state->pre = binit_find_precommand(word, length);
 }
 
 static bool is_path(TSNode node)
@@ -315,7 +282,7 @@ static bool decorate_argument(TSNode child, const char *line, uint8_t *colors, u
             range(child, HL_GIT, colors, length);
             return true;
         case WORD_ASSIGNMENT:
-            memset(colors + at, HL_VARIABLE, assignment_name(line + at, end - at));
+            memset(colors + at, HL_VARIABLE, binit_assignment_name(line + at, end - at));
             return true;
         case WORD_COMMAND:
             range(child, HL_COMMAND, colors, length);

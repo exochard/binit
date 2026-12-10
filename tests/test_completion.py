@@ -65,6 +65,9 @@ complete -F __lazy lazy_cmd
         else:
             rc.write_text(setup + f"enable -f {shlex.quote(str(MODULE))} binit_complete\nbinit_complete on\n" + extra)
         with patch.dict(os.environ, HISTFILE="/dev/null", INPUTRC="/dev/null", LC_ALL="C.UTF-8",
+                        XDG_CONFIG_HOME=str(self.directory / ".xdg-config"),
+                        XDG_STATE_HOME=str(self.directory / ".xdg-state"),
+                        XDG_CACHE_HOME=str(self.directory / ".xdg-cache"),
                         BINIT_COMPLETION_MENU="1" if menu else "0"):
             self.terminal = terminal.Terminal(rc, self.directory, term="xterm-256color", state=state)
         self.screen = pyte.HistoryScreen(columns, rows, history=1000)

@@ -313,7 +313,11 @@ def main():
     scratch = ROOT / f".scratch-{mode}"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
-        result = smoke(Path(directory)) if mode == "smoke" else benchmark(Path(directory))
+        directory = Path(directory)
+        os.environ["XDG_CONFIG_HOME"] = str(directory / ".xdg-config")
+        os.environ["XDG_STATE_HOME"] = str(directory / ".xdg-state")
+        os.environ["XDG_CACHE_HOME"] = str(directory / ".xdg-cache")
+        result = smoke(directory) if mode == "smoke" else benchmark(directory)
     destination = ROOT / "evidence"
     destination.mkdir(exist_ok=True)
     (destination / f"{mode}.json").write_text(json.dumps(result, indent=2) + "\n")

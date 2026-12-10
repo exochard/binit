@@ -960,16 +960,48 @@ binit() {
             return 1
         fi
     elif [[ ${1-} == editor ]]; then
-        if (( $# > 2 )) || [[ ! ${2-status} =~ ^(status|report)$ ]]; then
-            printf 'usage: binit editor [status|report]\n' >&2
-            return 2
-        fi
-        if __binit_has_completion; then
-            if [[ ${2-status} == report ]]; then __binit_editor_report; else builtin binit_complete editor status; fi
-        else
-            printf 'binit: native editor unavailable in this shell\n' >&2
-            return 1
-        fi
+        case ${2-status} in
+            status|report)
+                if (( $# > 2 )); then
+                    printf 'usage: binit editor [status|report|enable FEATURE|disable FEATURE|reload]\n' >&2
+                    return 2
+                fi
+                if __binit_has_completion; then
+                    if [[ ${2-status} == report ]]; then __binit_editor_report; else builtin binit_complete editor status; fi
+                else
+                    printf 'binit: native editor unavailable in this shell\n' >&2
+                    return 1
+                fi
+                ;;
+            enable|disable)
+                if (( $# != 3 )) || [[ ! ${3-} =~ ^(menu|highlighting|suggestions|history|abbreviations|keys)$ ]]; then
+                    printf 'usage: binit editor %s menu|highlighting|suggestions|history|abbreviations|keys\n' "$2" >&2
+                    return 2
+                fi
+                if [[ $2 == enable ]]; then __binit_load_completion || return 1; fi
+                if ! __binit_has_completion; then
+                    printf 'binit: native editor unavailable in this shell\n' >&2
+                    return 1
+                fi
+                local __binit_ed_state=off
+                if [[ $2 == enable ]]; then __binit_ed_state=on; fi
+                if [[ $3 == menu ]]; then
+                    builtin binit_complete "$__binit_ed_state" || return "$?"
+                else
+                    builtin binit_complete editor "$3" "$__binit_ed_state" || return "$?"
+                fi
+                builtin binit_complete editor status
+                ;;
+            reload)
+                local __binit_reload_script=''
+                __binit_reload_script=$(command "$__binit_manager" config emit --force "${@:3}") || return "$?"
+                if [[ -n $__binit_reload_script ]]; then eval "$__binit_reload_script" || return "$?"; fi
+                ;;
+            *)
+                printf 'usage: binit editor [status|report|enable FEATURE|disable FEATURE|reload]\n' >&2
+                return 2
+                ;;
+        esac
     elif [[ ${1-} == completion ]]; then
         if (( $# > 2 )) || [[ ! ${2-status} =~ ^(on|off|status)$ ]]; then
             printf 'usage: binit completion [on|off|status]\n' >&2
@@ -986,7 +1018,7 @@ binit() {
             printf 'binit: completion menu unavailable in this shell\n' >&2
             return 1
         fi
-    elif [[ ${1-} == run || ${1-} == install || ${1-} == uninstall ]]; then
+    elif [[ ${1-} == run || ${1-} == install || ${1-} == uninstall || ${1-} == config ]]; then
         command "$__binit_manager" "$@"
     elif [[ ${1-} == plugin ]]; then
         __binit_plugin_line "${@:2}"

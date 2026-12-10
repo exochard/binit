@@ -820,12 +820,9 @@ struct HistoryRecord {
     x: String,
 }
 
-fn history_state_path(home: &Path) -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
-        && !xdg.is_empty()
-        && Path::new(&xdg).is_absolute()
-    {
-        return Some(PathBuf::from(xdg).join("binit/history-context.jsonl"));
+fn history_state_path(state_home: &Path, home: &Path) -> Option<PathBuf> {
+    if state_home.is_absolute() {
+        return Some(state_home.join("binit/history-context.jsonl"));
     }
     if home.is_absolute() {
         return Some(home.join(".local/state/binit/history-context.jsonl"));
@@ -846,19 +843,21 @@ fn clean_tsv_field(text: &str) -> String {
 }
 
 fn record_history_context(fields: &[&[u8]]) -> Vec<u8> {
-    if fields.len() < 6 {
+    // fields: [state_home, home, cwd, status, duration_ms, ts, cmd]
+    if fields.len() < 7 {
         return Vec::new();
     }
-    let home = Path::new(OsStr::from_bytes(fields[0]));
-    let Some(path) = history_state_path(home) else {
+    let state_home = Path::new(OsStr::from_bytes(fields[0]));
+    let home = Path::new(OsStr::from_bytes(fields[1]));
+    let Some(path) = history_state_path(state_home, home) else {
         return Vec::new();
     };
     let (Ok(cwd), Ok(status_s), Ok(dur_s), Ok(ts_s), Ok(cmd)) = (
-        std::str::from_utf8(fields[1]),
         std::str::from_utf8(fields[2]),
         std::str::from_utf8(fields[3]),
         std::str::from_utf8(fields[4]),
         std::str::from_utf8(fields[5]),
+        std::str::from_utf8(fields[6]),
     ) else {
         return Vec::new();
     };
@@ -922,16 +921,18 @@ fn record_history_context(fields: &[&[u8]]) -> Vec<u8> {
 }
 
 fn load_history_context(fields: &[&[u8]]) -> Vec<u8> {
-    if fields.len() < 2 {
+    // fields: [state_home, home, limit]
+    if fields.len() < 3 {
         return Vec::new();
     }
-    let home = Path::new(OsStr::from_bytes(fields[0]));
-    let limit = std::str::from_utf8(fields[1])
+    let state_home = Path::new(OsStr::from_bytes(fields[0]));
+    let home = Path::new(OsStr::from_bytes(fields[1]));
+    let limit = std::str::from_utf8(fields[2])
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(256)
         .min(1024);
-    let Some(path) = history_state_path(home) else {
+    let Some(path) = history_state_path(state_home, home) else {
         return b"\n".to_vec();
     };
     let Ok(file) = fs::File::open(&path) else {
@@ -1209,6 +1210,7 @@ mod tests {
         let mut rec = Vec::new();
         for part in [
             &b"hrec"[..],
+            b"",
             home,
             b"/work/repo",
             b"0",
@@ -1221,7 +1223,7 @@ mod tests {
         }
         assert_eq!(handle_rpc(&rec), b"ok");
         let mut load = Vec::new();
-        for part in [&b"hload"[..], home, b"16"] {
+        for part in [&b"hload"[..], b"", home, b"16"] {
             load.extend_from_slice(part);
             load.push(0);
         }

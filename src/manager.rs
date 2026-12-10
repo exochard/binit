@@ -615,6 +615,35 @@ fn prefetch_mirrors(
     Ok(mirrors)
 }
 
+fn start_prefetch_session(
+    state: &Path,
+    action: progress::FetchAction,
+    row_names: Vec<String>,
+    requests: Vec<PrefetchRequest>,
+    jobs: usize,
+) -> Result<(Option<progress::FetchProgress>, Mirrors)> {
+    let progress = progress::FetchProgress::start(action, row_names);
+    match prefetch_mirrors(state, requests, jobs, progress.as_ref()) {
+        Ok(mirrors) => Ok((progress, mirrors)),
+        Err(error) => {
+            if let Some(progress) = progress {
+                progress.finish();
+            }
+            Err(error)
+        }
+    }
+}
+
+fn fail_row(
+    reporter: Option<&progress::RowReporter>,
+    error: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    if let Some(row) = reporter {
+        row.fail(progress::short_reason(&error.to_string()));
+    }
+    error
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UpdateMode {
     Apply,
@@ -714,23 +743,12 @@ fn update_lines(
         .iter()
         .map(|&position| plan.catalog[position].plugin.id.clone())
         .collect();
-    let progress = progress::FetchProgress::start(
-        if check {
-            progress::FetchAction::Check
-        } else {
-            progress::FetchAction::Update
-        },
-        row_names,
-    );
-    let mirrors = match prefetch_mirrors(state, requests, jobs, progress.as_ref()) {
-        Ok(mirrors) => mirrors,
-        Err(error) => {
-            if let Some(progress) = progress {
-                progress.finish();
-            }
-            return Err(error);
-        }
+    let action = if check {
+        progress::FetchAction::Check
+    } else {
+        progress::FetchAction::Update
     };
+    let (progress, mirrors) = start_prefetch_session(state, action, row_names, requests, jobs)?;
     let mut changes = Vec::new();
     // Results print after the generation is prepared, so a failure shows no
     // moves. In a terminal, per-plugin statuses live in the progress rows and
@@ -746,12 +764,7 @@ fn update_lines(
             let entry = plan.catalog[position].clone();
             let id = entry.plugin.id.clone();
             let reporter = progress.as_ref().map(|ui| ui.reporter(row_index));
-            let record_fail = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
-                if let Some(row) = &reporter {
-                    row.fail(progress::short_reason(&error.to_string()));
-                }
-                error
-            };
+            let record_fail = |error| fail_row(reporter.as_ref(), error);
             if let Some(asset) = &entry.asset {
                 if let Some(row) = &reporter {
                     row.finish(
@@ -1678,17 +1691,14 @@ pub(super) fn sync_with_jobs(
         });
     }
     let row_names = lines.iter().map(|argv| line_display_name(argv)).collect();
-    let progress = progress::FetchProgress::start(progress::FetchAction::Sync, row_names);
+    let (progress, mirrors) = start_prefetch_session(
+        state,
+        progress::FetchAction::Sync,
+        row_names,
+        requests,
+        jobs,
+    )?;
     let drew_rows = progress.is_some();
-    let mirrors = match prefetch_mirrors(state, requests, jobs, progress.as_ref()) {
-        Ok(mirrors) => mirrors,
-        Err(error) => {
-            if let Some(progress) = progress {
-                progress.finish();
-            }
-            return Err(error);
-        }
-    };
     for entry in &old {
         let prefix = format!("plugins/{}/", entry.plugin.id);
         plan.packages.retain(|name, _| !name.starts_with(&prefix));
@@ -1697,12 +1707,7 @@ pub(super) fn sync_with_jobs(
     let loop_result = (|| -> Result<()> {
         for (row_index, argv) in lines.iter().enumerate() {
             let reporter = progress.as_ref().map(|ui| ui.reporter(row_index));
-            let record_fail = |error: Box<dyn std::error::Error>| -> Box<dyn std::error::Error> {
-                if let Some(row) = &reporter {
-                    row.fail(progress::short_reason(&error.to_string()));
-                }
-                error
-            };
+            let record_fail = |error| fail_row(reporter.as_ref(), error);
             package::check_keys(argv).map_err(&record_fail)?;
             let keys = package::line_keys(argv).map_err(&record_fail)?;
             let same_source = old.iter().any(|entry| {

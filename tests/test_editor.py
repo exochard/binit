@@ -1578,5 +1578,46 @@ class DaemonAndPromptWorkerTests(unittest.TestCase):
                 second.send(b'\x12persisted-dir')
                 second.wait(lambda: 'echo persisted-dir-marker-99' in second.text)
 
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_declarative_config_and_editor_enable_disable_reload(self):
+        with Session(values=0, framework=True) as session:
+            cfg = session.directory / 'binit-user.toml'
+            cfg.write_text(
+                '[editor]\n'
+                'highlighting = true\n'
+                'abbreviations = true\n'
+                '[abbreviations.commands]\n'
+                'demoabbr = "echo from-config-v1"\n'
+            )
+            cfg.chmod(0o600)
+            session.send(f'binit editor reload --path {shlex.quote(str(cfg))}\n')
+            session.wait(lambda: session.text.count(PROMPT) >= 2)
+            session.send('demoabbr ')
+            session.pump(.15)
+            self.assertEqual(session.capture()[1], 'echo from-config-v1 ')
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 3)
+            # Update config.toml and hot-reload without restarting Bash
+            cfg.write_text(
+                '[editor]\n'
+                'highlighting = true\n'
+                'abbreviations = true\n'
+                '[abbreviations.commands]\n'
+                'demoabbr = "echo from-config-v2"\n'
+            )
+            session.send(f'binit editor reload --path {shlex.quote(str(cfg))}\n')
+            session.wait(lambda: session.text.count(PROMPT) >= 4)
+            session.send('demoabbr ')
+            session.pump(.15)
+            self.assertEqual(session.capture()[1], 'echo from-config-v2 ')
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 5)
+            # First-class `binit editor disable/enable` commands
+            session.send('binit editor disable highlighting\n')
+            session.wait(lambda: 'highlighting  off' in session.text)
+            session.send('binit editor enable highlighting\n')
+            session.wait(lambda: 'highlighting  on' in session.text)
+
+
 
 

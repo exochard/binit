@@ -662,6 +662,34 @@ if declare -F shared_command >/dev/null; then exit 47; fi
         self.assertIn(r"\001\E[38;5;214m\002<ok[2J>\001\E[0m\002 | ", result.stdout)
         self.assertIn("NOCOLOR:<ok[2J> | ", result.stdout)
 
+    def test_config_cli_and_frecency_jump_commands(self):
+        cfg = self.root / 'user-config.toml'
+        cfg.write_text(
+            '[highlighting]\n'
+            'errors = true\n'
+            '[prompt]\n'
+            'format = "<%s>"\n'
+        )
+        cfg.chmod(0o600)
+        check = subprocess.run([str(BINARY), 'config', 'check', '--path', str(cfg)],
+                               env=self.env, capture_output=True, text=True, check=True)
+        self.assertIn('ok ', check.stdout)
+        init_env = dict(self.env, BINIT_CONFIG=str(cfg))
+        init_out = subprocess.run([str(BINARY), 'init', '--state', str(self.state)],
+                                  env=init_env, capture_output=True, text=True, check=True)
+        self.assertIn("BINIT_HIGHLIGHT_ERRORS='1'", init_out.stdout)
+        self.assertIn("BINIT_PROMPT_SEGMENT_FORMAT='<%s>'", init_out.stdout)
+        # Frecency directory jump add / query / list / prune
+        d1 = self.root / 'work' / 'api'
+        d2 = self.root / 'work' / 'web'
+        d1.mkdir(parents=True)
+        d2.mkdir(parents=True)
+        subprocess.run([str(BINARY), 'jump', 'add', str(d1), '--state', str(self.state)], env=self.env, check=True)
+        subprocess.run([str(BINARY), 'jump', 'add', str(d2), '--state', str(self.state)], env=self.env, check=True)
+        q = subprocess.run([str(BINARY), 'jump', 'query', 'api', '--state', str(self.state)],
+                           env=self.env, capture_output=True, text=True, check=True)
+        self.assertEqual(q.stdout.strip(), str(d1.resolve()))
+
 
 if __name__ == '__main__':
     unittest.main()

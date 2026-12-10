@@ -53,10 +53,12 @@ static void load_persisted_history(void)
     if (!history_context_enabled || persisted_context_loaded) return;
     const char *manager = get_string_value("__binit_manager");
     const char *home = get_string_value("HOME");
+    const char *xdg_state = get_string_value("XDG_STATE_HOME");
     if (!manager || manager[0] != '/' || !home || home[0] != '/') return;
     persisted_context_loaded = true;
-    char req[4200];
-    int req_len = snprintf(req, sizeof req, "hload%c%s%c512%c", '\0', home, '\0', '\0');
+    char req[8300];
+    int req_len = snprintf(req, sizeof req, "hload%c%s%c%s%c512%c",
+                           '\0', xdg_state ? xdg_state : "", '\0', home, '\0', '\0');
     if (req_len <= 0 || (size_t)req_len >= sizeof req) return;
     char *reply = malloc(65537u);
     if (!reply) return;
@@ -100,21 +102,23 @@ static void persist_history_record(const char *cwd, const char *status, long dur
 {
     const char *manager = get_string_value("__binit_manager");
     const char *home = get_string_value("HOME");
+    const char *xdg_state = get_string_value("XDG_STATE_HOME");
     if (!manager || manager[0] != '/' || !home || home[0] != '/') return;
     if (when <= 0) when = time(NULL);
-    static char req[12288];
+    static char req[16384];
     size_t pos = 0;
-    const char *parts[6];
+    const char *parts[7];
     char dur_buf[32], ts_buf[32];
     snprintf(dur_buf, sizeof dur_buf, "%ld", duration_ms);
     snprintf(ts_buf, sizeof ts_buf, "%jd", (intmax_t)when);
     parts[0] = "hrec";
-    parts[1] = home;
-    parts[2] = cwd;
-    parts[3] = status;
-    parts[4] = dur_buf;
-    parts[5] = ts_buf;
-    for (size_t i = 0; i < 6; ++i) {
+    parts[1] = xdg_state ? xdg_state : "";
+    parts[2] = home;
+    parts[3] = cwd;
+    parts[4] = status;
+    parts[5] = dur_buf;
+    parts[6] = ts_buf;
+    for (size_t i = 0; i < 7; ++i) {
         size_t n = strlen(parts[i]) + 1u;
         if (n > sizeof req - pos) return;
         memcpy(req + pos, parts[i], n);

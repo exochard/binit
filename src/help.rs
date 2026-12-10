@@ -23,6 +23,8 @@ const MANAGER_COMMANDS: &[&[&str]] = &[
         "extension",
         "declare",
         "sync",
+        "config",
+        "jump",
         "install",
         "uninstall",
     ],
@@ -116,7 +118,18 @@ pub(super) fn complete() -> Result<()> {
             ["completions", "list" | "enable" | "disable", "--plugin"] => &["@live"],
             ["completions", "unregister"] => &["@completions"],
             ["completion"] => &["on", "off", "status"],
-            ["editor"] => &["status", "report"],
+            ["editor"] => &["status", "report", "enable", "disable", "reload"],
+            ["editor", "enable" | "disable"] => &[
+                "menu",
+                "highlighting",
+                "suggestions",
+                "history",
+                "abbreviations",
+                "keys",
+            ],
+            ["config"] => &["path", "check", "emit"],
+            ["jump"] => &["add", "query", "list", "remove", "prune"],
+            ["jump", "add" | "remove"] => &["@directories"],
             ["on" | "off"] => &["before-load", "after-load"],
             ["on" | "off", "before-load" | "after-load"] | ["report" | "load" | "unload"] => {
                 &["@live"]
@@ -324,7 +337,13 @@ pub(super) fn handle(args: &[OsString]) -> Result<bool> {
             "usage: binit completion [on|off|status]\n\nRequires an initialized shell."
         }
         Some("editor") => {
-            "usage: binit editor [status|report]\n\nreport saves what the editor showed for the previous line.\nRequires an initialized shell."
+            "usage: binit editor [status|report|enable FEATURE|disable FEATURE|reload [--path FILE]]\n\nFeatures: menu, highlighting, suggestions, history, abbreviations, keys.\nreload re-reads config.toml and reapplies settings in the running shell.\nRequires an initialized shell."
+        }
+        Some("config") => {
+            "usage: binit config [path|check|emit [--force]] [--path FILE]\n\nInspect, validate, or emit shell setup from config.toml."
+        }
+        Some("jump") => {
+            "usage: binit jump add DIR | query [TERM...] | list [TERM...] | remove DIR | prune\n\nTrack and rank frequently visited directories by frecency."
         }
         Some("logs") => {
             "usage: binit logs [--json]\n\nSet BINIT_LOGS=1 before initializing Binit to record lifecycle events."

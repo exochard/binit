@@ -120,7 +120,7 @@ struct binit_context {
     int typed_point;
     char bell_style[16];
     char **glob_matches;
-    bool glob, insert_all;
+    bool glob, insert_all, drill_down;
     const char **descriptions;
     size_t description_count;
     char **option_values;
@@ -264,6 +264,7 @@ bool binit_ed_line_measurable(const char *text, size_t size);
 bool binit_ed_suggestion_eligible(void);
 void binit_ed_history_scan_forget(void);
 void binit_ed_shared_history_mark_due(void);
+size_t binit_ed_shared_history_lines(const char *const **lines);
 const char *binit_ed_history_suggestion(void);
 const char *binit_ed_suggestion_problem(void);
 const char *binit_ed_suggestion_style(void);

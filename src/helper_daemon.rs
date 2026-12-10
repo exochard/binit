@@ -7,13 +7,14 @@
 use crate::Result;
 use crate::command_meta::{self, GitAliasCache};
 use crate::process;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -806,6 +807,186 @@ fn read_exact_or_eof(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<bool
     Ok(true)
 }
 
+const HISTORY_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+const HISTORY_KEEP_ENTRIES: usize = 4096;
+const HISTORY_COMPACT_THRESHOLD: usize = 8192;
+
+#[derive(Serialize, Deserialize)]
+struct HistoryRecord {
+    t: i64,
+    s: i32,
+    d: i64,
+    c: String,
+    x: String,
+}
+
+fn history_state_path(home: &Path) -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+        && Path::new(&xdg).is_absolute()
+    {
+        return Some(PathBuf::from(xdg).join("binit/history-context.jsonl"));
+    }
+    if home.is_absolute() {
+        return Some(home.join(".local/state/binit/history-context.jsonl"));
+    }
+    None
+}
+
+fn clean_tsv_field(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c == '\t' || c == '\n' || c == '\r' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+fn record_history_context(fields: &[&[u8]]) -> Vec<u8> {
+    if fields.len() < 6 {
+        return Vec::new();
+    }
+    let home = Path::new(OsStr::from_bytes(fields[0]));
+    let Some(path) = history_state_path(home) else {
+        return Vec::new();
+    };
+    let (Ok(cwd), Ok(status_s), Ok(dur_s), Ok(ts_s), Ok(cmd)) = (
+        std::str::from_utf8(fields[1]),
+        std::str::from_utf8(fields[2]),
+        std::str::from_utf8(fields[3]),
+        std::str::from_utf8(fields[4]),
+        std::str::from_utf8(fields[5]),
+    ) else {
+        return Vec::new();
+    };
+    let (Ok(status), Ok(duration), Ok(ts)) = (
+        status_s.parse::<i32>(),
+        dur_s.parse::<i64>(),
+        ts_s.parse::<i64>(),
+    ) else {
+        return Vec::new();
+    };
+    if cmd.is_empty() || cmd.len() > 4096 || cwd.len() > 4096 {
+        return Vec::new();
+    }
+    if let Some(parent) = path.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return Vec::new();
+        }
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let record = HistoryRecord {
+        t: ts,
+        s: status,
+        d: duration,
+        c: cwd.to_string(),
+        x: cmd.to_string(),
+    };
+    let Ok(mut line) = serde_json::to_string(&record) else {
+        return Vec::new();
+    };
+    line.push('\n');
+    let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+    else {
+        return Vec::new();
+    };
+    if file.write_all(line.as_bytes()).is_err() {
+        return Vec::new();
+    }
+    if let Ok(meta) = file.metadata()
+        && meta.len() > 1024 * 1024
+        && let Ok(raw) = fs::read_to_string(&path)
+    {
+        let lines: Vec<&str> = raw.lines().collect();
+        if lines.len() > HISTORY_COMPACT_THRESHOLD {
+            let tail = &lines[lines.len() - HISTORY_KEEP_ENTRIES..];
+            let tmp = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
+            let mut body = tail.join("\n");
+            body.push('\n');
+            if fs::write(&tmp, body).is_ok() {
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                let _ = fs::rename(&tmp, &path);
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+    b"ok".to_vec()
+}
+
+fn load_history_context(fields: &[&[u8]]) -> Vec<u8> {
+    if fields.len() < 2 {
+        return Vec::new();
+    }
+    let home = Path::new(OsStr::from_bytes(fields[0]));
+    let limit = std::str::from_utf8(fields[1])
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(256)
+        .min(1024);
+    let Some(path) = history_state_path(home) else {
+        return b"\n".to_vec();
+    };
+    let Ok(file) = fs::File::open(&path) else {
+        return b"\n".to_vec();
+    };
+    let mut buf = Vec::new();
+    if file.take(HISTORY_FILE_LIMIT).read_to_end(&mut buf).is_err() {
+        return b"\n".to_vec();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut out = Vec::new();
+    let mut count = 0usize;
+    for raw in text.lines().rev() {
+        if count >= limit {
+            break;
+        }
+        let Ok(rec) = serde_json::from_str::<HistoryRecord>(raw) else {
+            continue;
+        };
+        if rec.x.is_empty() || rec.x.len() > 4096 || rec.c.len() > 4096 {
+            continue;
+        }
+        let entry = format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            rec.t,
+            rec.s,
+            rec.d,
+            clean_tsv_field(&rec.c),
+            clean_tsv_field(&rec.x)
+        );
+        if out.len() + entry.len() > MAX_REPLY_BYTES {
+            break;
+        }
+        out.extend_from_slice(entry.as_bytes());
+        count += 1;
+    }
+    if out.is_empty() {
+        out.push(b'\n');
+    }
+    out
+}
+
+pub(crate) fn handle_rpc(payload: &[u8]) -> Vec<u8> {
+    if payload == b"ping" {
+        return format!("pong:{}", std::process::id()).into_bytes();
+    }
+    let trimmed = payload.strip_suffix(&[0]).unwrap_or(payload);
+    let parts: Vec<&[u8]> = trimmed.split(|&b| b == 0).collect();
+    match parts.first().copied() {
+        Some(b"hrec") => record_history_context(&parts[1..]),
+        Some(b"hload") => load_history_context(&parts[1..]),
+        _ => Vec::new(),
+    }
+}
+
 fn handle_options_payload(cache: &mut ManualCache, payload: &[u8]) -> Vec<u8> {
     if payload.last() != Some(&0) {
         return Vec::new();
@@ -910,11 +1091,7 @@ pub(super) fn run() -> Result<()> {
                 });
             }
             CHANNEL_RPC => {
-                let reply = if payload == b"ping" {
-                    format!("pong:{}", std::process::id()).into_bytes()
-                } else {
-                    Vec::new()
-                };
+                let reply = handle_rpc(payload);
                 let status = if reply.is_empty() { 1 } else { 0 };
                 if write_reply(&writer, req_id, channel, status, &reply).is_err() {
                     break;
@@ -1023,5 +1200,32 @@ mod tests {
         }
         let mut cache = PathCache::new();
         assert_eq!(suggest_path(&mut cache, dir.path(), &frame), b"adir/");
+    }
+
+    #[test]
+    fn rpc_records_and_loads_persistent_history_context() {
+        let dir = crate::private_tempdir();
+        let home = dir.path().as_os_str().as_bytes();
+        let mut rec = Vec::new();
+        for part in [
+            &b"hrec"[..],
+            home,
+            b"/work/repo",
+            b"0",
+            b"42",
+            b"1700000001",
+            b"cargo test",
+        ] {
+            rec.extend_from_slice(part);
+            rec.push(0);
+        }
+        assert_eq!(handle_rpc(&rec), b"ok");
+        let mut load = Vec::new();
+        for part in [&b"hload"[..], home, b"16"] {
+            load.extend_from_slice(part);
+            load.push(0);
+        }
+        let reply = String::from_utf8(handle_rpc(&load)).unwrap();
+        assert_eq!(reply, "1700000001\t0\t42\t/work/repo\tcargo test\n");
     }
 }

@@ -5,6 +5,9 @@ static enum binit_match history_method;
 static bool history_context_enabled, history_delete_enabled;
 static enum binit_history_scope history_scope;
 static struct binit_history_context_entry history_context[1000];
+static struct binit_history_context_entry persisted_context[512];
+static size_t persisted_context_count;
+static bool persisted_context_loaded;
 static const HIST_ENTRY *history_last_entry;
 static char *history_last_directory;
 static long history_command_started;
@@ -45,22 +48,121 @@ const struct binit_history_context_entry *binit_ed_history_context_at(HIST_ENTRY
         entry->time == history_get_time(current) && !strcmp(entry->line, current->line) ? entry : NULL;
 }
 
+static void load_persisted_history(void)
+{
+    if (!history_context_enabled || persisted_context_loaded) return;
+    const char *manager = get_string_value("__binit_manager");
+    const char *home = get_string_value("HOME");
+    if (!manager || manager[0] != '/' || !home || home[0] != '/') return;
+    persisted_context_loaded = true;
+    char req[4200];
+    int req_len = snprintf(req, sizeof req, "hload%c%s%c512%c", '\0', home, '\0', '\0');
+    if (req_len <= 0 || (size_t)req_len >= sizeof req) return;
+    char *reply = malloc(65537u);
+    if (!reply) return;
+    size_t reply_len = 0;
+    if (binit_daemon_rpc(manager, req, (size_t)req_len, reply, 65537u, &reply_len, 60) == 0 && reply_len > 1) {
+        char *p = reply;
+        while (*p && persisted_context_count < sizeof persisted_context / sizeof *persisted_context) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = '\0';
+            char *t1 = strchr(p, '\t');
+            char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+            char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
+            char *t4 = t3 ? strchr(t3 + 1, '\t') : NULL;
+            if (t1 && t2 && t3 && t4 && t4[1]) {
+                *t1 = *t2 = *t3 = *t4 = '\0';
+                char *dir_copy = strdup(t3 + 1);
+                char *cmd_copy = strdup(t4 + 1);
+                if (dir_copy && cmd_copy) {
+                    persisted_context[persisted_context_count++] = (struct binit_history_context_entry){
+                        .entry = NULL,
+                        .line = cmd_copy,
+                        .directory = dir_copy,
+                        .time = (time_t)strtoll(p, NULL, 10),
+                        .status = atoi(t1 + 1),
+                        .duration_ms = strtol(t2 + 1, NULL, 10),
+                    };
+                } else {
+                    free(dir_copy);
+                    free(cmd_copy);
+                }
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+    }
+    free(reply);
+}
+
+static void persist_history_record(const char *cwd, const char *status, long duration_ms,
+                                   time_t when, const char *cmd)
+{
+    const char *manager = get_string_value("__binit_manager");
+    const char *home = get_string_value("HOME");
+    if (!manager || manager[0] != '/' || !home || home[0] != '/') return;
+    if (when <= 0) when = time(NULL);
+    static char req[12288];
+    size_t pos = 0;
+    const char *parts[6];
+    char dur_buf[32], ts_buf[32];
+    snprintf(dur_buf, sizeof dur_buf, "%ld", duration_ms);
+    snprintf(ts_buf, sizeof ts_buf, "%jd", (intmax_t)when);
+    parts[0] = "hrec";
+    parts[1] = home;
+    parts[2] = cwd;
+    parts[3] = status;
+    parts[4] = dur_buf;
+    parts[5] = ts_buf;
+    for (size_t i = 0; i < 6; ++i) {
+        size_t n = strlen(parts[i]) + 1u;
+        if (n > sizeof req - pos) return;
+        memcpy(req + pos, parts[i], n);
+        pos += n;
+    }
+    size_t cmd_n = strlen(cmd) + 1u;
+    if (cmd_n > sizeof req - pos) return;
+    memcpy(req + pos, cmd, cmd_n);
+    pos += cmd_n;
+    char reply[32];
+    size_t reply_len = 0;
+    (void)binit_daemon_rpc(manager, req, pos, reply, sizeof reply, &reply_len, 40);
+}
+
 const struct binit_history_context_entry *binit_ed_history_context_for(const char *line)
 {
     HIST_ENTRY **entries = history_list();
     if (history_context_enabled && entries)
         for (int j = history_length - 1, lower = history_length > 1000 ? history_length - 1000 : 0; j >= lower; --j)
-            if (entries[j]->line == line) return binit_ed_history_context_at(entries[j], j);
+            if (entries[j]->line == line) {
+                const struct binit_history_context_entry *found = binit_ed_history_context_at(entries[j], j);
+                if (found) return found;
+            }
+    if (history_context_enabled) {
+        load_persisted_history();
+        for (size_t i = 0; i < persisted_context_count; ++i)
+            if (persisted_context[i].line &&
+                (persisted_context[i].line == line || strcmp(persisted_context[i].line, line) == 0))
+                return &persisted_context[i];
+    }
     return NULL;
 }
 
 time_t binit_ed_history_time_for(const char *line)
 {
     HIST_ENTRY **entries = history_list();
-    if (!entries) return 0;
-    int lower = history_length > 1000 ? history_length - 1000 : 0;
-    for (int j = history_length - 1; j >= lower; --j)
-        if (entries[j]->line == line) return history_get_time(entries[j]);
+    if (entries) {
+        int lower = history_length > 1000 ? history_length - 1000 : 0;
+        for (int j = history_length - 1; j >= lower; --j)
+            if (entries[j]->line == line) return history_get_time(entries[j]);
+    }
+    if (history_context_enabled) {
+        load_persisted_history();
+        for (size_t i = 0; i < persisted_context_count; ++i)
+            if (persisted_context[i].line &&
+                (persisted_context[i].line == line || strcmp(persisted_context[i].line, line) == 0))
+                return persisted_context[i].time;
+    }
     return 0;
 }
 
@@ -111,6 +213,13 @@ void binit_ed_clear_history_context(void)
         free(history_context[i].directory);
         history_context[i] = (struct binit_history_context_entry){0};
     }
+    for (size_t i = 0; i < persisted_context_count; ++i) {
+        free(persisted_context[i].line);
+        free(persisted_context[i].directory);
+        persisted_context[i] = (struct binit_history_context_entry){0};
+    }
+    persisted_context_count = 0;
+    persisted_context_loaded = false;
     free(history_last_directory);
     history_last_directory = NULL;
     history_last_entry = NULL;
@@ -129,6 +238,7 @@ static void history_record(const char *status, const char *cwd, long duration_ms
         *entry = (struct binit_history_context_entry){current, strdup(current->line), strdup(history_last_directory),
                                                       history_get_time(current), atoi(status), duration_ms};
         if (!entry->directory) {free(entry->line); entry->line = NULL;}
+        else persist_history_record(history_last_directory, status, duration_ms, entry->time, current->line);
     }
     history_last_entry = current;
     if (!history_last_directory || strcmp(history_last_directory, cwd) != 0) {
@@ -195,11 +305,33 @@ bool binit_ed_history_options(void)
     return true;
 }
 
+static bool history_try_append(const char **items, size_t *count, size_t limit,
+                               uint16_t *slots, size_t mask, const char *line,
+                               const char *query, bool picker_search)
+{
+    if (!line || !*line || *count >= limit) return false;
+    size_t length = strnlen(line, 4097);
+    if (length > 4096) return false;
+    if (!picker_search && history_method == BINIT_LITERAL ? !strcasestr(line, query) :
+        !binit_query_matches(line, query, history_method)) return false;
+    if (binit_cells(line, length) < 0) return false;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t j = 0; j < length; ++j) hash = (hash ^ (unsigned char)line[j]) * UINT64_C(1099511628211);
+    size_t slot = hash & mask;
+    while (slots[slot] && strcmp(items[slots[slot] - 1], line) != 0)
+        slot = (slot + 1) & mask;
+    if (!slots[slot]) {
+        items[(*count)++] = line;
+        slots[slot] = (uint16_t)*count;
+        return true;
+    }
+    return false;
+}
+
 static size_t history_collect(const char **items, size_t limit, const char *query,
                               enum binit_history_scope scope, bool picker_search)
 {
     HIST_ENTRY **entries = history_list();
-    if (!entries) return 0;
     bool full_search = picker_search && scope == HISTORY_ALL;
     int lower = !full_search && history_length > BINIT_HISTORY_RESULTS ? history_length - BINIT_HISTORY_RESULTS : 0;
     uint16_t slots[2048];
@@ -207,26 +339,27 @@ static size_t history_collect(const char **items, size_t limit, const char *quer
     memset(slots, 0, (mask + 1) * sizeof *slots);
     size_t count = 0;
     const char *cwd = scope == HISTORY_DIRECTORY ? get_string_value("PWD") : NULL;
-    for (int i = history_length - 1; i >= lower && count < limit; --i) {
+    for (int i = history_length - 1; entries && i >= lower && count < limit; --i) {
         const char *line = entries[i]->line;
         if (!line || !*line) continue;
-        size_t length = strnlen(line, 4097);
-        if (length > 4096) continue;
-        if (!picker_search && history_method == BINIT_LITERAL ? !strcasestr(line, query) :
-            !binit_query_matches(line, query, history_method)) continue;
-        if (binit_cells(line, length) < 0) continue;
         if (scope != HISTORY_ALL) {
             const struct binit_history_context_entry *entry = binit_ed_history_context_at(entries[i], i);
             if (!entry || (scope == HISTORY_DIRECTORY && (!cwd || strcmp(entry->directory, cwd) != 0))) continue;
         }
-        uint64_t hash = UINT64_C(14695981039346656037);
-        for (size_t j = 0; j < length; ++j) hash = (hash ^ (unsigned char)line[j]) * UINT64_C(1099511628211);
-        size_t slot = hash & mask;
-        while (slots[slot] && strcmp(items[slots[slot] - 1], line) != 0)
-            slot = (slot + 1) & mask;
-        if (!slots[slot]) {
-            items[count++] = line;
-            slots[slot] = (uint16_t)count;
+        history_try_append(items, &count, limit, slots, mask, line, query, picker_search);
+    }
+    if (scope == HISTORY_DIRECTORY && history_context_enabled && cwd && count < limit) {
+        load_persisted_history();
+        for (size_t i = 0; i < persisted_context_count && count < limit; ++i) {
+            if (persisted_context[i].directory && strcmp(persisted_context[i].directory, cwd) == 0)
+                history_try_append(items, &count, limit, slots, mask, persisted_context[i].line, query, picker_search);
+        }
+    }
+    if (scope == HISTORY_ALL && count < limit) {
+        const char *const *shared = NULL;
+        size_t shared_count = binit_ed_shared_history_lines(&shared);
+        for (size_t i = shared_count; i-- > 0 && count < limit;) {
+            history_try_append(items, &count, limit, slots, mask, shared[i], query, picker_search);
         }
     }
     return count;

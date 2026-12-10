@@ -9,20 +9,27 @@ bool binit_ed_abbreviations_enabled(void)
     return abbreviations_enabled;
 }
 
-/* The expansion of an abbreviation in the BINIT_ABBREVIATIONS associative array, or NULL. */
-const char *binit_ed_abbreviation_value(const char *name)
+static const char *lookup_assoc(const char *var_name, const char *key)
 {
-    if (!abbreviations_enabled || !*name) return NULL;
-    SHELL_VAR *table = find_variable("BINIT_ABBREVIATIONS");
+    if (!abbreviations_enabled || !*key) return NULL;
+    SHELL_VAR *table = find_variable(var_name);
     if (!table || !assoc_p(table) || invisible_p(table)) return NULL;
-    const char *value = assoc_reference(assoc_cell(table), (char *)name);
+    const char *value = assoc_reference(assoc_cell(table), (char *)key);
     return value && *value ? value : NULL;
 }
 
-/* Replaces the command name that ends at `end` with its abbreviation, as fish does: `gco` becomes
-   `git checkout`. Only an unquoted word in command position expands, and one undo restores it. */
-static bool expand_abbreviation(int end)
+/* The expansion of an abbreviation in the BINIT_ABBREVIATIONS associative array, or NULL. */
+const char *binit_ed_abbreviation_value(const char *name)
 {
+    return lookup_assoc("BINIT_ABBREVIATIONS", name);
+}
+
+/* Replaces the word ending at `end` with its abbreviation, as fish does: `gco` becomes
+   `git checkout`, anywhere entries in BINIT_ABBREVIATIONS_ANYWHERE expand in argument position
+   (e.g. `L` -> `| less`), and a cursor token (default `%`, `%%` for literal) positions rl_point. */
+static bool expand_abbreviation(int end, bool *placed_cursor)
+{
+    if (placed_cursor) *placed_cursor = false;
     const char *line = rl_line_buffer;
     if (!line || end < 1 || end > rl_end || !interactive_shell || executing_builtin || running_trap ||
         parse_and_execute_level || get_current_prompt_level() != 1) return false;
@@ -31,7 +38,7 @@ static bool expand_abbreviation(int end)
                                binit_ed_alias_lookup, binit_ed_extra_precommands(), &cmd))
         return false;
     if (cmd.in_quote || cmd.in_arithmetic || cmd.word_quoted || cmd.word_has_expansion ||
-        !cmd.command_position || cmd.word_start >= (size_t)end)
+        cmd.word_start >= (size_t)end)
         return false;
     size_t begin = cmd.word_start, length = (size_t)end - begin;
     if (!length || length > 64) return false;
@@ -40,26 +47,61 @@ static bool expand_abbreviation(int end)
     char word[65];
     memcpy(word, line + begin, length);
     word[length] = '\0';
-    const char *value = binit_ed_abbreviation_value(word);
+    const char *value = cmd.command_position ? binit_ed_abbreviation_value(word) : NULL;
+    if (!value) value = lookup_assoc("BINIT_ABBREVIATIONS_ANYWHERE", word);
     if (!value) return false;
+
+    const char *cursor_tok = get_string_value("BINIT_ABBREVIATION_CURSOR");
+    if (!cursor_tok) cursor_tok = "%";
+    size_t tok_len = strlen(cursor_tok);
+
+    char expanded[4097];
+    size_t out_len = 0, cursor_offset = 0;
+    bool has_cursor = false;
+    for (const char *p = value; *p && out_len < sizeof expanded - 1u;) {
+        if (tok_len > 0 && strncmp(p, cursor_tok, tok_len) == 0) {
+            if (strncmp(p + tok_len, cursor_tok, tok_len) == 0) {
+                if (out_len + tok_len < sizeof expanded) {
+                    memcpy(expanded + out_len, cursor_tok, tok_len);
+                    out_len += tok_len;
+                }
+                p += 2u * tok_len;
+                continue;
+            }
+            if (!has_cursor) {
+                has_cursor = true;
+                cursor_offset = out_len;
+                p += tok_len;
+                continue;
+            }
+        }
+        expanded[out_len++] = *p++;
+    }
+    expanded[out_len] = '\0';
+
     rl_begin_undo_group();
     rl_delete_text((int)begin, end);
     rl_point = (int)begin;
-    rl_insert_text(value);
+    rl_insert_text(expanded);
+    if (has_cursor) rl_point = (int)begin + (int)cursor_offset;
     rl_end_undo_group();
+    if (placed_cursor) *placed_cursor = has_cursor;
     return true;
 }
 
 static int abbreviation_space(int count, int key)
 {
+    bool placed_cursor = false;
     if (count == 1 && !rl_explicit_arg && (!rl_line_buffer[rl_point] || strchr(" \t;|&)", rl_line_buffer[rl_point])))
-        expand_abbreviation(rl_point);
+        expand_abbreviation(rl_point, &placed_cursor);
+    if (placed_cursor) return 0;
     return rl_insert(count, key);
 }
 
 static int abbreviation_accept(int count, int key)
 {
-    if (expand_abbreviation(rl_end)) rl_redisplay();
+    bool placed_cursor = false;
+    if (expand_abbreviation(rl_end, &placed_cursor)) rl_redisplay();
     return rl_newline(count, key);
 }
 

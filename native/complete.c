@@ -735,8 +735,20 @@ restart:;
     add_unwind_protect(binit_ed_completion_cleanup, ctx);
     if (glob_menu(ctx)) {
         bool resume = ctx->bare_escape && !ctx->resized;
+        bool drill = ctx->drill_down && !ctx->resized;
         binit_ed_replay_input(ctx, NULL, 0);
         run_unwind_frame("binit-completion");
+        if (drill) {
+            if (rl_point > 0 && rl_line_buffer[rl_point - 1] == ' ') {
+                rl_delete_text(rl_point - 1, rl_point);
+                --rl_point;
+            }
+            if (rl_point == 0 || rl_line_buffer[rl_point - 1] != '/') rl_insert_text("/");
+            rl_redisplay();
+            count = 1;
+            key = '\t';
+            goto restart;
+        }
         if (resume) {
             rl_redisplay();
             if (resume_after_escape()) {count = 1; key = '\t'; goto restart;}
@@ -817,13 +829,27 @@ restart:;
             ctx->undo = true;
             rl_last_func = rl_menu_complete;
             rl_menu_complete(selected, key);
+            if (ctx->drill_down) {
+                if (rl_point > 0 && rl_line_buffer[rl_point - 1] == ' ') {
+                    rl_delete_text(rl_point - 1, rl_point);
+                    --rl_point;
+                }
+                if (rl_point == 0 || rl_line_buffer[rl_point - 1] != '/') rl_insert_text("/");
+            }
             rl_end_undo_group();
             ctx->undo = false;
         }
     } else if (!retried && strcmp(ctx->line, rl_line_buffer) == 0) rl_do_undo();
     bool resume = ctx->bare_escape && !ctx->resized;
+    bool drill = ctx->drill_down && !ctx->resized;
     binit_ed_replay_input(ctx, NULL, 0);
     run_unwind_frame("binit-completion");
+    if (drill) {
+        rl_redisplay();
+        count = 1;
+        key = '\t';
+        goto restart;
+    }
     if (resume) {
         rl_redisplay();
         if (resume_after_escape()) {count = 1; key = '\t'; goto restart;}

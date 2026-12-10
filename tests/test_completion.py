@@ -773,6 +773,21 @@ class CompletionTests(unittest.TestCase):
             self.assertIn("Quiet mode", session.text)
             self.assertIn("--dry-run", session.text)
 
+    def test_directory_drill_down_with_ctrl_o(self):
+        with Session(values=0) as session:
+            sub = session.directory / "sub_dir"
+            sub.mkdir()
+            (sub / "inner_a.txt").touch()
+            (sub / "inner_b.txt").touch()
+            (session.directory / "sub_other.txt").touch()
+            session.open("cat sub")
+            self.assertIn("sub_dir/", session.text)
+            session.send(b"\x0f")
+            session.wait(lambda: "inner_a.txt" in session.text and "inner_b.txt" in session.text)
+            session.send(b"\r")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], "cat sub_dir/inner_a.txt ")
+
 
 if __name__ == "__main__":
     unittest.main()

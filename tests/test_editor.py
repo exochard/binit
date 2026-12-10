@@ -1479,4 +1479,104 @@ class DaemonAndPromptWorkerTests(unittest.TestCase):
             session.send('echo ghost-s')
             session.wait(lambda: b'\x1b[38;5;242mgr-test' in session.transcript)
 
+    def test_abbreviations_anywhere_and_cursor_placement(self):
+        extra = (
+            "declare -gA BINIT_ABBREVIATIONS=([gco]='git checkout' [gcmsg]='git commit -m \"%\"' [pct]='printf \"%%s\"')\n"
+            "declare -gA BINIT_ABBREVIATIONS_ANYWHERE=([L]='| less')\n"
+            "binit_complete editor abbreviations on\n"
+        )
+        with Session(extra=extra, framework=True) as session:
+            # Expansion after precommand
+            session.send('sudo gco ')
+            session.pump(.15)
+            self.assertEqual(session.capture()[1], 'sudo git checkout ')
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 2)
+            # Anywhere expansion in argument position
+            session.send('cat foo L ')
+            session.pump(.15)
+            self.assertEqual(session.capture()[1], 'cat foo | less ')
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 3)
+            # Cursor placement token suppresses trailing space and places cursor inside quotes
+            session.send('gcmsg hi')
+            session.pump(.15)
+            self.assertEqual(session.capture(), (17, 'git commit -m "hi"'))
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 4)
+            # Escaped %% produces a literal %
+            session.send('pct ')
+            session.pump(.15)
+            self.assertEqual(session.capture()[1], 'printf "%s" ')
+
+    def test_context_aware_path_suggestions_dirs_flags_and_quotes(self):
+        extra = (
+            'BINIT_SUGGESTION_STRATEGIES=path\n'
+            'binit_complete editor suggestions on\n'
+        )
+        with Session(extra=extra, values=0, framework=True) as session:
+            (session.directory / 'alpha.txt').write_text('f')
+            (session.directory / 'alphadir').mkdir()
+            (session.directory / 'My Docs').mkdir()
+            (session.directory / 'My Docs' / 'report.txt').write_text('r')
+            # cd suggests only directories (skips shorter file alpha.txt)
+            session.send('cd alp')
+            session.wait(lambda: 'hadir/' in session.text)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 2)
+            # --flag=path suggests after '='
+            session.send('tool --config=./alphad')
+            session.wait(lambda: 'ir/' in session.text)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 3)
+            # Quoted path with space suggests dir and closes quote on file
+            session.send('cat "My Do')
+            session.wait(lambda: 'cs/' in session.text)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 4)
+            session.send('cat "My Docs/rep')
+            session.wait(lambda: 'ort.txt"' in session.text)
+
+    def test_unified_cross_shell_and_persistent_history_context(self):
+        # 1. Cross-shell HISTFILE lines appear in Ctrl-R history search
+        extra_shared = (
+            'HISTFILE="$PWD/shared_hist"\n'
+            'binit_complete editor history on\n'
+        )
+        with Session(extra=extra_shared, values=0, framework=True) as session:
+            (session.directory / 'shared_hist').write_text('echo from-other-terminal-42\n')
+            session.send(b'\x12other-terminal')
+            session.wait(lambda: 'echo from-other-terminal-42' in session.text)
+            session.send(b'\x1b')
+            session.pump(.15)
+        # 2. Persistent history context survives shell restart for directory scope
+        with Session(values=0, framework=True) as first:
+            state_dir = first.directory / 'xdg_state'
+            work_dir = first.directory / 'project_dir'
+            work_dir.mkdir()
+            first.send(
+                f'export XDG_STATE_HOME={shlex.quote(str(state_dir))}\n'
+                f'BINIT_HISTORY_CONTEXT=1\n'
+                f'binit_complete editor history on\n'
+                f'cd {shlex.quote(str(work_dir))}\n'
+            )
+            first.wait(lambda: first.text.count(PROMPT) >= 5)
+            first.send('echo persisted-dir-marker-99\n')
+            first.wait(lambda: 'persisted-dir-marker-99' in first.text and first.text.count(PROMPT) >= 6)
+            # Trigger prompt history recording via binit_complete history record if needed, or prompt hook
+            first.send('binit_complete history record 0 "$PWD"\n')
+            first.wait(lambda: first.text.count(PROMPT) >= 7)
+            self.assertTrue((state_dir / 'binit' / 'history-context.jsonl').is_file())
+            extra_second = (
+                f'export XDG_STATE_HOME={shlex.quote(str(state_dir))}\n'
+                f'cd {shlex.quote(str(work_dir))}\n'
+                'BINIT_HISTORY_CONTEXT=1\n'
+                'BINIT_HISTORY_SCOPE=directory\n'
+                'binit_complete editor history on\n'
+            )
+            with Session(extra=extra_second, values=0, framework=True) as second:
+                second.send(b'\x12persisted-dir')
+                second.wait(lambda: 'echo persisted-dir-marker-99' in second.text)
+
+
 

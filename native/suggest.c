@@ -15,6 +15,7 @@ static bool suggestion_poll;
 
 static struct {
     char line[4097], directory[4097], value[1025];
+    char quote;
     bool enabled, pending;
 } path_suggestion;
 
@@ -81,6 +82,15 @@ void binit_ed_history_scan_forget(void)
 void binit_ed_shared_history_mark_due(void)
 {
     shared_history.due = true;
+}
+
+static void shared_history_refresh(void);
+
+size_t binit_ed_shared_history_lines(const char *const **lines)
+{
+    shared_history_refresh();
+    if (lines) *lines = (const char *const *)shared_history.lines;
+    return shared_history.count;
 }
 
 static int history_scan_start(HIST_ENTRY **entries, uint64_t last_line)
@@ -527,19 +537,58 @@ void binit_ed_refresh_completion_suggestion(void)
         binit_ed_redisplay();
 }
 
-static bool suggestion_word(const char *line, size_t end, size_t *start, bool *command)
+static bool is_directory_command(const char *command)
+{
+    static const char *const defaults[] = {"cd", "pushd", "rmdir", "z", "j"};
+    for (size_t i = 0; i < sizeof defaults / sizeof *defaults; ++i)
+        if (strcmp(command, defaults[i]) == 0) return true;
+    const char *extra = get_string_value("BINIT_DIR_COMMANDS");
+    if (extra && *extra) {
+        size_t len = strlen(command);
+        for (const char *p = extra; *p;) {
+            while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+            if (!*p) break;
+            const char *end = p;
+            while (*end && *end != ' ' && *end != '\t' && *end != ',') ++end;
+            if ((size_t)(end - p) == len && memcmp(p, command, len) == 0) return true;
+            p = end;
+        }
+    }
+    return false;
+}
+
+static bool suggestion_word(const char *line, size_t end, size_t *start, char *kind, char *quote)
 {
     struct binit_command_context cmd;
     if (!binit_analyze_command(line, end, end, binit_ed_alias_lookup, binit_ed_extra_precommands(), &cmd) ||
-        cmd.in_quote || cmd.in_arithmetic || cmd.word_start >= end)
+        cmd.in_arithmetic || cmd.word_start >= end)
         return false;
     size_t i = cmd.word_start;
-    if (line[i] == '-' || (line[i] == '~' && (i + 1 == end || line[i + 1] != '/'))) return false;
+    *quote = 0;
+    if (cmd.in_quote) {
+        if (cmd.command_position || (line[i] != '"' && line[i] != '\'')) return false;
+        *quote = line[i];
+        ++i;
+        if (i >= end) return false;
+        for (size_t j = i; j < end; ++j) {
+            if ((unsigned char)line[j] < ' ' || line[j] == *quote) return false;
+            if (*quote == '"' && strchr("$`\\", line[j])) return false;
+        }
+        *start = i;
+        *kind = is_directory_command(cmd.command) ? 'd' : 'f';
+        return true;
+    }
+    if (line[i] == '-') {
+        const char *eq = memchr(line + i, '=', end - i);
+        if (!eq || (size_t)(eq - line) + 1u >= end) return false;
+        i = (size_t)(eq - line) + 1u;
+    }
+    if (line[i] == '~' && (i + 1 == end || line[i + 1] != '/')) return false;
     if (cmd.command_position && binit_assignment_name(line + i, end - i)) return false;
     for (size_t j = i; j < end; ++j)
         if (strchr("'\"$`*?[{!=", line[j]) || (unsigned char)line[j] < ' ') return false;
     *start = i;
-    *command = cmd.command_position;
+    *kind = cmd.command_position ? 'x' : (is_directory_command(cmd.command) ? 'd' : 'f');
     return true;
 }
 
@@ -548,13 +597,16 @@ static void take_path_suggestion(void)
     if (!path_suggestion.pending) return;
     char reply[1025];
     size_t length = 0;
-    int status = binit_path_worker_take(BINIT_PATH_SUGGESTION, reply, sizeof reply - 1u, &length);
+    int status = binit_path_worker_take(BINIT_PATH_SUGGESTION, reply, sizeof reply - 2u, &length);
     if (!status) return;
     path_suggestion.pending = false;
     binit_ed_set_fast_poll_suggestion(false);
     const char *cwd = get_string_value("PWD");
     if (status < 0 || !length || !cwd || strcmp(path_suggestion.directory, cwd) != 0 ||
         strcmp(path_suggestion.line, rl_line_buffer) != 0) return;
+    if (path_suggestion.quote && reply[length - 1] != '/' && length + 1u < sizeof reply) {
+        reply[length++] = path_suggestion.quote;
+    }
     reply[length] = '\0';
     if (strlen(reply) != length || binit_cells(reply, length) < 0) return;
     memcpy(path_suggestion.value, reply, length + 1u);
@@ -573,6 +625,7 @@ void binit_ed_refresh_path_suggestion(void)
     memcpy(path_suggestion.line, rl_line_buffer, (size_t)rl_end + 1);
     memcpy(path_suggestion.directory, cwd, strlen(cwd) + 1);
     path_suggestion.value[0] = '\0';
+    path_suggestion.quote = 0;
     for (size_t i = 0; i < suggestion_strategy_count; ++i) {
         enum binit_suggestion_strategy strategy = suggestion_strategies[i];
         if (strategy == SUGGEST_PATH) break;
@@ -580,8 +633,9 @@ void binit_ed_refresh_path_suggestion(void)
             return;
     }
     size_t start;
-    bool command;
-    if (!suggestion_word(rl_line_buffer, (size_t)rl_end, &start, &command)) return;
+    char kind, quote;
+    if (!suggestion_word(rl_line_buffer, (size_t)rl_end, &start, &kind, &quote)) return;
+    path_suggestion.quote = quote;
     static char frame[2u + 16384u];
     const char *path = get_string_value("PATH"), *home = get_string_value("HOME");
     const char *fields[] = {"S", path ? path : "", home ? home : ""};
@@ -594,7 +648,7 @@ void binit_ed_refresh_path_suggestion(void)
     }
     size_t length = (size_t)rl_end - start;
     if (length + 2u > sizeof frame - size) return;
-    frame[size++] = command ? 'x' : 'f';
+    frame[size++] = kind;
     memcpy(frame + size, rl_line_buffer + start, length);
     size += length;
     frame[size++] = '\0';

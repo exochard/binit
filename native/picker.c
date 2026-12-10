@@ -440,13 +440,16 @@ static void paint_menu(struct binit_context *ctx)
         static const char *const scoped_search[] = {"ctrl-t scope  enter insert  esc browse", "ctrl-t scope"};
         static const char *const menu_browse[] = {"tab next  hjkl move  / filter  enter insert  esc close",
                                                   "tab next  / filter  esc close", "/ filter  esc close"};
+        static const char *const files_browse[] = {"tab next  hjkl move  ctrl-o dir  / filter  enter insert  esc close",
+                                                   "tab next  ctrl-o dir  / filter  esc close", "/ filter  esc close"};
         static const char *const menu_filter[] = {"enter insert  esc close", "esc close"};
         static const char *const glob_browse[] = {"tab next  hjkl move  * all  / filter  enter insert  esc close",
                                                   "* all  / filter  esc close", "* all  esc close"};
         const char *const *tiers = ctx->history_cycling ? (ctx->filtering ? scoped_search : scoped_browse) :
                                    ctx->history ? (ctx->filtering ? history_search : history_browse) :
-                                   ctx->filtering ? menu_filter : ctx->glob ? glob_browse : menu_browse;
-        size_t count = tiers == menu_browse || tiers == glob_browse ? 3 : 2;
+                                   ctx->filtering ? menu_filter : ctx->glob ? glob_browse :
+                                   ctx->filenames ? files_browse : menu_browse;
+        size_t count = tiers == menu_browse || tiers == files_browse || tiers == glob_browse ? 3 : 2;
         const char *keys = tiers[count - 1];
         for (size_t i = 0; i < count; ++i)
             if (strlen(tiers[i]) <= (size_t)ctx->columns - 1) {keys = tiers[i]; break;}
@@ -605,6 +608,15 @@ int binit_ed_picker(struct binit_context *ctx)
         if (key == '\r' || key == '\n') {
             choice = (int)binit_menu_choice(&ctx->menu);
             if (choice) break;
+            continue;
+        }
+        if (key == 15 && !ctx->history && ctx->filenames) {
+            size_t picked = binit_menu_choice(&ctx->menu);
+            if (picked > 0 && file_kind(ctx, picked - 1) == KIND_DIRECTORY) {
+                ctx->drill_down = true;
+                choice = (int)picked;
+                break;
+            }
             continue;
         }
         if (key == 27 && ctx->history && ctx->filtering) {ctx->filtering = false; continue;}

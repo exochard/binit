@@ -333,12 +333,23 @@ static bool daemon_ensure(const char *manager)
     if (daemon_fd >= 0 && strcmp(daemon_manager, manager) == 0) return true;
     if (daemon_fd >= 0) daemon_close_fd();
     char *argv[] = {(char *)manager, "__editor-daemon", NULL};
-    char xdg_cache[4096];
-    char *env[2] = {NULL, NULL};
+    char xdg_cache[4096], xdg_state[4096], xdg_config[4096];
+    char *env[4] = {NULL, NULL, NULL, NULL};
+    size_t env_count = 0;
     const char *cache = get_string_value("XDG_CACHE_HOME");
     if (cache && cache[0] == '/' && strlen(cache) + 16u < sizeof xdg_cache) {
         snprintf(xdg_cache, sizeof xdg_cache, "XDG_CACHE_HOME=%s", cache);
-        env[0] = xdg_cache;
+        env[env_count++] = xdg_cache;
+    }
+    const char *state = get_string_value("XDG_STATE_HOME");
+    if (state && state[0] == '/' && strlen(state) + 16u < sizeof xdg_state) {
+        snprintf(xdg_state, sizeof xdg_state, "XDG_STATE_HOME=%s", state);
+        env[env_count++] = xdg_state;
+    }
+    const char *config = get_string_value("XDG_CONFIG_HOME");
+    if (config && config[0] == '/' && strlen(config) + 17u < sizeof xdg_config) {
+        snprintf(xdg_config, sizeof xdg_config, "XDG_CONFIG_HOME=%s", config);
+        env[env_count++] = xdg_config;
     }
     pid_t pid = -1;
     int fd = launch_with_pid(argv, env, &pid);

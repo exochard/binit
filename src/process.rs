@@ -190,16 +190,97 @@ impl Drop for OwnedGroup {
     }
 }
 
-const PROMPT_OUTPUT_LIMIT: usize = 512;
+pub(super) const PROMPT_OUTPUT_LIMIT: usize = 512;
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Manual page lookups; the shell gives up on them after 1.5 s.
-const MANUAL_TIMEOUT: Duration = Duration::from_millis(1400);
+pub(super) const MANUAL_TIMEOUT: Duration = Duration::from_millis(1400);
 const HIGHLIGHT_CONTEXT_LIMIT: usize = 16_384;
-const HIGHLIGHT_TOKEN_LIMIT: usize = 64;
-const OPTION_LIST_LIMIT: usize = 64 * 1024;
+pub(super) const HIGHLIGHT_TOKEN_LIMIT: usize = 64;
+pub(super) const OPTION_LIST_LIMIT: usize = 64 * 1024;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn prompt_permissions(command: &mut Command) {
+pub(super) fn apply_network_sandbox() -> io::Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let architecture = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    let architecture = 0xc000_00b7;
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let eq = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let ret = libc::BPF_RET | libc::BPF_K;
+    let denied = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+    let instruction = |code: u32, k, jt, jf| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    let mut filter = vec![
+        instruction(
+            load,
+            std::mem::offset_of!(libc::seccomp_data, arch) as u32,
+            0,
+            0,
+        ),
+        instruction(eq, architecture, 1, 0),
+        instruction(ret, libc::SECCOMP_RET_KILL_PROCESS, 0, 0),
+        instruction(
+            load,
+            std::mem::offset_of!(libc::seccomp_data, nr) as u32,
+            0,
+            0,
+        ),
+    ];
+    #[cfg(target_arch = "x86_64")]
+    filter.extend([
+        instruction(
+            libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
+            0x4000_0000,
+            0,
+            1,
+        ),
+        instruction(ret, denied, 0, 0),
+    ]);
+    for syscall in [
+        libc::SYS_socket,
+        libc::SYS_connect,
+        libc::SYS_io_uring_setup,
+    ] {
+        filter.extend([
+            instruction(eq, syscall as u32, 0, 1),
+            instruction(ret, denied, 0, 0),
+        ]);
+    }
+    filter.push(instruction(ret, libc::SECCOMP_RET_ALLOW, 0, 0));
+    let program = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr().cast_mut(),
+    };
+    let rc = unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1 as libc::c_ulong, 0, 0, 0) == -1 {
+            -1
+        } else {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as libc::c_ulong,
+                &program,
+                0,
+                0,
+            )
+        }
+    };
+    if rc == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(super) fn apply_network_sandbox() -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn prompt_permissions(command: &mut Command) {
     #[cfg(target_arch = "x86_64")]
     let architecture = 0xc000_003e;
     #[cfg(target_arch = "aarch64")]
@@ -277,7 +358,7 @@ fn prompt_permissions(command: &mut Command) {
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn prompt_permissions(command: &mut Command) {
+pub(super) fn prompt_permissions(command: &mut Command) {
     unsafe {
         command.pre_exec(|| Err(io::Error::from(io::ErrorKind::Unsupported)));
     }
@@ -416,7 +497,7 @@ fn run_local_worker(command: Command, deadline: Instant, limit: usize) -> Result
     Ok(())
 }
 
-fn capture_prompt(
+pub(super) fn capture_prompt(
     mut command: Command,
     deadline: Instant,
     cancel_fd: RawFd,
@@ -443,6 +524,32 @@ fn capture_prompt(
         return Err(io::Error::from(io::ErrorKind::InvalidData).into());
     }
     Ok(bytes.filter(|bytes| status.success() && !bytes.contains(&0)))
+}
+
+pub(super) fn capture_prompt_output(
+    mut command: Command,
+    deadline: Instant,
+    limit: usize,
+    require_success: bool,
+) -> Result<Option<Vec<u8>>> {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    prompt_permissions(&mut command);
+    let mut child = command.spawn()?;
+    let mut group = OwnedGroup(Some(child.id() as libc::pid_t));
+    let result = prompt_output(
+        child.stdout.take().expect("piped stdout"),
+        child.id(),
+        deadline,
+        -1,
+        limit,
+    );
+    group.stop();
+    let status = child.wait()?;
+    let bytes = result?;
+    Ok(bytes.filter(|b| (!require_success || status.success()) && !b.contains(&0)))
 }
 
 pub(super) fn run_git_branch(directory: &OsStr) -> Result<()> {
@@ -528,7 +635,7 @@ pub(super) fn run_highlight_worker() -> Result<()> {
     run_local_worker(command, started + PROMPT_TIMEOUT, PROMPT_OUTPUT_LIMIT)
 }
 
-fn accessible_executable(path: &Path) -> bool {
+pub(super) fn accessible_executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -537,7 +644,7 @@ fn accessible_executable(path: &Path) -> bool {
     })
 }
 
-fn existence(target: &Path) -> u8 {
+pub(super) fn existence(target: &Path) -> u8 {
     match target.try_exists() {
         Ok(true) => b'p',
         Ok(false) => b'n',
@@ -547,7 +654,7 @@ fn existence(target: &Path) -> u8 {
 
 /// Whether a partly typed path is the start of an entry in its directory. Reading stops after a
 /// bounded number of entries so a huge directory cannot hold the answer.
-fn begins_a_name(target: &Path) -> bool {
+pub(super) fn begins_a_name(target: &Path) -> bool {
     const ENTRY_LIMIT: usize = 8192;
     let bytes = target.as_os_str().as_bytes();
     let (directory, prefix) = match bytes.iter().rposition(|&byte| byte == b'/') {
@@ -569,7 +676,7 @@ fn begins_a_name(target: &Path) -> bool {
 
 /// The absolute directories of a `PATH` value. `man` runs groff and its preprocessors from `PATH`,
 /// so an empty or relative entry would run a program planted in the current directory on Tab.
-fn absolute_path(path: &[u8]) -> OsString {
+pub(super) fn absolute_path(path: &[u8]) -> OsString {
     let entries: Vec<&[u8]> = path
         .split(|&byte| byte == b':')
         .filter(|entry| entry.first() == Some(&b'/'))
@@ -578,7 +685,7 @@ fn absolute_path(path: &[u8]) -> OsString {
 }
 
 /// Whether a name can be passed to `man` or `whatis` as a page name and nothing else.
-fn manual_name(name: &[u8]) -> bool {
+pub(super) fn manual_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name[0] != b'-'
@@ -632,7 +739,7 @@ fn manual_summaries<'a>(
 }
 
 /// Reads `name (section) - summary` lines; the first section listed for a name comes first.
-fn parse_summaries(listing: &str) -> Vec<(&str, String)> {
+pub(super) fn parse_summaries(listing: &str) -> Vec<(&str, String)> {
     listing
         .lines()
         .filter_map(|line| {
@@ -687,7 +794,7 @@ fn manual_options(name: &[u8], path: &[u8], home: &Path) -> Vec<u8> {
 /// Reads option entries from a rendered manual page: a line that starts with options, such as
 /// `-a, --all` or `--block-size=SIZE`, with its description after two spaces or on the next, more
 /// indented line. Each option keeps the first description found.
-fn parse_manual_options(page: &str) -> Vec<(String, String)> {
+pub(super) fn parse_manual_options(page: &str) -> Vec<(String, String)> {
     let lines: Vec<&str> = page.lines().collect();
     let mut found: Vec<(String, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -756,10 +863,10 @@ fn parse_manual_options(page: &str) -> Vec<(String, String)> {
 }
 
 /// Characters a suggested name escapes with a backslash so the line reads it as one literal word.
-const SHELL_SPECIAL: &[u8] = b" \t'\"\\$`!*?[](){}<>|&;#~=";
+pub(super) const SHELL_SPECIAL: &[u8] = b" \t'\"\\$`!*?[](){}<>|&;#~=";
 
 /// The typed word without its backslash escapes.
-fn unescape_word(word: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn unescape_word(word: &[u8]) -> Option<Vec<u8>> {
     let mut plain = Vec::with_capacity(word.len());
     let mut bytes = word.iter();
     while let Some(&byte) = bytes.next() {

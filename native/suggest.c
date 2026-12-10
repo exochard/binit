@@ -594,4 +594,6 @@ void binit_ed_refresh_path_suggestion(void)
     if (binit_path_worker_start(BINIT_PATH_SUGGESTION, manager, frame, size) < 0) return;
     path_suggestion.pending = true;
     binit_ed_set_fast_poll_suggestion(true);
+    binit_path_worker_wait_brief(BINIT_PATH_SUGGESTION, 2);
+    take_path_suggestion();
 }

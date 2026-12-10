@@ -15,6 +15,7 @@ mod engine;
 mod extensions;
 mod git;
 mod help;
+mod helper_daemon;
 mod hooks;
 mod init_stamp;
 mod installer;
@@ -1102,6 +1103,9 @@ fn run() -> Result<()> {
     }
     if raw_args.len() == 1 && raw_args[0] == "__highlight-paths" {
         return process::resolve_highlight_paths();
+    }
+    if raw_args.len() == 1 && raw_args[0] == "__editor-daemon" {
+        return helper_daemon::run();
     }
     if raw_args.first().is_some_and(|arg| arg == "run") {
         return engine::run(&raw_args[1..]);

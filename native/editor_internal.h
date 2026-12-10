@@ -54,7 +54,7 @@
 
 #define BINIT_EXPORT __attribute__((visibility("default")))
 #define BINIT_INPUT_LIMIT 128
-#define BINIT_FAST_POLL_US 10000
+#define BINIT_FAST_POLL_US 2000
 #define BINIT_HISTORY_RESULTS 1000
 
 enum binit_key {

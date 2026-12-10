@@ -515,6 +515,26 @@ void binit_ed_refresh_highlighting(void)
         memset(highlight_result, '?', highlight_wanted.count);
     } else {
         highlight_pending = highlight_wanted;
+        binit_path_worker_wait_brief(BINIT_PATH_HIGHLIGHT, 2);
+        char result[BINIT_HIGHLIGHT_TOKENS];
+        size_t length = 0;
+        int status = binit_path_worker_take(BINIT_PATH_HIGHLIGHT, result, highlight_pending.count, &length);
+        if (status) {
+            if (length != highlight_pending.count) status = -1;
+            if (same_highlight_request(&highlight_wanted, &highlight_pending)) {
+                highlight_resolved = highlight_pending;
+                if (status < 0) memset(highlight_result, '?', highlight_pending.count);
+                else {
+                    memcpy(highlight_result, result, highlight_pending.count);
+                    if (rl_redisplay_function == binit_ed_redisplay) binit_ed_redisplay();
+                }
+            }
+            highlight_pending.size = 0;
+            if (!highlight_wanted.size || same_highlight_request(&highlight_wanted, &highlight_resolved)) {
+                set_highlighting_poll(false);
+                binit_ed_maybe_remove_poll_hook();
+            }
+        }
     }
 }
 

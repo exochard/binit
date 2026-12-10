@@ -495,11 +495,23 @@ class EditorTests(unittest.TestCase):
             connection = socket.socket(fileno=0)
             connection.settimeout(4)
             source = connection.makefile("rb")
-            size = int.from_bytes(source.read(2), "little")
-            source.read(size)
-            Path("lookup-started").touch()
-            if not source.read(1):
-                Path("lookup-cancelled").touch()
+            def read_frame():
+                hdr = source.read(4)
+                if len(hdr) < 4:
+                    return None
+                size = int.from_bytes(hdr, "little")
+                body = source.read(size)
+                if len(body) < size:
+                    return None
+                req_id = int.from_bytes(body[0:4], "little")
+                channel = body[4]
+                return req_id, channel
+            first = read_frame()
+            if first:
+                Path("lookup-started").touch()
+                nxt = read_frame()
+                if nxt is None or nxt[1] == 0xff:
+                    Path("lookup-cancelled").touch()
         """)
         extra = ('__binit_manager="$PWD/path-worker"\nBINIT_HIGHLIGHT_EXTENDED=1\n'
                  'binit_complete editor highlighting on\n')
@@ -1355,3 +1367,59 @@ class WordKeyTests(unittest.TestCase):
     def test_disabled_native_menu_leaves_the_key_alone(self):
         with Session(framework=True, menu=False) as session:
             self.assertEqual(edited(session, 'echo one two', 0, CTRL_BACKSPACE), (11, 'echo one tw'))
+
+
+class DaemonAndPromptWorkerTests(unittest.TestCase):
+    def test_prompt_worker_named_slots_run_concurrently(self):
+        extra = (
+            "run_slots() {\n"
+            "  local __binit_a='' __binit_b='' __binit_d=''\n"
+            "  binit_complete prompt-worker --slot alpha start \"$__binit_manager\" /bin/sh -c 'printf alpha-val'\n"
+            "  binit_complete prompt-worker start --slot beta \"$__binit_manager\" /bin/sh -c 'printf beta-val'\n"
+            "  binit_complete prompt-worker start \"$__binit_manager\" /bin/sh -c 'printf default-val'\n"
+            "  binit_complete prompt-worker --slot alpha wait 1000\n"
+            "  binit_complete prompt-worker wait --slot beta 1000\n"
+            "  binit_complete prompt-worker wait 1000\n"
+            "  binit_complete prompt-worker --slot alpha take __binit_a\n"
+            "  binit_complete prompt-worker take --slot beta __binit_b\n"
+            "  binit_complete prompt-worker take __binit_d\n"
+            "  printf 'SLOTS:%s|%s|%s\\n' \"$__binit_a\" \"$__binit_b\" \"$__binit_d\"\n"
+            "}\n"
+        )
+        with Session(extra=extra, framework=True) as session:
+            session.send(b'run_slots\n')
+            session.wait(lambda: 'SLOTS:alpha-val|beta-val|default-val' in session.text)
+
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_persistent_daemon_tracks_cwd_across_cd_and_subshells(self):
+        extra = (
+            'BINIT_HIGHLIGHT_EXTENDED=1\n'
+            'BINIT_SUGGESTION_STRATEGIES=path\n'
+            'binit_complete editor highlighting on\n'
+            'binit_complete editor suggestions on\n'
+        )
+        with Session(extra=extra, framework=True) as session:
+            (session.directory / 'dir_a').mkdir()
+            (session.directory / 'dir_b').mkdir()
+            (session.directory / 'dir_a' / 'alpha-unique.txt').write_text('a')
+            (session.directory / 'dir_b' / 'beta-unique.txt').write_text('b')
+            session.send(b'cd dir_a\n')
+            session.wait(lambda: session.text.count(PROMPT) >= 2)
+            session.send('cat ./alpha-')
+            session.wait(lambda: 'unique.txt' in session.text)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 3)
+            # Forking a subshell must leave the parent daemon intact across cd.
+            session.send(b'( true ) && cd ../dir_b\n')
+            session.wait(lambda: session.text.count(PROMPT) >= 4)
+            session.send('cat ./beta-')
+            session.wait(lambda: 'unique.txt' in session.text)
+            self.assertEqual(session.capture()[1], 'cat ./beta-')
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= 5)
+            # In dir_b, ./alpha-unique.txt must not suggest anything.
+            session.send('cat ./alpha-')
+            session.pump(.25)
+            self.assertNotIn('alpha-unique.txt', session.screen.display[prompt_row(session)])
+            self.assertEqual(session.capture()[1], 'cat ./alpha-')
+

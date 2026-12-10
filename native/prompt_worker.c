@@ -6,11 +6,13 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -25,29 +27,94 @@
 #define RESULT_LIMIT 512u
 #define ARGUMENT_LIMIT 32u
 #define CONTEXT_LIMIT 65536u
+#define PROMPT_SLOTS 8u
+#define DAEMON_MAX_PAYLOAD 65536u
+#define DAEMON_HEADER_LEN 10u
+#define DAEMON_CHANNEL_CANCEL 0xffu
 
-static int connection = -1;
-static bool cancelled, ready;
-static size_t used;
-static char data[RESULT_LIMIT + 1u];
-static char *directory, *generation;
-static struct stat cwd;
+static void write_le32(unsigned char *p, uint32_t v);
+static void daemon_check_fork(void);
+
+struct prompt_slot {
+    char name[32];
+    int connection;
+    bool cancelled, ready;
+    size_t used;
+    char data[RESULT_LIMIT + 1u];
+    char *directory, *generation;
+    struct stat cwd;
+};
+
+static struct prompt_slot prompt_slots[PROMPT_SLOTS];
+static bool prompt_slots_initialized;
 static rl_getc_func_t *previous_getc;
 static int prompt_getc(FILE *stream);
-/* One-shot lookups answered by the manager's sandboxed path worker: highlight lookups and suggestions
-   each have their own connection so neither waits for the other. A reply holds one byte per looked-up
-   word or the rest of a suggested name. */
-static char highlight_reply[BINIT_HIGHLIGHT_TOKENS + 1u], suggestion_reply[1025], options_reply[65537];
+
+/* Persistent per-shell sandboxed Rust helper daemon (`binit __editor-daemon`).
+   Channels multiplex highlight, path-suggestion, option/summary, and fast RPC frames
+   over one O_CLOEXEC Unix socketpair guarded by owner PID so subshells never interfere. */
+static int daemon_fd = -1;
+static pid_t daemon_pid = -1;
+static pid_t daemon_owner_pid;
+static char daemon_manager[4096];
+static uint32_t daemon_next_req_id;
+static unsigned char daemon_rx[131072];
+static size_t daemon_rx_used;
+
+static char highlight_reply[BINIT_HIGHLIGHT_TOKENS + 1u];
+static char suggestion_reply[1025];
+static char options_reply[65537];
+static char rpc_reply[65537];
+
 static struct path_channel {
-    int connection;
-    bool cancelled;
+    uint32_t req_id;
+    bool pending, ready, cancelled;
+    unsigned char status;
     size_t used, capacity;
     char *data;
 } path_channels[] = {
-    [BINIT_PATH_HIGHLIGHT] = {.connection = -1, .capacity = sizeof highlight_reply, .data = highlight_reply},
-    [BINIT_PATH_SUGGESTION] = {.connection = -1, .capacity = sizeof suggestion_reply, .data = suggestion_reply},
-    [BINIT_PATH_OPTIONS] = {.connection = -1, .capacity = sizeof options_reply, .data = options_reply},
+    [BINIT_PATH_HIGHLIGHT] = {.capacity = sizeof highlight_reply, .data = highlight_reply},
+    [BINIT_PATH_SUGGESTION] = {.capacity = sizeof suggestion_reply, .data = suggestion_reply},
+    [BINIT_PATH_OPTIONS] = {.capacity = sizeof options_reply, .data = options_reply},
+    [BINIT_PATH_RPC] = {.capacity = sizeof rpc_reply, .data = rpc_reply},
 };
+
+static void ensure_slots_init(void)
+{
+    if (prompt_slots_initialized) return;
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
+        prompt_slots[i].connection = -1;
+        prompt_slots[i].name[0] = '\0';
+    }
+    strcpy(prompt_slots[0].name, "default");
+    prompt_slots_initialized = true;
+}
+
+static bool valid_slot_name(const char *name)
+{
+    if (!name || !*name || strlen(name) >= sizeof prompt_slots[0].name) return false;
+    for (const char *p = name; *p; ++p) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
+static struct prompt_slot *find_slot(const char *name, bool create)
+{
+    ensure_slots_init();
+    if (!name || strcmp(name, "default") == 0) return &prompt_slots[0];
+    if (!valid_slot_name(name)) return NULL;
+    struct prompt_slot *empty = NULL;
+    for (size_t i = 1; i < PROMPT_SLOTS; ++i) {
+        if (strcmp(prompt_slots[i].name, name) == 0) return &prompt_slots[i];
+        if (!empty && !prompt_slots[i].name[0]) empty = &prompt_slots[i];
+    }
+    if (!create || !empty) return NULL;
+    snprintf(empty->name, sizeof empty->name, "%s", name);
+    return empty;
+}
 
 static const char *value(const char *name)
 {
@@ -57,10 +124,13 @@ static const char *value(const char *name)
 
 static void update_input_hook(void)
 {
-    bool waiting = connection >= 0 && !cancelled;
+    ensure_slots_init();
+    bool waiting = false;
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i)
+        waiting |= prompt_slots[i].connection >= 0 && !prompt_slots[i].cancelled;
     for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i)
-        waiting |= path_channels[i].connection >= 0 && !path_channels[i].cancelled;
-    if (waiting) {
+        waiting |= path_channels[i].pending && !path_channels[i].cancelled;
+    if (waiting && rl_getc_function) {
         if (rl_getc_function != prompt_getc) {
             previous_getc = rl_getc_function;
             rl_getc_function = prompt_getc;
@@ -70,56 +140,108 @@ static void update_input_hook(void)
     }
 }
 
-void binit_prompt_worker_close(void)
+static void close_slot(struct prompt_slot *slot)
 {
-    if (connection >= 0) close(connection);
-    connection = -1;
-    ready = cancelled = false;
-    used = 0;
-    free(directory);
-    free(generation);
-    directory = generation = NULL;
+    if (slot->connection >= 0) close(slot->connection);
+    slot->connection = -1;
+    slot->ready = slot->cancelled = false;
+    slot->used = 0;
+    free(slot->directory);
+    free(slot->generation);
+    slot->directory = slot->generation = NULL;
     update_input_hook();
 }
 
-static void collect(void)
+static void daemon_close_fd(void)
 {
-    while (connection >= 0) {
-        ssize_t count = read(connection, data + used, sizeof(data) - used);
+    if (daemon_fd >= 0) close(daemon_fd);
+    daemon_fd = -1;
+    daemon_rx_used = 0;
+    if (daemon_pid > 0 && daemon_owner_pid == getpid()) {
+        (void)waitpid(daemon_pid, NULL, WNOHANG);
+    }
+    daemon_pid = -1;
+    daemon_owner_pid = 0;
+    daemon_manager[0] = '\0';
+}
+
+static void daemon_check_fork(void)
+{
+    if (daemon_fd >= 0 && daemon_owner_pid != getpid()) {
+        close(daemon_fd);
+        daemon_fd = -1;
+        daemon_pid = -1;
+        daemon_owner_pid = 0;
+        daemon_rx_used = 0;
+        daemon_manager[0] = '\0';
+        for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i) {
+            path_channels[i].pending = path_channels[i].ready = path_channels[i].cancelled = false;
+            path_channels[i].used = 0;
+        }
+    }
+}
+
+void binit_prompt_worker_close(void)
+{
+    ensure_slots_init();
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i) close_slot(&prompt_slots[i]);
+    for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i) {
+        path_channels[i].pending = path_channels[i].ready = path_channels[i].cancelled = false;
+        path_channels[i].used = 0;
+    }
+    daemon_close_fd();
+    update_input_hook();
+}
+
+static void collect_slot(struct prompt_slot *slot)
+{
+    while (slot->connection >= 0) {
+        ssize_t count = read(slot->connection, slot->data + slot->used, sizeof(slot->data) - slot->used);
         if (count > 0) {
-            used += (size_t)count;
-            if (used >= sizeof(data)) binit_prompt_worker_close();
+            slot->used += (size_t)count;
+            if (slot->used >= sizeof(slot->data)) close_slot(slot);
         } else if (count == 0) {
-            close(connection);
-            connection = -1;
-            data[used] = '\0';
-            ready = !cancelled && used && !memchr(data, '\0', used);
+            close(slot->connection);
+            slot->connection = -1;
+            slot->data[slot->used] = '\0';
+            slot->ready = !slot->cancelled && slot->used && !memchr(slot->data, '\0', slot->used);
             update_input_hook();
         } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             break;
         } else {
-            binit_prompt_worker_close();
+            close_slot(slot);
         }
     }
 }
 
-/* Closing the write half wakes the supervisor. Keep the read half until it
- * exits so another prompt cannot overlap the group it is still reaping. */
 void binit_prompt_worker_input(void)
 {
     int saved_errno = errno;
-    if (connection >= 0 && !cancelled) {
-        collect();
-        if (connection >= 0) {
-            (void)shutdown(connection, SHUT_WR);
-            cancelled = true;
+    ensure_slots_init();
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
+        struct prompt_slot *slot = &prompt_slots[i];
+        if (slot->connection >= 0 && !slot->cancelled) {
+            collect_slot(slot);
+            if (slot->connection >= 0) {
+                (void)shutdown(slot->connection, SHUT_WR);
+                slot->cancelled = true;
+            }
         }
     }
+    /* Cancel in-flight daemon lookups by notifying the daemon and marking the channel cancelled. */
+    daemon_check_fork();
     for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i) {
-        struct path_channel *channel = &path_channels[i];
-        if (channel->connection >= 0 && !channel->cancelled) {
-            (void)shutdown(channel->connection, SHUT_WR);
-            channel->cancelled = true;
+        if (path_channels[i].pending && !path_channels[i].cancelled) {
+            path_channels[i].cancelled = true;
+            if (daemon_fd >= 0) {
+                unsigned char frame[11];
+                write_le32(frame, 7u);
+                write_le32(frame + 4, path_channels[i].req_id);
+                frame[8] = (unsigned char)DAEMON_CHANNEL_CANCEL;
+                frame[9] = 0;
+                frame[10] = 0;
+                (void)send(daemon_fd, frame, sizeof frame, MSG_NOSIGNAL | MSG_DONTWAIT);
+            }
         }
     }
     update_input_hook();
@@ -148,7 +270,7 @@ static bool allowed(const char *entry)
         strncmp(entry, "BASH_FUNC_", 10) != 0;
 }
 
-static int launch(char *const arguments[], char *const environment[])
+static int launch_with_pid(char *const arguments[], char *const environment[], pid_t *out_pid)
 {
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) < 0) return -1;
@@ -167,13 +289,13 @@ static int launch(char *const arguments[], char *const environment[])
         sigemptyset(&mask);
         sigemptyset(&defaults);
         sigaddset(&defaults, SIGCHLD);
-        // A new session has no controlling terminal: /dev/tty fails, TIOCSTI is refused and terminal signals stay out.
         error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID |
                                          POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
         if (!error) error = posix_spawnattr_setsigmask(&attributes, &mask);
         if (!error) error = posix_spawnattr_setsigdefault(&attributes, &defaults);
-        pid_t pid;
+        pid_t pid = -1;
         if (!error) error = posix_spawn(&pid, arguments[0], &files, &attributes, arguments, environment);
+        if (!error && out_pid) *out_pid = pid;
         posix_spawnattr_destroy(&attributes);
     }
     posix_spawn_file_actions_destroy(&files);
@@ -186,65 +308,228 @@ fail:
     return -1;
 }
 
+static int launch(char *const arguments[], char *const environment[])
+{
+    return launch_with_pid(arguments, environment, NULL);
+}
+
+static uint32_t read_le32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void write_le32(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)(v & 255u);
+    p[1] = (unsigned char)((v >> 8) & 255u);
+    p[2] = (unsigned char)((v >> 16) & 255u);
+    p[3] = (unsigned char)((v >> 24) & 255u);
+}
+
+static bool daemon_ensure(const char *manager)
+{
+    daemon_check_fork();
+    if (!manager || manager[0] != '/' || strlen(manager) >= sizeof daemon_manager) return false;
+    if (daemon_fd >= 0 && strcmp(daemon_manager, manager) == 0) return true;
+    if (daemon_fd >= 0) daemon_close_fd();
+    char *argv[] = {(char *)manager, "__editor-daemon", NULL};
+    char xdg_cache[4096];
+    char *env[2] = {NULL, NULL};
+    const char *cache = get_string_value("XDG_CACHE_HOME");
+    if (cache && cache[0] == '/' && strlen(cache) + 16u < sizeof xdg_cache) {
+        snprintf(xdg_cache, sizeof xdg_cache, "XDG_CACHE_HOME=%s", cache);
+        env[0] = xdg_cache;
+    }
+    pid_t pid = -1;
+    int fd = launch_with_pid(argv, env, &pid);
+    if (fd < 0) return false;
+    daemon_fd = fd;
+    daemon_pid = pid;
+    daemon_owner_pid = getpid();
+    daemon_rx_used = 0;
+    snprintf(daemon_manager, sizeof daemon_manager, "%s", manager);
+    return true;
+}
+
+static void daemon_drain(void)
+{
+    daemon_check_fork();
+    if (daemon_fd < 0) return;
+    for (;;) {
+        while (daemon_rx_used < sizeof daemon_rx) {
+            ssize_t count = read(daemon_fd, daemon_rx + daemon_rx_used, sizeof daemon_rx - daemon_rx_used);
+            if (count > 0) {
+                daemon_rx_used += (size_t)count;
+            } else if (count == 0) {
+                daemon_close_fd();
+                break;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                break;
+            } else {
+                daemon_close_fd();
+                break;
+            }
+        }
+        bool progress = false;
+        while (daemon_rx_used >= DAEMON_HEADER_LEN) {
+            uint32_t payload_len = read_le32(daemon_rx);
+            uint32_t req_id = read_le32(daemon_rx + 4);
+            unsigned char ch_id = daemon_rx[8];
+            unsigned char status = daemon_rx[9];
+            if (payload_len > DAEMON_MAX_PAYLOAD) {
+                daemon_close_fd();
+                return;
+            }
+            size_t total = DAEMON_HEADER_LEN + (size_t)payload_len;
+            if (daemon_rx_used < total) break;
+            if (ch_id < sizeof path_channels / sizeof *path_channels) {
+                struct path_channel *ch = &path_channels[ch_id];
+                if (ch->pending && !ch->cancelled && ch->req_id == req_id) {
+                    if (payload_len < ch->capacity) {
+                        memcpy(ch->data, daemon_rx + DAEMON_HEADER_LEN, payload_len);
+                        ch->used = payload_len;
+                        ch->status = status;
+                    } else {
+                        ch->used = 0;
+                        ch->status = 1;
+                    }
+                    ch->ready = true;
+                }
+            }
+            size_t rem = daemon_rx_used - total;
+            if (rem) memmove(daemon_rx, daemon_rx + total, rem);
+            daemon_rx_used = rem;
+            progress = true;
+        }
+        if (!progress || daemon_fd < 0) break;
+    }
+}
+
+static bool daemon_send_all(const unsigned char *buf, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(daemon_fd, buf + sent, len - sent, MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p = {.fd = daemon_fd, .events = POLLOUT};
+            if (poll(&p, 1, 50) <= 0) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int daemon_dispatch(enum binit_path_channel index, const char *manager,
+                           const char *payload, size_t payload_len)
+{
+    if (!manager || manager[0] != '/' || payload_len > 60000u) return -1;
+    char cwd_buf[4096];
+    const char *cwd = get_string_value("PWD");
+    if (!cwd || cwd[0] != '/') {
+        cwd = getcwd(cwd_buf, sizeof cwd_buf);
+        if (!cwd) cwd = "";
+    }
+    size_t cwd_len = strnlen(cwd, 4095);
+    size_t body_len = 7u + cwd_len + payload_len;
+    if (body_len > DAEMON_MAX_PAYLOAD) return -1;
+
+    static unsigned char tx[4u + DAEMON_MAX_PAYLOAD];
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!daemon_ensure(manager)) return -1;
+        daemon_drain();
+        if (daemon_fd < 0) continue;
+        if (++daemon_next_req_id == 0) ++daemon_next_req_id;
+        uint32_t req_id = daemon_next_req_id;
+        write_le32(tx, (uint32_t)body_len);
+        write_le32(tx + 4, req_id);
+        tx[8] = (unsigned char)index;
+        tx[9] = (unsigned char)(cwd_len & 255u);
+        tx[10] = (unsigned char)((cwd_len >> 8) & 255u);
+        memcpy(tx + 11, cwd, cwd_len);
+        memcpy(tx + 11 + cwd_len, payload, payload_len);
+        if (daemon_send_all(tx, 4u + body_len)) {
+            struct path_channel *ch = &path_channels[index];
+            ch->req_id = req_id;
+            ch->pending = true;
+            ch->ready = false;
+            ch->cancelled = false;
+            ch->status = 0;
+            ch->used = 0;
+            update_input_hook();
+            return 0;
+        }
+        daemon_close_fd();
+    }
+    return -1;
+}
+
 void binit_path_worker_close(enum binit_path_channel index)
 {
     struct path_channel *channel = &path_channels[index];
-    if (channel->connection >= 0) close(channel->connection);
-    channel->connection = -1;
-    channel->used = 0;
+    channel->pending = false;
+    channel->ready = false;
     channel->cancelled = false;
+    channel->used = 0;
     update_input_hook();
 }
 
 int binit_path_worker_start(enum binit_path_channel index, const char *manager, const char *request, size_t size)
 {
+    if (!request || size < 2u || !rl_getc_function) return -1;
+    /* Callers pass [2-byte legacy length][payload]; unwrap the payload for the daemon frame. */
+    return daemon_dispatch(index, manager, request + 2u, size - 2u);
+}
+
+void binit_path_worker_wait_brief(enum binit_path_channel index, int ms)
+{
     struct path_channel *channel = &path_channels[index];
-    if (!manager || manager[0] != '/' || channel->connection >= 0 || !rl_getc_function)
-        return -1;
-    char *argv[] = {(char *)manager, "__highlight-worker", NULL};
-    char *empty_environment[] = {NULL};
-    channel->connection = launch(argv, empty_environment);
-    if (channel->connection < 0) return -1;
-    if (send(channel->connection, request, size, MSG_NOSIGNAL) != (ssize_t)size) {
-        binit_path_worker_close(index);
-        return -1;
+    daemon_check_fork();
+    if (!channel->pending || channel->cancelled || channel->ready || daemon_fd < 0 || ms <= 0 || rl_pending_input)
+        return;
+    struct pollfd events[2] = {
+        {.fd = rl_instream ? fileno(rl_instream) : -1, .events = POLLIN},
+        {.fd = daemon_fd, .events = POLLIN},
+    };
+    if (poll(events, 2, ms) > 0 && !events[0].revents && events[1].revents) {
+        daemon_drain();
     }
-    update_input_hook();
-    return 0;
 }
 
 int binit_path_worker_fd(enum binit_path_channel index)
 {
-    return path_channels[index].connection;
+    (void)index;
+    daemon_check_fork();
+    return daemon_fd;
 }
 
-/* Returns 0 while the supervisor is still running, -1 for an unusable result, or 1 with the reply's
-   length in *length. */
 int binit_path_worker_take(enum binit_path_channel index, char *result, size_t size, size_t *length)
 {
     struct path_channel *channel = &path_channels[index];
-    if (channel->connection < 0 || size >= channel->capacity) return -1;
-    for (;;) {
-        ssize_t count = read(channel->connection, channel->data + channel->used, channel->capacity - channel->used);
-        if (count > 0) {
-            channel->used += (size_t)count;
-            if (channel->used > size) break;
-        } else if (count == 0) {
-            bool valid = !channel->cancelled;
-            if (valid) {
-                memcpy(result, channel->data, channel->used);
-                *length = channel->used;
-            }
+    if (!channel->pending || !result || !length) return -1;
+    daemon_drain();
+    if (channel->cancelled) {
+        binit_path_worker_close(index);
+        return -1;
+    }
+    if (!channel->ready) {
+        if (daemon_fd < 0) {
             binit_path_worker_close(index);
-            return valid ? 1 : -1;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            return 0;
-        } else {
-            break;
+            return -1;
         }
+        return 0;
+    }
+    bool valid = channel->status == 0 && channel->used <= size;
+    if (valid) {
+        if (channel->used) memcpy(result, channel->data, channel->used);
+        *length = channel->used;
     }
     binit_path_worker_close(index);
-    return -1;
+    return valid ? 1 : -1;
 }
 
 #define STOP_WAIT_MS 50
@@ -269,58 +554,89 @@ static long milliseconds_left(const struct timespec *deadline)
     return (deadline->tv_sec - now.tv_sec) * 1000L + (deadline->tv_nsec - now.tv_nsec) / 1000000L;
 }
 
-/* A prompt hook runs before Readline prepares the terminal, so it is still in canonical mode: a key
-   stays unreadable until a newline, and the line discipline consumes editing keys such as Ctrl-R. While
-   waiting, the terminal is held without canonical input or echo, so the first key ends the wait and
-   reaches Readline unchanged. Signal and flow-control keys keep their terminal meaning, as they do
-   while a command runs. */
+int binit_daemon_rpc(const char *manager, const char *payload, size_t payload_size,
+                     char *reply, size_t reply_cap, size_t *reply_len, int timeout_ms)
+{
+    if (!reply || !reply_cap || !reply_len) return -1;
+    *reply_len = 0;
+    if (daemon_dispatch(BINIT_PATH_RPC, manager, payload, payload_size) < 0) return -1;
+    struct timespec deadline = deadline_after(timeout_ms > 0 ? timeout_ms : 100);
+    for (;;) {
+        int status = binit_path_worker_take(BINIT_PATH_RPC, reply, reply_cap - 1u, reply_len);
+        if (status != 0) {
+            if (status > 0) reply[*reply_len] = '\0';
+            return status > 0 ? 0 : -1;
+        }
+        long left = milliseconds_left(&deadline);
+        int fd = binit_path_worker_fd(BINIT_PATH_RPC);
+        if (left <= 0 || fd < 0) {
+            binit_path_worker_close(BINIT_PATH_RPC);
+            return -1;
+        }
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        if (poll(&p, 1, (int)(left < 20 ? left : 20)) < 0 && errno != EINTR) {
+            binit_path_worker_close(BINIT_PATH_RPC);
+            return -1;
+        }
+    }
+}
+
 static bool hold_input(int input, struct termios *saved)
 {
     if (input < 0 || !isatty(input) || tcgetpgrp(input) != getpgrp() || tcgetattr(input, saved) != 0 ||
         !(saved->c_lflag & ICANON)) return false;
     struct termios held = *saved;
     held.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-    // Readline reads keys with these translations off; a held Return must reach it as Ctrl-M.
     held.c_iflag &= ~(tcflag_t)(ICRNL | INLCR);
     held.c_cc[VMIN] = 1;
     held.c_cc[VTIME] = 0;
     return tcsetattr(input, TCSANOW, &held) == 0;
 }
 
-/* Polls the request until it ends or the deadline passes. Terminal input ends the wait when
-   stop_on_input is set, and a signal always ends it. */
-static void await_connection(const struct timespec *deadline, bool stop_on_input)
+static void await_slot(struct prompt_slot *slot, const struct timespec *deadline, bool stop_on_input)
 {
-    collect();
-    if (connection < 0) return;
+    collect_slot(slot);
+    if (slot->connection < 0) return;
     int input = fileno(rl_instream ? rl_instream : stdin);
     struct termios saved;
     bool held = hold_input(input, &saved);
-    while (connection >= 0 && !interrupt_state && !terminating_signal) {
+    while (slot->connection >= 0 && !interrupt_state && !terminating_signal) {
         long left = milliseconds_left(deadline);
         if (left <= 0) break;
-        struct pollfd watched[2] = {{connection, POLLIN, 0}, {input, POLLIN, 0}};
+        struct pollfd watched[2] = {{slot->connection, POLLIN, 0}, {input, POLLIN, 0}};
         if (poll(watched, stop_on_input ? 2 : 1, (int)left) < 0 && errno != EINTR) break;
         if (stop_on_input && watched[1].revents) break;
-        if (watched[0].revents) collect();
-        if (stop_on_input && cancelled) break;
+        if (watched[0].revents) collect_slot(slot);
+        if (stop_on_input && slot->cancelled) break;
     }
-    // The saved settings come back without flushing, so keys typed meanwhile stay queued for Readline.
     if (held) (void)tcsetattr(input, TCSANOW, &saved);
 }
 
-static int start(WORD_LIST *arguments)
+static bool parse_slot_arg(WORD_LIST **args, const char **slot_name)
 {
+    if (*args && strcmp((*args)->word->word, "--slot") == 0) {
+        if (!(*args)->next) return false;
+        *slot_name = (*args)->next->word->word;
+        if (!valid_slot_name(*slot_name)) return false;
+        *args = (*args)->next->next;
+    }
+    return true;
+}
+
+static int start(WORD_LIST *arguments, const char *slot_name)
+{
+    if (!parse_slot_arg(&arguments, &slot_name)) return EX_USAGE;
+    struct prompt_slot *slot = find_slot(slot_name, true);
+    if (!slot) return EXECUTION_FAILURE;
     if (!interactive_shell || !rl_getc_function || !arguments || !arguments->next ||
         arguments->word->word[0] != '/' || arguments->next->word->word[0] != '/') return EXECUTION_FAILURE;
-    collect();
-    // A request cancelled moments ago, as by a quickly typed command, is still stopping its group.
-    if (connection >= 0 && cancelled) {
+    collect_slot(slot);
+    if (slot->connection >= 0 && slot->cancelled) {
         struct timespec deadline = deadline_after(STOP_WAIT_MS);
-        await_connection(&deadline, false);
+        await_slot(slot, &deadline, false);
     }
-    if (connection >= 0 || ready) return EXECUTION_FAILURE;
-    binit_prompt_worker_close();
+    if (slot->connection >= 0 || slot->ready) return EXECUTION_FAILURE;
+    close_slot(slot);
     char *argv[ARGUMENT_LIMIT + 1u] = {arguments->word->word, "__prompt-worker"};
     size_t count = 2, size = 0;
     if (!append_size(&size, argv[0])) return EXECUTION_FAILURE;
@@ -346,63 +662,75 @@ static int start(WORD_LIST *arguments)
         }
         environment[index++] = *entry;
     }
-    directory = strdup(value("PWD"));
-    generation = strdup(value("__binit_generation_dir"));
-    if (directory && generation && stat(".", &cwd) == 0) connection = launch(argv, environment);
+    slot->directory = strdup(value("PWD"));
+    slot->generation = strdup(value("__binit_generation_dir"));
+    if (slot->directory && slot->generation && stat(".", &slot->cwd) == 0)
+        slot->connection = launch(argv, environment);
     free((void *)environment);
-    if (connection < 0) {
-        binit_prompt_worker_close();
+    if (slot->connection < 0) {
+        close_slot(slot);
         return EXECUTION_FAILURE;
     }
     update_input_hook();
     return EXECUTION_SUCCESS;
 }
 
-/* Waits up to the given milliseconds for the running worker to finish. Pending input or a signal ends
- * the wait early. The worker keeps running on timeout so a later prompt can still take its result. */
-static int await(const char *text)
+static int await(WORD_LIST *arguments, const char *slot_name)
 {
+    if (!parse_slot_arg(&arguments, &slot_name) || !arguments || arguments->next) return EX_USAGE;
+    struct prompt_slot *slot = find_slot(slot_name, false);
+    const char *text = arguments->word->word;
     char *end = NULL;
     errno = 0;
     long milliseconds = strtol(text, &end, 10);
     if (!*text || *end || errno || strspn(text, "0123456789") != strlen(text) || milliseconds > 1000) return EX_USAGE;
+    if (!slot) return EXECUTION_FAILURE;
     struct timespec deadline = deadline_after(milliseconds);
-    if (!cancelled) await_connection(&deadline, true);
-    return ready ? EXECUTION_SUCCESS : EXECUTION_FAILURE;
+    if (!slot->cancelled) await_slot(slot, &deadline, true);
+    return slot->ready ? EXECUTION_SUCCESS : EXECUTION_FAILURE;
 }
 
-/* Worker output only ever lands in a plugin's own variable, never one the shell interprets such as PS1
-   or PATH. A refused take still ends the request, so the slot is free for the next start. */
-static int take(const char *name)
+static int take(WORD_LIST *arguments, const char *slot_name)
 {
+    if (!parse_slot_arg(&arguments, &slot_name) || !arguments || arguments->next) return EX_USAGE;
+    struct prompt_slot *slot = find_slot(slot_name, false);
+    const char *name = arguments->word->word;
     bool named = strncmp(name, "__binit_", 8) == 0 && legal_identifier(name);
     SHELL_VAR *target = named ? find_variable_noref(name) : NULL;
-    binit_prompt_worker_input();
-    collect();
+    if (!slot) return named ? EXECUTION_FAILURE : EX_USAGE;
+    if (slot->connection >= 0 && !slot->cancelled) {
+        collect_slot(slot);
+        if (slot->connection >= 0) {
+            (void)shutdown(slot->connection, SHUT_WR);
+            slot->cancelled = true;
+        }
+    }
+    collect_slot(slot);
     if (!target || readonly_p(target) || noassign_p(target) || nameref_p(target) ||
         integer_p(target) || array_p(target) || assoc_p(target) || specialvar_p(target)) {
-        if (connection < 0) binit_prompt_worker_close();
+        if (slot->connection < 0) close_slot(slot);
         return named ? EXECUTION_FAILURE : EX_USAGE;
     }
-    if (connection >= 0) return EXECUTION_FAILURE;
+    if (slot->connection >= 0) return EXECUTION_FAILURE;
     int status = EXECUTION_FAILURE;
     struct stat current;
-    if (ready && strcmp(value("PWD"), directory) == 0 &&
-        strcmp(value("__binit_generation_dir"), generation) == 0 &&
-        stat(".", &current) == 0 && current.st_dev == cwd.st_dev && current.st_ino == cwd.st_ino &&
-        bind_variable(name, data, 0)) status = EXECUTION_SUCCESS;
-    binit_prompt_worker_close();
+    if (slot->ready && strcmp(value("PWD"), slot->directory) == 0 &&
+        strcmp(value("__binit_generation_dir"), slot->generation) == 0 &&
+        stat(".", &current) == 0 && current.st_dev == slot->cwd.st_dev && current.st_ino == slot->cwd.st_ino &&
+        bind_variable(name, slot->data, 0)) status = EXECUTION_SUCCESS;
+    close_slot(slot);
     return status;
 }
 
 int binit_prompt_worker(WORD_LIST *arguments)
 {
-    if (!arguments) return EX_USAGE;
+    const char *slot_name = "default";
+    if (!parse_slot_arg(&arguments, &slot_name) || !arguments) return EX_USAGE;
     const char *action = arguments->word->word;
     WORD_LIST *options = arguments->next;
     if (strcmp(action, "available") == 0 && !options) return EXECUTION_SUCCESS;
-    if (strcmp(action, "start") == 0) return start(options);
-    if (strcmp(action, "take") == 0 && options && !options->next) return take(options->word->word);
-    if (strcmp(action, "wait") == 0 && options && !options->next) return await(options->word->word);
+    if (strcmp(action, "start") == 0) return start(options, slot_name);
+    if (strcmp(action, "take") == 0) return take(options, slot_name);
+    if (strcmp(action, "wait") == 0) return await(options, slot_name);
     return EX_USAGE;
 }

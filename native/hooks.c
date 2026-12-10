@@ -166,6 +166,7 @@ static void history_deprep(void)
         return;
     }
     history_deprep_running = true;
+    binit_prompt_worker_input();
     binit_ed_release_job_notices();
     binit_ed_highlight_line_end();
     binit_ed_shared_history_mark_due();

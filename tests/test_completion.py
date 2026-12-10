@@ -743,7 +743,7 @@ class CompletionTests(unittest.TestCase):
         with Session(extra=extra, values=0) as session:
             session.open("myproc ")
             self.assertIn("-TERM", session.text)
-            self.assertRegex(session.text, r"\d+ +bash ")
+            self.assertRegex(session.text, r"\d+ +\S*bash ")
 
     def test_help_fallback_is_opt_in_and_parses_options(self):
         extra = 'PATH="$PWD/fakebin:$PATH"\n'

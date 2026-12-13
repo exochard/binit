@@ -1821,10 +1821,10 @@ fn schedule(live: &Live) -> Option<String> {
 
 /// A required command as the shell resolves it, or as `PATH` resolves it outside a shell.
 pub(super) fn resolve(name: &str, live: Option<&Live>) -> String {
-    if let Some(live) = live {
-        if let Some((_, found)) = live.resolved.iter().find(|(word, _)| word == name) {
-            return crate::releases::plain_text(found);
-        }
+    if let Some((_, found)) =
+        live.and_then(|live| live.resolved.iter().find(|(word, _)| word == name))
+    {
+        return crate::releases::plain_text(found);
     }
     std::env::var_os("PATH")
         .map(|path| {
@@ -1839,7 +1839,7 @@ pub(super) fn resolve(name: &str, live: Option<&Live>) -> String {
 }
 
 /// A dependency's state in the shell, or whether the snapshot has it enabled.
-fn dependency_state<'a>(name: &str, live: Option<&'a Live>, lock: &Lock) -> &'static str {
+fn dependency_state(name: &str, live: Option<&Live>, lock: &Lock) -> &'static str {
     match live {
         Some(live) => live
             .plugin(name)

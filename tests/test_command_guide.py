@@ -58,8 +58,6 @@ class CommandGuideTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(result.stdout.isascii(), result.stdout)
             self.assertRegex(result.stdout, r'(?m)^  editor +-$')
-        result = self.command(NO_COLOR='1', LC_ALL='C.UTF-8')
-        self.assertRegex(result.stdout, r'(?m)^  editor +\u2014$')
 
     def test_overview_reads_static_facts_from_the_state(self):
         plugin = self.root / 'one'

@@ -312,9 +312,10 @@ pub(super) fn overview(
     style: &Style,
 ) -> Vec<String> {
     use command_catalog::Section;
-    use terminal_ui::{Glyph, Paint};
+    use terminal_ui::Paint;
 
-    let dash = style.glyph(Glyph::Dash);
+    // A value that is not there reads `-`, as in the other tables.
+    let dash = terminal_ui::DASH;
     let mut lines = vec![format!(
         "{} {}",
         style.paint("binit", Paint::Bold),

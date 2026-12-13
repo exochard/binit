@@ -1533,7 +1533,7 @@ fn inspect_lines(
                     Paint::Accent,
                 ));
             }
-            if let Some(schedule) = schedule(live) {
+            if let Some(schedule) = schedule(live).filter(|_| plugin.state == "pending") {
                 load.push(Node::leaf("schedule", schedule, Paint::Warn));
             }
         }

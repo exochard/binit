@@ -168,7 +168,7 @@ static const char *const opt_systemctl[] = {"-H", "--host", "-M", "--machine", "
 static const char *const opt_gh[] = {"-R", "--repo", NULL};
 static const char *const opt_tmux[] = {"-f", "-L", "-S", "-T", "-c", NULL};
 static const char *const opt_jj[] = {"-R", "--repository", "--config", "--config-file", "--color", NULL};
-static const char *const opt_binit[] = {"--state", "--config", NULL};
+static const char *const opt_binit[] = {"--state", NULL};
 static const char *const opt_uv[] = {"--directory", "--project", "--python", "--cache-dir", "--config-file", NULL};
 static const char *const opt_aws[] = {"--profile", "--region", "--output", "--endpoint-url", NULL};
 static const char *const opt_helm[] = {"-n", "--namespace", "--kube-context", "--kubeconfig", NULL};
@@ -280,11 +280,11 @@ static const char *const sub_jj[] = {
     "status", "tag", "undo", "unsign", "util", "version", "workspace", NULL
 };
 static const char *const sub_binit[] = {
-    "add", "audit", "bench", "check", "clean", "completion", "config", "diagnose", "disable",
-    "dispatch", "doctor", "edit", "editor", "emit", "enable", "engine", "help", "history", "init",
-    "install", "jump", "list", "load", "lock", "manifest", "migrate", "outdated", "pin", "plugins",
-    "prepare", "profile", "reload", "remove", "restore", "rollback", "search", "shell", "show",
-    "status", "sync", "trust", "unload", "unpin", "update", "verify", "version", NULL
+    "add", "apply", "candidate", "completion", "completions", "config", "declare", "diagnose",
+    "diff", "disable", "dispatch", "doctor", "editor", "emit", "enable", "extension", "help",
+    "init", "inspect", "install", "jump", "load", "logs", "off", "on", "plugin", "plugins",
+    "prepare", "profile", "project", "releases", "remove", "report", "rollback", "run", "shell",
+    "status", "sync", "trust", "uninstall", "unload", "update", "why", NULL
 };
 static const char *const sub_rustup[] = {
     "check", "completions", "component", "default", "doc", "man", "override", "run", "self",

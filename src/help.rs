@@ -1,59 +1,7 @@
-use super::{Result, terminal_ui};
+use super::{Result, command_catalog, terminal_ui};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read};
 use std::os::unix::ffi::OsStrExt;
-
-const MANAGER_COMMANDS: &[&[&str]] = &[
-    &[
-        "add", "enable", "disable", "remove", "update", "plugins", "inspect", "shell", "apply",
-    ],
-    &[
-        "diagnose",
-        "candidate",
-        "prepare",
-        "init",
-        "status",
-        "rollback",
-        "trust",
-        "project",
-        "releases",
-    ],
-    &[
-        "run",
-        "extension",
-        "declare",
-        "sync",
-        "config",
-        "jump",
-        "install",
-        "uninstall",
-    ],
-];
-const SHELL_COMMANDS: &[&[&str]] = &[
-    &[
-        "plugin",
-        "profile",
-        "logs",
-        "report",
-        "unload",
-        "completions",
-        "load",
-        "editor",
-        "completion",
-    ],
-    &["on", "off", "emit", "dispatch"],
-];
-const CANDIDATE_ACTIONS: &[&str] = &[
-    "prepare", "restore", "check", "diff", "history", "select", "status",
-];
-const COMPLETION_ACTIONS: &[&str] = &["list", "enable", "disable", "register", "unregister"];
-
-fn commands() -> impl Iterator<Item = &'static str> {
-    MANAGER_COMMANDS
-        .iter()
-        .chain(SHELL_COMMANDS)
-        .flat_map(|line| line.iter().copied())
-}
 
 // Results are one word per line. Markers ask Bash for data it already owns.
 pub(super) fn complete() -> Result<()> {
@@ -85,118 +33,27 @@ pub(super) fn complete() -> Result<()> {
             words.push(word.to_str().unwrap_or_default());
         }
     }
-    let choices: &[&str] = if take_state {
-        &["@directories"]
-    } else {
-        match words.as_slice() {
-            [] => {
-                for name in commands().chain(["help", "--help", "--version", "--state"]) {
-                    println!("{name}");
-                }
-                return Ok(());
+    if take_state {
+        println!("@directories");
+        return Ok(());
+    }
+    for choice in command_catalog::candidates(&words) {
+        if choice != "@installed" {
+            if !words.contains(&choice) {
+                println!("{choice}");
             }
-            ["help"] => {
-                for name in commands() {
-                    println!("{name}");
-                }
-                return Ok(());
-            }
-            ["candidate"] => CANDIDATE_ACTIONS,
-            ["candidate", "prepare" | "check"] | ["prepare" | "diagnose" | "add"] => &["@files"],
-            ["candidate", "status" | "history"] | ["logs"] | ["profile", "--timeline"] => {
-                &["--json"]
-            }
-            ["candidate", "diff"] => &["--files"],
-            ["profile"] => &["--timeline"],
-            ["plugins"] => &["--session"],
-            ["plugins", "--session"] => &["--json"],
-            ["candidate", "restore", _] => &["--from", "--pick"],
-            ["candidate", "select", ..] => &["--base", "--generation", "--receipt"],
-            ["completions"] => COMPLETION_ACTIONS,
-            ["completions", "enable" | "disable"] => &["--plugin", "@completions"],
-            ["completions", "list"] => &["--plugin"],
-            ["completions", "list" | "enable" | "disable", "--plugin"] => &["@live"],
-            ["completions", "unregister"] => &["@completions"],
-            ["completion"] => &["on", "off", "status"],
-            ["editor"] => &["status", "report", "enable", "disable", "reload"],
-            ["editor", "enable" | "disable"] => &[
-                "menu",
-                "highlighting",
-                "suggestions",
-                "history",
-                "abbreviations",
-                "keys",
-            ],
-            ["config"] => &["path", "check", "emit"],
-            ["jump"] => &["add", "query", "list", "remove", "prune"],
-            ["jump", "add" | "remove"] => &["@directories"],
-            ["on" | "off"] => &["before-load", "after-load"],
-            ["on" | "off", "before-load" | "after-load"] | ["report" | "load" | "unload"] => {
-                &["@live"]
-            }
-            ["sync"] | ["sync", "--stage"] | ["sync", "--jobs", _] => &["--jobs", "--stage"],
-            ["update" | "sync", .., "--jobs"] => &["1", "2", "3", "4", "5", "6", "7", "8"],
-            ["run"] => &["--engine", "--", "@files"],
-            ["run", "--engine"] | ["run", "--"] => &["@files"],
-            ["install" | "uninstall", .., "--prefix"] => &["@directories"],
-            ["install", .., "--rc-file" | "--binary"] => &["@files"],
-            ["install", ..] => &["--prefix", "--rc-file", "--binary"],
-            ["uninstall", ..] => &["--prefix"],
-            ["add", _] => &["--disabled"],
-            ["trust" | "project"] => &["@directories"],
-            ["trust", _] => &["--sha256"],
-            ["diagnose", _, ..] => &["--json", "--no-trace"],
-            ["releases", _, ..] => &["--ver", "--asset", "--platform"],
-            ["plugin"] => &["@directories"],
-            ["plugin", _, .., "load", "="] => &[
-                "startup",
-                "prompt",
-                "wait",
-                "command",
-                "completion",
-                "timed",
-                "event",
-                "watch",
-            ],
-            ["plugin", _, ..] => &[
-                "id=",
-                "files=",
-                "bin=",
-                "load=",
-                "commands=",
-                "completions=",
-                "requires=",
-                "depends=",
-                "delay_ms=",
-                "event=",
-                "when=",
-                "watch=",
-            ],
-            ["candidate", "restore"]
-            | ["inspect" | "enable" | "disable" | "remove"]
-            | ["update", ..] => {
-                if words[0] == "update" {
-                    println!("--check\n--stage\n--jobs");
-                }
-                let state = state.map_or_else(default_state, Ok)?;
-                if !state.join("current").exists() {
-                    return Ok(());
-                }
-                let generation = pointer(&state, "current")?;
-                let lock = verify_generation_checks(&state, &generation)?;
-                for entry in manager::catalog(&lock) {
-                    if words[0] != "update" || !words[1..].contains(&entry.plugin.id.as_str()) {
-                        println!("{}", entry.plugin.id);
-                    }
-                }
-                return Ok(());
-            }
-            _ => &[],
+            continue;
         }
-    };
-    for option in choices {
-        if !words.contains(option) {
-            println!("{option}");
+        let state = state.clone().map_or_else(default_state, Ok)?;
+        if !state.join("current").exists() {
+            return Ok(());
+        }
+        let generation = pointer(&state, "current")?;
+        let lock = verify_generation_checks(&state, &generation)?;
+        for entry in manager::catalog(&lock) {
+            if !words[1..].contains(&entry.plugin.id.as_str()) {
+                println!("{}", entry.plugin.id);
+            }
         }
     }
     Ok(())
@@ -280,13 +137,18 @@ pub(super) fn handle(args: &[OsString]) -> Result<bool> {
     }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
         print_guide();
-        for (title, lines) in [
-            ("manager commands", MANAGER_COMMANDS),
-            ("current-shell commands", SHELL_COMMANDS),
+        for (title, scope) in [
+            ("manager commands", command_catalog::Scope::Manager),
+            ("current-shell commands", command_catalog::Scope::Shell),
         ] {
             println!("\n{title}");
-            for line in lines {
-                println!("  {}", line.join(" "));
+            let names = command_catalog::COMMANDS
+                .iter()
+                .filter(|command| command.scope == scope)
+                .map(command_catalog::Command::name)
+                .collect::<Vec<_>>();
+            for line in terminal_ui::wrap(&names.join(" "), 76) {
+                println!("  {line}");
             }
         }
         println!(

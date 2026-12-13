@@ -1057,7 +1057,7 @@ binit() {
         command "$__binit_manager" sync "${@:2}" --stdin --state "$BINIT_STATE_DIR" < <(__binit_declared_stream)
     elif [[ ${1-} == plugins && ${2-} == --session ]]; then
         __binit_plugin_session "${@:3}"
-    elif [[ $# == 1 && $1 == plugins ]] || [[ $# == 2 && $1 == inspect ]]; then
+    elif [[ $# == 1 && $1 == plugins ]] || [[ $# == 2 && ( $1 == inspect || $1 == why ) ]]; then
         command "$__binit_manager" "$@" --stdin --state "$BINIT_STATE_DIR" < <(__binit_live_stream "${2-}")
     else
         if command "$__binit_manager" "$@" --state "$BINIT_STATE_DIR"; then

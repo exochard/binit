@@ -225,6 +225,7 @@ fn run() -> Result<()> {
         cli::Command::Plugins { live } => manager::list(&state, live)?,
         cli::Command::PluginsSession { json } => manager::plugin_session(&state, json)?,
         cli::Command::Inspect { id, live } => manager::inspect(&state, &id, live)?,
+        cli::Command::Why { id, live } => manager::why(&state, &id, live)?,
         cli::Command::Shell => manager::shell(&state)?,
         cli::Command::Apply => manager::apply(&state)?,
         cli::Command::Prepare(config_path) => {

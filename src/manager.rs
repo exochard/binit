@@ -1297,7 +1297,7 @@ fn live_plugins(live: &Live, selected: Option<&str>, style: &terminal_ui::Style)
         }
         table.row(Some(terminal_ui::state_mark(label, style.utf8)), cells);
     }
-    let mut lines = vec![terminal_ui::heading("plugins", &meta, style.color)];
+    let mut lines = terminal_ui::title_lines("plugins", &meta, style);
     lines.extend(table.render(style));
     lines
 }
@@ -1341,7 +1341,7 @@ fn static_plugins(
             ],
         );
     }
-    let mut lines = vec![terminal_ui::heading("plugins", &meta, style.color)];
+    let mut lines = terminal_ui::title_lines("plugins", &meta, style);
     lines.extend(table.render(style));
     lines
 }
@@ -1624,6 +1624,148 @@ fn inspect_lines(
     }
     push_tree(&mut lines, "owns", &owns, style);
     Ok(lines)
+}
+
+/// `binit why ID`: short facts on why a plugin is in its state, and the command that acts on it.
+pub(super) fn why(state: &Path, id: &str, live: bool) -> Result<()> {
+    let live = if live { Some(Live::read()?) } else { None };
+    let generation = pointer(state, "current")?;
+    let lock = verify_generation(state, &generation)?;
+    let catalog = catalog(&lock);
+    let entry = catalog
+        .iter()
+        .find(|entry| entry.plugin.id == id)
+        .ok_or_else(|| format!("plugin not installed: {id}"))?;
+    for line in why_lines(entry, &lock, live.as_ref(), &terminal_ui::Style::stdout()) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn why_lines(
+    entry: &Installed,
+    lock: &Lock,
+    live: Option<&Live>,
+    style: &terminal_ui::Style,
+) -> Vec<String> {
+    use terminal_ui::Paint;
+
+    let id = entry.plugin.id.as_str();
+    let plugin = live.and_then(|live| live.plugin(id));
+    let state = match (live, plugin) {
+        (Some(_), Some(plugin)) => state_label(&plugin.state),
+        _ if !entry.enabled => "disabled",
+        (Some(_), None) => "absent",
+        (None, _) => "enabled",
+    };
+    let mut rows: Vec<(&str, String)> = Vec::new();
+    if live.is_none() {
+        rows.push(("shell", style.paint("outside shell", Paint::Dim)));
+    }
+    rows.push(("state", terminal_ui::badge(state, style.color)));
+    if let Some(reason) = plugin.and_then(shown_reason) {
+        rows.push(("reason", reason));
+    }
+    let mode = terminal_ui::load_label(&entry.plugin.load);
+    rows.push((
+        "trigger",
+        match trigger(&entry.plugin) {
+            Some(detail) => format!("{mode}, {detail}"),
+            None => mode.to_owned(),
+        },
+    ));
+    if !entry.plugin.when.is_empty() {
+        let defined = match live {
+            Some(live) if plugin.is_some() => {
+                if live.detail("when_defined").is_empty() {
+                    "  not defined"
+                } else {
+                    "  defined"
+                }
+            }
+            _ => "",
+        };
+        rows.push((
+            "when",
+            format!(
+                "{}{defined}",
+                crate::releases::plain_text(&entry.plugin.when)
+            ),
+        ));
+    }
+    let aligned =
+        |rows: &mut Vec<(&str, String)>, label: &'static str, items: Vec<(String, String)>| {
+            let width = items
+                .iter()
+                .map(|(name, _)| name.chars().count())
+                .max()
+                .unwrap_or(0);
+            for (number, (name, value)) in items.into_iter().enumerate() {
+                let padding = " ".repeat(width - name.chars().count());
+                rows.push((
+                    if number == 0 { label } else { "" },
+                    format!("{name}{padding}  {value}"),
+                ));
+            }
+        };
+    let requires = entry
+        .plugin
+        .requires
+        .iter()
+        .map(|name| {
+            let found = resolve(name, live);
+            let value = if found.is_empty() {
+                terminal_ui::badge("missing", style.color)
+            } else {
+                found
+            };
+            (crate::releases::plain_text(name), value)
+        })
+        .collect();
+    aligned(&mut rows, "requires", requires);
+    let depends = entry
+        .plugin
+        .depends
+        .iter()
+        .map(|name| {
+            let state = dependency_state(name, live, lock);
+            (name.clone(), terminal_ui::badge(state, style.color))
+        })
+        .collect();
+    aligned(&mut rows, "depends", depends);
+    if let Some(next) = next_step(entry, plugin, live.is_some()) {
+        rows.push(("next", style.paint(&next, Paint::Bold)));
+    }
+    let mut lines = vec![style.paint(id, Paint::Bold)];
+    lines.extend(terminal_ui::kv_block_at(&rows, 8, style));
+    lines
+}
+
+/// The one command that moves a plugin on from its state.
+fn next_step(entry: &Installed, plugin: Option<&LivePlugin>, live: bool) -> Option<String> {
+    let id = &entry.plugin.id;
+    if !entry.enabled {
+        return Some(format!("binit enable {id}"));
+    }
+    if !live {
+        return Some(format!("binit inspect {id}"));
+    }
+    let Some(plugin) = plugin else {
+        // Plugins selected after this shell started load in a new one.
+        return Some("exec bash".to_owned());
+    };
+    match plugin.state.as_str() {
+        "loaded" => Some(format!("binit report {id}")),
+        "pending" | "unloaded" => Some(format!("binit load {id}")),
+        "undeclared" => Some("binit sync".to_owned()),
+        "unavailable" => match plugin.reason.strip_prefix("dependency unavailable: ") {
+            Some(dependency) if valid_name(dependency) => Some(format!("binit why {dependency}")),
+            // A missing command is found by a shell started after it is installed.
+            _ => Some("exec bash".to_owned()),
+        },
+        "failed" | "blocked" => Some(format!("binit report {id}")),
+        _ => None,
+    }
 }
 
 fn push_tree(
@@ -2384,6 +2526,70 @@ mod live_tests {
         assert_eq!(live.plugin("nvm").unwrap().reason, "missing command: node");
         assert_eq!(live.all("function"), ["__git_ps1"]);
         assert_eq!(live.resolved, [("node".to_owned(), String::new())]);
+    }
+
+    #[test]
+    fn next_step_names_one_command_per_state() {
+        let plugin: Plugin =
+            toml::from_str("schema = 1\nid = 'tool'\nentry = 'plugin.bash'\nload = 'startup'\n")
+                .unwrap();
+        let mut entry = Installed {
+            plugin,
+            enabled: true,
+            source: None,
+            declaration: Vec::new(),
+            origin: None,
+            asset: None,
+        };
+        let live = |state: &str, reason: &str| LivePlugin {
+            id: "tool".into(),
+            state: state.into(),
+            reason: reason.into(),
+            ..LivePlugin::default()
+        };
+        let step = |entry: &Installed, plugin: Option<LivePlugin>, shell: bool| {
+            next_step(entry, plugin.as_ref(), shell).unwrap_or_default()
+        };
+        assert_eq!(
+            step(&entry, Some(live("loaded", "")), true),
+            "binit report tool"
+        );
+        assert_eq!(
+            step(&entry, Some(live("pending", "")), true),
+            "binit load tool"
+        );
+        assert_eq!(
+            step(&entry, Some(live("unloaded", "")), true),
+            "binit load tool"
+        );
+        assert_eq!(
+            step(&entry, Some(live("undeclared", "")), true),
+            "binit sync"
+        );
+        assert_eq!(
+            step(
+                &entry,
+                Some(live("unavailable", "dependency unavailable: base")),
+                true
+            ),
+            "binit why base"
+        );
+        assert_eq!(
+            step(
+                &entry,
+                Some(live("unavailable", "missing command: node")),
+                true
+            ),
+            "exec bash"
+        );
+        assert_eq!(
+            step(&entry, Some(live("failed", "")), true),
+            "binit report tool"
+        );
+        assert_eq!(step(&entry, None, true), "exec bash");
+        assert_eq!(step(&entry, None, false), "binit inspect tool");
+        entry.enabled = false;
+        assert_eq!(step(&entry, None, true), "binit enable tool");
     }
 
     #[test]

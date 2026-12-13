@@ -334,6 +334,19 @@ pub(super) fn state_mark(state: &str, utf8: bool) -> Cell {
     }
 }
 
+/// A bold title with dim facts after it, as `heading` draws it; when the line would not fit,
+/// the facts move below the title, wrapped.
+pub(super) fn title_lines(title: &str, meta: &str, style: &Style) -> Vec<String> {
+    if columns(title) + 2 + columns(meta) <= style.width || meta.is_empty() {
+        return vec![heading(title, meta, style.color)];
+    }
+    let mut lines = vec![bold(title, style.color)];
+    for part in wrap(meta, style.width.saturating_sub(2)) {
+        lines.push(dim(&format!("  {part}"), style.color));
+    }
+    lines
+}
+
 /// A section title, as in `plugins` or `options`.
 pub(super) fn section(title: &str, enabled: bool) -> String {
     paint(title, Paint::Heading, enabled)

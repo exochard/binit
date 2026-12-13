@@ -42,6 +42,10 @@ pub(crate) enum Command {
         id: String,
         live: bool,
     },
+    Why {
+        id: String,
+        live: bool,
+    },
 
     Shell,
     Apply,
@@ -129,12 +133,12 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
             [first, ..] if first == "sync" => true,
             [first] if first == "plugins" => true,
             [first, second, ..] if first == "plugins" && second == "--session" => true,
-            [first, _] if first == "inspect" => true,
+            [first, _] if first == "inspect" || first == "why" => true,
             _ => false,
         };
         if !allowed {
             return Err(
-                "--stdin is supported only for sync, plugins, inspect and bare binit".into(),
+                "--stdin is supported only for sync, plugins, inspect, why and bare binit".into(),
             );
         }
         from_shell = true;
@@ -180,6 +184,10 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
             }
         }
         ("inspect", 2) => Command::Inspect {
+            id: args[1].clone(),
+            live: from_shell,
+        },
+        ("why", 2) => Command::Why {
             id: args[1].clone(),
             live: from_shell,
         },

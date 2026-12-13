@@ -48,6 +48,12 @@ marks the load failed. Previously sourced shell effects may remain on failure.
 
 ## Reports and unload
 
+`binit plugins` in an initialized shell lists each plugin's state, load
+mode, load time and recorded reason. `binit why ID` gives the reason for
+one plugin's state: its trigger, each required command resolved to a path or
+`missing`, each dependency's state, the `when` condition and one command
+that acts on it, such as `binit load ID`.
+
 Use `binit plugins --session` to compare live plugin state and load rules
 with the catalog selected for the next shell. Add `--json` to get both
 generation IDs and each plugin's current and next state as JSON.

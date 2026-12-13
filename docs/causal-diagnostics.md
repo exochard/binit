@@ -18,6 +18,11 @@ inclusive time and the owning plugin beside each. A declared-command conflict
 is reported with the blocked plugin and the known existing owner. `--json`
 prints the full receipt.
 
+`binit doctor PLAN` runs the same checks and lists one row per check, after
+rows for the state directory, the current and previous snapshots and each
+enabled plugin's required commands and dependencies. Without a plan it
+checks only those. Each row has a pass or fail mark, and any failure exits 1.
+
 `--no-trace` runs the same checks without observation or diagnostic
 sidecars and reports check success or failure. It is the uninstrumented
 reference for measuring the observer's cost.

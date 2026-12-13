@@ -117,6 +117,19 @@ and run `binit apply`. See [installation](docs/install.md).
 [Candidate checks](docs/candidate-checks.md) run your own tests against a prepared
 generation before any new shell uses it.
 
+`binit` on its own shows the Binit version, the shell, editor, plugin and
+snapshot state, and the commands most work starts from. Inside a shell the
+state is live:
+
+```bash
+binit                    # status and primary commands
+binit plugins            # state, load mode and load time per plugin
+binit inspect ID         # source, triggers, requirements and owned names
+binit why ID             # why a plugin is loaded, waiting or failed
+binit doctor             # state, snapshot and requirement checks
+binit help COMMAND       # usage, options and examples
+```
+
 ## Performance
 
 Typing and completion are compared with ble.sh, which also draws its own completion menu inside

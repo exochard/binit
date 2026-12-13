@@ -148,7 +148,7 @@ Mirrors are bare clones in `$state/sources/<hash of URL>-<repo>`; a private ref 
 
 ## Lifecycle
 
-`binit add PATH` installs a local package directory or a source declaration file. Add `--disabled` to keep it inactive. `binit plugins` lists the settings for the next shell; `binit profile` describes the running shell, including reasons for unavailable plugins. `binit inspect ID` shows the source, command triggers and entry digest.
+`binit add PATH` installs a local package directory or a source declaration file. Add `--disabled` to keep it inactive. Outside a shell, `binit plugins` lists the settings for the next shell; inside an initialized shell it lists each plugin's live state, load mode, load time and recorded reason. `binit profile` adds hook time. `binit inspect ID` shows the source, command triggers and entry digest, how the plugin loads, its requirements and dependencies, and in a shell the functions, aliases, completions, prompt segments and hooks it owns. `binit why ID` explains the plugin's state in a few facts and names one command to act on it.
 
 `enable` and `disable` operate on the stored snapshot, even if its original source has moved. `update ID` captures changes from the recorded source; `update ID PATH` selects a new source with the same plugin ID. `remove` drops the package from the current catalog while preserving its source directory and earlier generations.
 

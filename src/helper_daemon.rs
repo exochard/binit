@@ -1038,7 +1038,11 @@ fn status_environment(payload: &[u8]) -> Vec<(OsString, OsString)> {
                 && name.iter().all(|byte| {
                     byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_'
                 });
-            (git || matches!(name, b"PATH" | b"HOME" | b"XDG_CONFIG_HOME")).then(|| {
+            // GIT_CONFIG makes `git config` read one file only, which would hide the
+            // repository's own filters from the check while `git status` still runs them.
+            let allowed = (git && name != b"GIT_CONFIG")
+                || matches!(name, b"PATH" | b"HOME" | b"XDG_CONFIG_HOME");
+            allowed.then(|| {
                 (
                     OsString::from_vec(name.to_vec()),
                     OsString::from_vec(value.to_vec()),
@@ -1223,9 +1227,21 @@ fn status_counts(output: &[u8]) -> Option<String> {
 
 /// A rebase, merge, revert, cherry-pick or bisect in progress, with rebase progress.
 fn status_action(git_dir: &Path) -> String {
+    // The repository is untrusted: a FIFO, a device or a huge file in its place must neither
+    // block the scan thread nor fill memory, so open without waiting and read a few bytes of a
+    // regular file only.
     let read = |name: &str| -> Option<String> {
-        let text = fs::read(git_dir.join(name)).ok()?;
-        let text = String::from_utf8_lossy(&text[..text.len().min(16)]).into_owned();
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(git_dir.join(name))
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut text = Vec::with_capacity(16);
+        (&mut file).take(16).read_to_end(&mut text).ok()?;
+        let text = String::from_utf8_lossy(&text).into_owned();
         Some(text.lines().next().unwrap_or("").to_owned())
     };
     let progress = |next: &str, last: &str| -> String {
@@ -1482,9 +1498,25 @@ mod tests {
     }
 
     #[test]
+    fn status_action_reads_neither_fifos_nor_devices() {
+        let root = tempfile::tempdir().unwrap();
+        let rebase = root.path().join("rebase-merge");
+        fs::create_dir(&rebase).unwrap();
+        let fifo = std::ffi::CString::new(rebase.join("msgnum").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink("/dev/zero", rebase.join("end")).unwrap();
+        assert_eq!(status_action(root.path()), " rebase");
+        fs::remove_file(rebase.join("msgnum")).unwrap();
+        fs::write(rebase.join("msgnum"), "2\n").unwrap();
+        fs::remove_file(rebase.join("end")).unwrap();
+        fs::write(rebase.join("end"), format!("5\n{}", "x".repeat(1 << 20))).unwrap();
+        assert_eq!(status_action(root.path()), " rebase 2/5");
+    }
+
+    #[test]
     fn status_environment_keeps_only_what_git_reads() {
         let env = status_environment(
-            b"PATH=/bin\0HOME=/h\0GIT_DIR=/r/.git\0GIT_lower=x\0LD_PRELOAD=/x.so\0BASH_ENV=/e\0GIT_=x\0",
+            b"PATH=/bin\0HOME=/h\0GIT_DIR=/r/.git\0GIT_lower=x\0LD_PRELOAD=/x.so\0BASH_ENV=/e\0GIT_=x\0GIT_CONFIG=/dev/null\0",
         );
         let names: Vec<_> = env.iter().map(|(name, _)| name.to_str().unwrap()).collect();
         assert_eq!(names, ["PATH", "HOME", "GIT_DIR"]);

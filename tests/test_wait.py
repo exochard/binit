@@ -347,5 +347,17 @@ class WaitTests(unittest.TestCase):
                 session.send("binit unload slow; type -t waited_fn waited_alias || echo unloaded-$?\n")
                 session.wait(lambda: "unloaded-1" in session.text)
 
+    def test_the_debug_trap_survives_a_waiting_load_unless_the_plugin_sets_its_own(self):
+        # The user's DEBUG trap is set aside while Binit loads between keys, then put back.
+        startup = "trap ': user-trap' DEBUG\n"
+        for body, expected in (("touch MARKS/done\n", "': user-trap'"),
+                               ("trap ': plugin-trap' DEBUG\ntouch MARKS/done\n", "': plugin-trap'")):
+            with self.subTest(expected=expected), Session(body, startup) as session:
+                session.wait(lambda: session.mark("done"))
+                session.settle()
+                session.send("trap -p DEBUG\n")
+                session.wait(lambda: "trap -- " in session.text)
+                self.assertIn("trap -- " + expected + " DEBUG", session.text)
+
 if __name__ == "__main__":
     unittest.main()

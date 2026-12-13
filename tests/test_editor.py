@@ -1856,6 +1856,23 @@ class PromptRefreshTests(unittest.TestCase):
             self.assertNotIn(b'[two]', output[:output.index(b'finished\r\n')])
             session.wait(lambda: self.prompt_line(session).startswith('[two] READY>'))
 
+    def test_the_debug_trap_sees_only_the_commands_the_user_ran(self):
+        # Shell integrations run their preexec step from the DEBUG trap; a redraw is not a command.
+        trap = "trap 'printf \"%s\\n\" \"$BASH_COMMAND\" >> \"$__debug_log\"' DEBUG\n"
+        with Session(extra=probe_plugin(.3) + '__debug_log=$PWD/debug.log\n' + trap, framework=True) as session:
+            session.wait(lambda: self.prompt_line(session).startswith('[none] READY>'))
+            (session.directory / 'value').write_text('two')
+            session.send(b'\n')
+            session.send('echo typed')
+            session.wait(lambda: self.prompt_line(session) == '[two] READY> echo typed')
+            session.send(b'\n')
+            session.wait(lambda: 'typed' in session.screen.display[prompt_row(session) - 1])
+            log = (session.directory / 'debug.log').read_text()
+            self.assertIn('echo typed', log)
+            self.assertNotIn('__binit_prompt_refresh', log)
+            session.send(b'trap -p DEBUG\n')
+            session.wait(lambda: "trap -- 'printf" in session.text)
+
     def test_notify_needs_a_plugin_callback_and_a_running_worker(self):
         with Session(framework=True) as session:
             session.send(b'binit_complete prompt-worker notify "bad name"; echo "usage=$?"\n')

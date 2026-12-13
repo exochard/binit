@@ -268,10 +268,38 @@ static void restore_wait_line(void *state)
     restore_input_line_state(state);
 }
 
+/* Commands Binit runs between keys are not commands the user ran, so the DEBUG trap (the
+   preexec hook of shell integrations and history tools) must not see them. The trap is
+   ignored through Bash's own trap functions, as `trap '' DEBUG` would, and set again
+   afterwards unless the dispatched code installed or removed a DEBUG trap of its own. */
+extern int signal_is_trapped(int);
+extern int signal_is_ignored(int);
+extern void ignore_signal(int);
+extern void set_signal(int, char *);
+
+static void hold_debug_trap(char **held)
+{
+    const char *command = trap_list[NSIG];
+    *held = NULL;
+    if ((uintptr_t)command <= 1u || !signal_is_trapped(NSIG) || signal_is_ignored(NSIG)) return;
+    *held = strdup(command);
+    if (*held) ignore_signal(NSIG);
+}
+
+static void release_debug_trap(void *data)
+{
+    char **held = data, *command = *held;
+    *held = NULL;
+    if (!command) return;
+    if ((uintptr_t)trap_list[NSIG] == 1u && signal_is_ignored(NSIG)) set_signal(NSIG, command);
+    free(command);
+}
+
 void binit_ed_run_wait_dispatch(const char *command, enum binit_wait_redraw redraw, bool preserve_line)
 {
     sh_parser_state_t state;
     sh_input_line_state_t line;
+    char *debug_trap = NULL;
     int status = last_command_exit_value;
     char *last = get_string_value("_");
     char *saved = last ? strdup(last) : NULL;
@@ -285,6 +313,8 @@ void binit_ed_run_wait_dispatch(const char *command, enum binit_wait_redraw redr
         add_unwind_protect(restore_wait_line, &line);
     }
     add_unwind_protect(restore_readline_signals, NULL);
+    hold_debug_trap(&debug_trap);
+    add_unwind_protect(release_debug_trap, &debug_trap);
 #ifdef SEVAL_NOTIFY
     int flags = SEVAL_NOTIFY | SEVAL_NOHIST;
 #elif defined SEVAL_NOOPTIMIZE
@@ -293,6 +323,7 @@ void binit_ed_run_wait_dispatch(const char *command, enum binit_wait_redraw redr
     int flags = SEVAL_NONINT | SEVAL_NOHIST;
 #endif
     parse_and_execute(savestring(command), "binit_wait", flags);
+    release_debug_trap(&debug_trap);
     rl_set_signals();
     if (preserve_line) restore_input_line_state(&line);
     restore_parser_state(&state);

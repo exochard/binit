@@ -569,13 +569,34 @@ prompt detection, which changes no timed step.
 
 | Plugin | Deferred | Reason |
 | --- | --- | --- |
-| Git prompt | A persistent status daemon or index cache | Status costs 14–15 ms per prompt in a small repository and the full 50 ms wait on the 20,000-file fixture. A cached daemon could answer sooner, but it is a new runtime dependency that needs its own approval. |
+| Git prompt | Working-tree file watcher | The helper daemon now scans status on its own thread and `prompt-worker notify` repaints the prompt in place, cutting prompt command lag below 1 ms on 30,000-file repositories while keeping fresh counts. A persistent filesystem watcher remains optional future work. |
 | Git completion | Cancelling installed definitions once they run | Definitions change live Bash state, so a running script cannot be stopped without losing that state. Discovery can be cancelled, and sourcing stays an explicit step. |
 | History search | A persistent index, sync and accounts | The live panel uses the newest 1,000 entries. Ctrl-R can search the shell's in-memory history without a separate index. |
 | Autosuggestions | Previews from arbitrary shell completion, and asynchronous history | Shell completion functions can have side effects and need live definitions, so previews use isolated providers only. The history strategy stays synchronous with fixed limits until large histories are qualified. |
 | Project context | Running shell profiles and creating environments | Profiles stay declarative. Creating a virtual environment or installing dependencies belongs to an explicit command. |
 | Directory jump | Persistent directory history | Persistence needs private atomic storage, locked updates and merge rules for concurrent shells. History stays in the session. |
 | Syntax highlighting | Rule scripts and lines over 4,096 bytes | Rule scripts would run code while typing. The ceiling stays until a larger line budget is measured. |
+
+## Post-0.2.0 responsiveness measurements
+
+Measured on one Linux machine (Ryzen 7 9800X3D, GNU Bash 5.3.20) comparing
+`93c8653` (before) against the post-overhaul build (`0bc4551` with `git-prompt`
+`aa2b1db`, after):
+
+| Measurement | Before (`93c8653`) | After (`0bc4551`) | Notes |
+| --- | ---: | ---: | --- |
+| Warm highlight paint, missing command (40 samples) | 2.329 ms | 0.212 ms | p95 0.247 ms; dispatched while the key is drawn |
+| Warm highlight paint, missing path (40 samples) | 2.218 ms | 0.111 ms | p95 0.130 ms |
+| 50-plugin `load=wait` first-input ack (10 rounds) | 9.365 ms | 5.859 ms | Direct loader shared with startup; wait overhead over startup drops from +4.99 ms to +1.72 ms |
+| Status-mode Git prompt lag, small repo (4 rounds) | 16.26 ms | 0.444 ms | p95 0.587 ms; fresh counts repaint in place |
+| Status-mode Git prompt lag, 30,000-file repo (4 rounds) | 27.79 ms | 0.457 ms | p95 0.624 ms; live `[fixture !5 ?2]` verified in place |
+| Warm Git Tab, seven plugins (4 rounds) | 15.15 ms | 8.37 ms | p95 8.55 ms (bare bash-completion 7.88 ms) |
+| Warm Git Tab, status-mode setup (4 rounds) | 13.66 ms | 8.88 ms | p95 9.05 ms |
+| First options menu (`ls --` / `grep --` / `ssh -`) | 23.7 / 26.4 / 53.3 ms | 7.7 / 4.8 / 8.0 ms | Menu opens immediately with `describing` indicator and enriches in place |
+
+The README publication scoreboard SVGs (`docs/images/*-{light,dark}.svg`) remain
+bound to the full 0.2.0 ecosystem scoreboard run (`93c8653`) until a full paired
+editor-corpus run is executed for the next release.
 
 ## Snapshot cost
 

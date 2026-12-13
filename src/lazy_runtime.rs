@@ -42,6 +42,8 @@ const GROUPS: &[(&str, &[&str])] = &[
         ],
     ),
     ("unload", &["__binit_unload", "__binit_provider_forget"]),
+    // A load=wait batch runs at the first prompt; plain plugins in it load without the rest.
+    ("wait", &["__binit_wait_dispatch"]),
     ("cli-completion", &["__binit_cli_complete"]),
     ("restore-picker", &["__binit_restore_picker"]),
     (
@@ -217,6 +219,7 @@ mod tests {
             [
                 "runtime-load.bash",
                 "runtime-unload.bash",
+                "runtime-wait.bash",
                 "runtime-cli-completion.bash",
                 "runtime-restore-picker.bash",
                 "runtime-logs.bash",
@@ -284,7 +287,8 @@ mod tests {
         let source = "binit() {\n    :\n}\n__binit_load() {\n    :\n}\n__binit_unload() {\n    echo unload\n}\n\
                       __binit_provider_forget() {\n    :\n}\n__binit_other() {\n    echo other\n}\n\
                       __binit_cli_complete() {\n    :\n}\n__binit_audit_report() {\n    :\n}\n\
-                      __binit_restore_picker() {\n    :\n}\n__binit_log_start() {\n    :\n}\n";
+                      __binit_restore_picker() {\n    :\n}\n__binit_log_start() {\n    :\n}\n\
+                      __binit_wait_dispatch() {\n    :\n}\n";
         let (eager, files) = split(source, true).unwrap();
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("runtime.bash"), eager).unwrap();

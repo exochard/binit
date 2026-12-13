@@ -322,6 +322,30 @@ class WaitTests(unittest.TestCase):
                 (session.marks / "finish").touch()
                 session.wait(lambda: session.mark("done"))
 
+    def test_a_plain_waiting_plugin_loads_without_the_general_runtime(self):
+        # A plugin without conditions, commands or dependencies takes the same direct load as startup,
+        # so the first prompt parses neither the general loader nor the rest of the runtime.
+        startup = "ready() { return 0; }\n"
+        for condition, expected in (("", "load=no more=no"), ("__binit_when[slow]=ready\n", "load=1")):
+            with self.subTest(condition=bool(condition)), Session("touch MARKS/done\n", startup + condition) as session:
+                session.wait(lambda: session.mark("done"))
+                session.settle()
+                session.send('echo "load=${__binit_runtime_loaded[load]-no} more=${__binit_runtime_loaded[more]-no}"\n')
+                session.wait(lambda: "\nload=" in session.text)
+                self.assertIn(expected, session.text)
+
+    def test_a_directly_loaded_waiting_plugin_owns_and_unloads_its_definitions(self):
+        body = "waited_fn() { echo waited; }\nalias waited_alias='echo aliased'\ntouch MARKS/done\n"
+        for mode in ("emacs", "vi"):
+            with self.subTest(mode=mode), Session(body, mode=mode) as session:
+                session.wait(lambda: session.mark("done"))
+                session.settle()
+                session.send('echo "owned=${!__binit_owned_functions[*]}/${!__binit_owned_aliases[*]}'
+                             ' load=${__binit_load_us[slow]:+timed}"\n')
+                session.wait(lambda: "\nowned=" in session.text)
+                self.assertRegex(session.text, r"owned=slow:waited_fn/slow:waited_alias load=timed")
+                session.send("binit unload slow; type -t waited_fn waited_alias || echo unloaded-$?\n")
+                session.wait(lambda: "unloaded-1" in session.text)
 
 if __name__ == "__main__":
     unittest.main()

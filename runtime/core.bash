@@ -595,15 +595,23 @@ __binit_prompt_dispatch() {
 # native module runs it once after the prompt is drawn.
 # shellcheck disable=SC2120 # The native hook passes "edit" when typing may interrupt the batch.
 __binit_wait_dispatch() {
-    local __binit_wait_id __binit_wait_edit=${1-} __binit_wait_index=0
+    local __binit_wait_id __binit_wait_edit=${1-} __binit_wait_index=0 __binit_wait_native=0 __binit_wait_status
     local -a __binit_wait_run=("${__binit_wait_queue[@]}")
     if [[ $__binit_wait_edit == resume ]]; then __binit_wait_index=${__binit_wait_retries-0}; fi
     __binit_wait_pending=$((__binit_wait_index > 0)) __binit_wait_yielded=0 __binit_wait_retries=0
     __binit_wait_queue=("${__binit_wait_run[@]:0:__binit_wait_index}")
+    # Startup's direct load also serves waiting plugins; status 2 hands one to the general loader.
+    builtin binit_complete effects plain 2>/dev/null && __binit_wait_native=1
     for __binit_wait_id in "${__binit_wait_run[@]:__binit_wait_index}"; do
         __binit_wait_index=$((__binit_wait_index + 1))
         if [[ ${__binit_state[$__binit_wait_id]} == pending ]]; then
-            if __binit_load "$__binit_wait_id"; then :; fi
+            __binit_wait_status=2
+            if (( __binit_wait_native )); then
+                __binit_load_direct "$__binit_wait_id" && __binit_wait_status=0 || __binit_wait_status=$?
+            fi
+            if (( __binit_wait_status == 2 )); then
+                if __binit_load "$__binit_wait_id"; then :; fi
+            fi
             if [[ ${__binit_state[$__binit_wait_id]} == pending && -n ${__binit_when[$__binit_wait_id]-} ]]; then
                 __binit_wait_pending=1
                 __binit_wait_queue+=("$__binit_wait_id")

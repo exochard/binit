@@ -1277,7 +1277,7 @@ fn live_plugins(live: &Live, selected: Option<&str>, style: &terminal_ui::Style)
     } else {
         &["plugin", "state", "load", "time"]
     };
-    let mut table = terminal_ui::Table::new(headers).align_right(3);
+    let mut table = terminal_ui::Table::new(headers).align_right(3).optional(4);
     for plugin in &live.plugins {
         let label = state_label(&plugin.state);
         let mut cells = vec![

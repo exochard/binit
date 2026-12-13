@@ -440,6 +440,7 @@ pub(super) struct Table {
     headers: Vec<String>,
     rows: Vec<(Option<Cell>, Vec<Cell>)>,
     right: Vec<usize>,
+    optional: Vec<usize>,
 }
 
 impl Table {
@@ -461,7 +462,14 @@ impl Table {
         self.rows.push((mark, cells));
     }
 
-    fn widths(&self, available: usize) -> Vec<usize> {
+    /// Lets a column drop out, rightmost first, when the table is wider than the terminal.
+    pub(super) fn optional(mut self, column: usize) -> Self {
+        self.optional.push(column);
+        self
+    }
+
+    /// The columns shown and the width of each, by column index.
+    fn widths(&self, available: usize) -> (Vec<usize>, Vec<usize>) {
         let count = self
             .rows
             .iter()
@@ -478,21 +486,35 @@ impl Table {
                 widths[index] = widths[index].max(columns(&cell.text));
             }
         }
+        let mut shown: Vec<usize> = (0..count).collect();
+        let total = |shown: &[usize], widths: &[usize]| {
+            shown.iter().map(|index| widths[*index]).sum::<usize>()
+                + 2 * shown.len().saturating_sub(1)
+        };
+        let mut optional = self.optional.clone();
+        optional.sort_unstable();
+        while total(&shown, &widths) > available {
+            let Some(column) = optional.pop() else {
+                break;
+            };
+            shown.retain(|index| *index != column);
+        }
         const NARROWEST: usize = 4;
         loop {
-            let total = widths.iter().sum::<usize>() + 2 * count.saturating_sub(1);
+            let total = total(&shown, &widths);
             if total <= available {
                 break;
             }
-            let Some((widest, &width)) = widths.iter().enumerate().max_by_key(|(_, w)| **w) else {
+            let Some(&widest) = shown.iter().max_by_key(|index| widths[**index]) else {
                 break;
             };
+            let width = widths[widest];
             if width <= NARROWEST {
                 break;
             }
             widths[widest] = width - (total - available).min(width - NARROWEST);
         }
-        widths
+        (shown, widths)
     }
 
     fn cell(
@@ -500,15 +522,16 @@ impl Table {
         text: &str,
         paint: Paint,
         index: usize,
-        widths: &[usize],
+        width: usize,
+        last: bool,
         style: &Style,
     ) -> String {
-        let text = shorten(text, widths[index], style.utf8);
-        let fill = " ".repeat(widths[index].saturating_sub(columns(&text)));
+        let text = shorten(text, width, style.utf8);
+        let fill = " ".repeat(width.saturating_sub(columns(&text)));
         let painted = style.paint(&text, paint);
         if self.right.contains(&index) {
             format!("{fill}{painted}")
-        } else if index + 1 == widths.len() {
+        } else if last {
             painted
         } else {
             format!("{painted}{fill}")
@@ -516,23 +539,42 @@ impl Table {
     }
 
     pub(super) fn render(&self, style: &Style) -> Vec<String> {
-        let widths = self.widths(style.width.saturating_sub(2));
+        let (shown, widths) = self.widths(style.width.saturating_sub(2));
+        let last = shown.last().copied();
         let mut lines = Vec::new();
         if self.headers.iter().any(|header| !header.is_empty()) {
-            let header = (0..widths.len())
-                .map(|index| {
+            let header = shown
+                .iter()
+                .map(|&index| {
                     let text = self.headers.get(index).map_or("", String::as_str);
-                    self.cell(text, Paint::Plain, index, &widths, style)
+                    self.cell(
+                        text,
+                        Paint::Plain,
+                        index,
+                        widths[index],
+                        Some(index) == last,
+                        style,
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("  ");
             lines.push(format!("  {}", style.paint(header.trim_end(), Paint::Dim)));
         }
         for (mark, cells) in &self.rows {
-            let row = (0..widths.len())
-                .map(|index| match cells.get(index) {
-                    Some(cell) => self.cell(&cell.text, cell.paint, index, &widths, style),
-                    None => self.cell("", Paint::Plain, index, &widths, style),
+            let row = shown
+                .iter()
+                .map(|&index| {
+                    let (text, paint) = cells
+                        .get(index)
+                        .map_or(("", Paint::Plain), |cell| (cell.text.as_str(), cell.paint));
+                    self.cell(
+                        text,
+                        paint,
+                        index,
+                        widths[index],
+                        Some(index) == last,
+                        style,
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("  ");
@@ -894,6 +936,30 @@ mod tests {
         assert!(narrow.iter().all(|line| !line.contains('\x1b')));
         let colored = table.render(&style(80, true, true));
         assert!(colored[1].contains("\x1b[32m✓\x1b[0m"));
+    }
+
+    #[test]
+    fn optional_columns_drop_before_others_clip() {
+        let mut table = Table::new(&["plugin", "load", "reason"]).optional(2);
+        table.row(
+            None,
+            vec![
+                Cell::plain("gamma"),
+                Cell::plain("first prompt"),
+                Cell::plain("missing command: tool"),
+            ],
+        );
+        assert_eq!(
+            table.render(&style(80, false, true)),
+            [
+                "  plugin  load          reason",
+                "  gamma   first prompt  missing command: tool"
+            ]
+        );
+        assert_eq!(
+            table.render(&style(24, false, true)),
+            ["  plugin  load", "  gamma   first prompt"]
+        );
     }
 
     #[test]

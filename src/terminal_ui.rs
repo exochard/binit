@@ -540,6 +540,73 @@ pub(super) fn kv_block(rows: &[(&str, String)], style: &Style) -> Vec<String> {
     lines
 }
 
+/// A term and its description per row, as in the options list of a manual page. Descriptions
+/// wrap under their column; when the terminal is too narrow for two columns, each description
+/// goes below its term.
+pub(super) fn definitions(rows: &[(String, String)], style: &Style) -> Vec<String> {
+    const NARROWEST: usize = 16;
+    let term_width = rows
+        .iter()
+        .map(|(term, _)| columns(term))
+        .max()
+        .unwrap_or(0);
+    let room = style.width.saturating_sub(term_width + 4);
+    let mut lines = Vec::new();
+    for (term, description) in rows {
+        let term_text = style.paint(term, Paint::Bold);
+        if room >= NARROWEST {
+            for (number, part) in wrap(description, room).iter().enumerate() {
+                let lead = if number == 0 {
+                    format!("{term_text}{}", " ".repeat(term_width - columns(term)))
+                } else {
+                    " ".repeat(term_width)
+                };
+                let part = style.paint(part, Paint::Dim);
+                lines.push(format!("  {lead}  {part}").trim_end().to_owned());
+            }
+        } else {
+            lines.push(format!("  {term_text}"));
+            for part in wrap(description, style.width.saturating_sub(4).max(1)) {
+                lines.push(format!("    {}", style.paint(&part, Paint::Dim)));
+            }
+        }
+    }
+    lines
+}
+
+/// Wraps a line at spaces, indenting continuation lines by `hang` columns.
+pub(super) fn hanging(text: &str, hang: usize, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    let mut limit = width;
+    while columns(rest) > limit {
+        let cut = rest
+            .char_indices()
+            .take_while(|(index, _)| columns(&rest[..*index]) <= limit)
+            .filter(|(_, ch)| *ch == ' ')
+            .map(|(index, _)| index)
+            .last();
+        let Some(cut) = cut.filter(|cut| *cut > 0) else {
+            break;
+        };
+        lines.push(rest[..cut].to_owned());
+        rest = rest[cut..].trim_start();
+        limit = width.saturating_sub(hang).max(1);
+    }
+    lines.push(rest.to_owned());
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(number, line)| {
+            if number == 0 {
+                line
+            } else {
+                format!("{}{line}", " ".repeat(hang))
+            }
+        })
+        .collect()
+}
+
 /// One node of an ownership tree: a label, an optional value aligned among its siblings, and
 /// children drawn below it with `├─` and `└─`.
 #[derive(Clone, Debug, Default)]
@@ -836,6 +903,44 @@ mod tests {
             &style(17, false, true),
         );
         assert_eq!(block, ["  source  a b c d", "  pin     x"]);
+    }
+
+    #[test]
+    fn definitions_wrap_and_fall_below_their_term_when_narrow() {
+        let rows = vec![
+            (
+                "--jobs N".to_owned(),
+                "parallel fetches (default 4)".to_owned(),
+            ),
+            ("--check".to_owned(), "preview Git moves".to_owned()),
+        ];
+        assert_eq!(
+            definitions(&rows, &style(80, false, true)),
+            [
+                "  --jobs N  parallel fetches (default 4)",
+                "  --check   preview Git moves"
+            ]
+        );
+        assert_eq!(
+            definitions(&rows, &style(30, false, true)),
+            [
+                "  --jobs N  parallel fetches",
+                "            (default 4)",
+                "  --check   preview Git moves"
+            ]
+        );
+        assert_eq!(
+            definitions(&rows, &style(20, false, true))[..2],
+            ["  --jobs N", "    parallel fetches"]
+        );
+        assert_eq!(
+            hanging("usage: binit update [--check | --stage] [--jobs N]", 13, 30),
+            [
+                "usage: binit update [--check |",
+                "             --stage] [--jobs",
+                "             N]"
+            ]
+        );
     }
 
     #[test]

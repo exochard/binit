@@ -353,7 +353,12 @@ pub(crate) const COMMANDS: &[Command] = &[
                                 flag("--stage", "stage the update as a candidate"),
                                 &["--check"],
                             ),
-                            valued("--jobs", "N", Arg::Count, "parallel fetches (default 4)"),
+                            valued(
+                                "--jobs",
+                                "N",
+                                Arg::Count,
+                                "1 to 8 parallel fetches (default 4)",
+                            ),
                         ],
                     ),
                     &[
@@ -363,10 +368,7 @@ pub(crate) const COMMANDS: &[Command] = &[
                 ),
                 &["binit update --check", "binit update --stage --jobs 8"],
             ),
-            &[
-                "--jobs fetches 1 to 8 repositories at once (default 4).",
-                "ID PATH snapshots a local source for a catalog plugin.",
-            ],
+            &["ID PATH snapshots a local source for a catalog plugin"],
         ),
         Section::Manage,
         2,
@@ -536,7 +538,7 @@ pub(crate) const COMMANDS: &[Command] = &[
                 ),
                 &["binit candidate diff", "binit candidate check checks.toml"],
             ),
-            &["Shells keep their snapshot; select changes the one new shells use."],
+            &["a shell keeps its snapshot; select sets the one new shells use"],
         ),
         Section::Manage,
         4,
@@ -696,7 +698,12 @@ pub(crate) const COMMANDS: &[Command] = &[
                     form("sync", "rebuild from this shell's plugin lines"),
                     &[],
                     &[
-                        valued("--jobs", "N", Arg::Count, "parallel fetches (default 4)"),
+                        valued(
+                            "--jobs",
+                            "N",
+                            Arg::Count,
+                            "1 to 8 parallel fetches (default 4)",
+                        ),
                         flag("--stage", "stage the result as a candidate"),
                         hidden(flag("--stdin", "")),
                     ],
@@ -829,7 +836,7 @@ pub(crate) const COMMANDS: &[Command] = &[
                 "binit plugin ~/src/tool load=command commands=tool",
             ],
         ),
-        &["Load modes: startup, prompt, wait, command, completion, timed, event and watch."],
+        &["load is startup, prompt, wait, command, completion, timed, event or watch"],
     ),
     primary(
         examples(
@@ -860,7 +867,7 @@ pub(crate) const COMMANDS: &[Command] = &[
                 ),
                 &["BINIT_LOGS=1 bash", "binit logs --json"],
             ),
-            &["Events are recorded when BINIT_LOGS=1 is set before Binit initializes."],
+            &["events are recorded when BINIT_LOGS=1 is set before binit init runs"],
         ),
         Section::Shell,
         1,
@@ -990,7 +997,7 @@ pub(crate) const COMMANDS: &[Command] = &[
                 ),
                 &["binit editor", "binit editor disable suggestions"],
             ),
-            &["Features: menu, highlighting, suggestions, history, abbreviations, keys."],
+            &["features are menu, highlighting, suggestions, history, abbreviations and keys"],
         ),
         Section::Shell,
         2,
@@ -1368,12 +1375,14 @@ extension|
                 }
             }
             for text in std::iter::once(command.summary())
+                .chain(command.notes.iter().copied())
                 .chain(command.subcommands.iter().map(|form| form.summary))
             {
-                assert!(
-                    text.chars().next().is_some_and(|c| !c.is_uppercase()),
-                    "{text}"
-                );
+                // Lowercase, as everything Binit prints; CAPS placeholders such as ID may lead.
+                let mut letters = text.chars();
+                let title_case = letters.next().is_some_and(char::is_uppercase)
+                    && letters.next().is_some_and(char::is_lowercase);
+                assert!(!title_case, "{text}");
                 assert!(!text.ends_with('.'), "{text}");
             }
         }

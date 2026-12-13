@@ -2,6 +2,7 @@ use super::{Result, command_catalog, terminal_ui};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read};
 use std::os::unix::ffi::OsStrExt;
+use terminal_ui::Style;
 
 // Results are one word per line. Markers ask Bash for data it already owns.
 pub(super) fn complete() -> Result<()> {
@@ -130,116 +131,192 @@ fn print_guide() {
     }
 }
 
+fn argument(positional: &command_catalog::Positional) -> String {
+    match (positional.required, positional.repeat) {
+        (true, false) => positional.name.to_owned(),
+        (false, false) => format!("[{}]", positional.name),
+        (_, true) => format!("[{}...]", positional.name),
+    }
+}
+
+fn option_term(option: &command_catalog::Flag) -> String {
+    if option.value.is_empty() {
+        option.name.to_owned()
+    } else {
+        format!("{} {}", option.name, option.value)
+    }
+}
+
+fn form_term(form: &command_catalog::Form) -> String {
+    std::iter::once(form.name.to_owned())
+        .chain(form.args.iter().map(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn usage_lines(command: &command_catalog::Command, style: &Style) -> Vec<String> {
+    // Continuation lines start under the arguments, or just past `binit` when that leaves
+    // too little room.
+    let deep = "usage: binit ".len() + command.name().len() + 1;
+    let hang = if style.width >= deep + 40 { deep } else { 9 };
+    let mut lines = Vec::new();
+    for (number, usage) in command.usage.iter().enumerate() {
+        let lead = if number == 0 { "usage: " } else { "       " };
+        lines.extend(terminal_ui::hanging(
+            &format!("{lead}{usage}"),
+            hang,
+            style.width,
+        ));
+    }
+    lines
+}
+
+/// `binit help COMMAND`: usage, a summary, then subcommands, options and examples.
+pub(super) fn command_help(command: &command_catalog::Command, style: &Style) -> Vec<String> {
+    use command_catalog::{Flag, Scope};
+
+    let mut lines = usage_lines(command, style);
+    lines.push(String::new());
+    lines.push(command.summary().to_owned());
+    for note in command.notes {
+        lines.extend(terminal_ui::wrap(note, style.width));
+    }
+    if command.scope == Scope::Shell {
+        lines.push("requires an initialized shell".to_owned());
+    }
+    let section = |lines: &mut Vec<String>, title: &str, rows: Vec<(String, String)>| {
+        if !rows.is_empty() {
+            lines.push(String::new());
+            lines.push(terminal_ui::section(title, style.color));
+            lines.extend(terminal_ui::definitions(&rows, style));
+        }
+    };
+    let subcommands = command
+        .subcommands
+        .iter()
+        .map(|form| (form_term(form), form.summary.to_owned()))
+        .collect();
+    section(&mut lines, "subcommands", subcommands);
+    let shared = |option: &Flag| {
+        command.form.flags.iter().any(|own| {
+            own.name == option.name && own.value == option.value && own.summary == option.summary
+        })
+    };
+    let mut options: Vec<(String, String)> = command
+        .form
+        .flags
+        .iter()
+        .filter(|option| !option.hidden)
+        .map(|option| (option_term(option), option.summary.to_owned()))
+        .collect();
+    for form in command.subcommands {
+        for option in form.flags.iter().filter(|option| !option.hidden) {
+            if !shared(option) {
+                let term = format!("{} {}", form.name, option_term(option));
+                if !options.iter().any(|(existing, _)| *existing == term) {
+                    options.push((term, option.summary.to_owned()));
+                }
+            }
+        }
+    }
+    section(&mut lines, "options", options);
+    if !command.examples.is_empty() {
+        lines.push(String::new());
+        lines.push(terminal_ui::section("examples", style.color));
+        for example in command.examples {
+            for part in terminal_ui::hanging(example, 4, style.width.saturating_sub(2)) {
+                lines.push(format!("  {part}"));
+            }
+        }
+    }
+    lines
+}
+
+/// `binit --help`: every command with its summary, by where it runs.
+fn full_help(style: &Style) -> Vec<String> {
+    use command_catalog::Scope;
+
+    let mut lines = terminal_ui::hanging(
+        "usage: binit [--state DIR] COMMAND [ARG...]",
+        13,
+        style.width,
+    );
+    for (title, scope) in [
+        ("manager commands", Scope::Manager),
+        ("current-shell commands", Scope::Shell),
+    ] {
+        lines.push(String::new());
+        lines.push(terminal_ui::section(title, style.color));
+        let rows: Vec<(String, String)> = command_catalog::COMMANDS
+            .iter()
+            .filter(|command| command.scope == scope)
+            .map(|command| (command.name().to_owned(), command.summary().to_owned()))
+            .collect();
+        lines.extend(terminal_ui::definitions(&rows, style));
+    }
+    lines.push(String::new());
+    lines.extend(terminal_ui::kv_block(
+        &[
+            (
+                "state",
+                "--state DIR, $BINIT_STATE, $XDG_DATA_HOME/binit or $HOME/.local/share/binit"
+                    .to_owned(),
+            ),
+            (
+                "recovery",
+                "BINIT_SAFE=1 bash --rcfile path/to/init.bash -i".to_owned(),
+            ),
+            ("help", "binit help COMMAND".to_owned()),
+        ],
+        style,
+    ));
+    lines
+}
+
+fn print_lines(lines: &[String]) {
+    for line in lines {
+        println!("{line}");
+    }
+}
+
+/// Exit status 2, as for a usage error: the topic names no command.
+fn unknown_topic(topic: &str) -> ! {
+    eprintln!(
+        "{} unknown command: {}",
+        terminal_ui::err_bold("binit:", terminal_ui::stderr_color()),
+        crate::releases::plain_text(topic)
+    );
+    std::process::exit(2);
+}
+
 pub(super) fn handle(args: &[OsString]) -> Result<bool> {
+    let help_flag = |arg: &OsString| arg == "--help" || arg == "-h";
     if args.is_empty() {
         print_guide();
         return Ok(true);
     }
-    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
-        print_guide();
-        for (title, scope) in [
-            ("manager commands", command_catalog::Scope::Manager),
-            ("current-shell commands", command_catalog::Scope::Shell),
-        ] {
-            println!("\n{title}");
-            let names = command_catalog::COMMANDS
-                .iter()
-                .filter(|command| command.scope == scope)
-                .map(command_catalog::Command::name)
-                .collect::<Vec<_>>();
-            for line in terminal_ui::wrap(&names.join(" "), 76) {
-                println!("  {line}");
-            }
-        }
-        println!(
-            "\nstate     --state dir, $BINIT_STATE, $XDG_DATA_HOME/binit,\n          or $HOME/.local/share/binit\nrecovery  BINIT_SAFE=1 bash --rcfile path/to/init.bash -i"
-        );
+    if args.len() == 1 && (help_flag(&args[0]) || args[0] == "help") {
+        print_lines(&full_help(&Style::stdout()));
         return Ok(true);
     }
-    let topic = if args.len() == 2 && args[0] == "help" {
-        args[1].to_str()
-    } else if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
-        args[0].to_str()
-    } else {
-        return Ok(false);
+    let topic = match args {
+        [help, topic] if help == "help" => topic,
+        [topic, flag] if help_flag(flag) => topic,
+        // `binit candidate diff --help` asks about the command it belongs to.
+        [topic, sub, flag]
+            if help_flag(flag)
+                && command_catalog::find(&topic.to_string_lossy()).is_some_and(|command| {
+                    command.subcommands.iter().any(|form| sub == form.name)
+                }) =>
+        {
+            topic
+        }
+        _ => return Ok(false),
     };
-    let text = match topic {
-        Some("install") => {
-            "usage: binit install [--prefix PATH] [--rc-file PATH] [--binary PATH]\n\nInstall this executable to ~/.local/bin. Pass --rc-file to add a managed startup block."
-        }
-        Some("uninstall") => {
-            "usage: binit uninstall [--prefix PATH]\n\nRemove the verified executable and startup block recorded by the installer. Plugin state is kept."
-        }
-        Some("update") => {
-            "usage: binit update [--check | --stage] [--jobs N] [ID...]\n       binit update [--stage] ID [PATH]\n\n--check previews Git revisions and lists local sources.\n--stage prepares a candidate for binit candidate diff, check and select.\n--jobs fetches 1 to 8 repositories at once (default 4).\nFor a catalog plugin, ID [PATH] snapshots its local source."
-        }
-        Some("plugin") => {
-            "usage: binit plugin SOURCE [KEY=VALUE...]\n\nRequires an initialized shell. Load modes: startup, prompt, wait,\ncommand, completion, timed, event and watch. See docs/plugins.md."
-        }
-        Some("run") => {
-            "usage: binit run [--engine BASH] [--] SCRIPT [ARG...]\n\n--engine defaults to /bin/bash"
-        }
-        Some("extension") => {
-            "usage: binit extension ID [ARG...]\n\nRun a verified plugin manager extension."
-        }
-        Some("sync") => {
-            "usage: binit sync [--stage] [--jobs N]\n\nUse --stage to prepare a candidate for review. Jobs range from 1 to 8 (default 4)."
-        }
-        Some("report" | "unload" | "load" | "inspect" | "enable" | "disable" | "remove") => {
-            println!("usage: binit {} ID", topic.unwrap());
-            if matches!(topic, Some("report" | "unload" | "load")) {
-                println!("\nrequires an initialized shell");
-            }
-            return Ok(true);
-        }
-        Some("completions") => {
-            "usage: binit completions [list [--plugin ID]]\n       binit completions enable|disable NAME\n       binit completions enable|disable --plugin ID\n       binit completions register NAME PROGRAM [ARG...]\n       binit completions unregister NAME\n\nrequires an initialized shell"
-        }
-        Some("completion") => {
-            "usage: binit completion [on|off|status]\n\nRequires an initialized shell."
-        }
-        Some("editor") => {
-            "usage: binit editor [status|report|enable FEATURE|disable FEATURE|reload [--path FILE]]\n\nFeatures: menu, highlighting, suggestions, history, abbreviations, keys.\nreload re-reads config.toml and reapplies settings in the running shell.\nRequires an initialized shell."
-        }
-        Some("config") => {
-            "usage: binit config [path|check|emit [--force]] [--path FILE]\n\nInspect, validate, or emit shell setup from config.toml."
-        }
-        Some("jump") => {
-            "usage: binit jump add DIR | query [TERM...] | list [TERM...] | remove DIR | prune\n\nTrack and rank frequently visited directories by frecency."
-        }
-        Some("logs") => {
-            "usage: binit logs [--json]\n\nSet BINIT_LOGS=1 before initializing Binit to record lifecycle events."
-        }
-        Some("profile") => {
-            "usage: binit profile [--timeline [--json]]\n\nRequires an initialized shell."
-        }
-        Some("plugins") => {
-            "usage: binit plugins [--session [--json]]\n\n--session also shows live state. Requires an initialized shell."
-        }
-        Some("dispatch" | "shell" | "apply" | "init" | "status" | "rollback" | "declare") => {
-            println!("usage: binit {}", topic.unwrap());
-            if matches!(topic, Some("dispatch")) {
-                println!("\nrequires an initialized shell");
-            }
-            return Ok(true);
-        }
-        Some("on" | "off") => {
-            "usage: binit on|off before-load|after-load ID FUNCTION\n\nRequires an initialized shell."
-        }
-        Some("emit") => "usage: binit emit EVENT\n\nRequires an initialized shell.",
-        Some("add") => "usage: binit add PATH [--disabled]",
-        Some("prepare") => "usage: binit prepare CONFIG",
-        Some("trust") => "usage: binit trust DIRECTORY [--sha256 HEX]",
-        Some("project") => "usage: binit project DIRECTORY",
-        Some("diagnose") => "usage: binit diagnose PLAN [--json] [--no-trace]",
-        Some("candidate") => {
-            "usage: binit candidate prepare CONFIG | restore ID [--from GENERATION | --pick] | check PLAN | diff [--files] | history [--json] | select [--base GEN --generation GEN --receipt SHA256] | status [--json]"
-        }
-        Some("releases") => {
-            "usage: binit releases OWNER/REPO [--ver TAG|latest] [--asset GLOB] [--platform host|linux/x86_64|linux/arm64]"
-        }
-        _ => return Err("unknown help topic".into()),
-    };
-    println!("{text}");
+    let topic = topic.to_string_lossy();
+    match command_catalog::find(&topic) {
+        Some(command) => print_lines(&command_help(command, &Style::stdout())),
+        None => unknown_topic(&topic),
+    }
     Ok(true)
 }

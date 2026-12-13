@@ -68,8 +68,11 @@ the word become the candidates. A separate process renders the page with `man
 `option<TAB>description` lines within 1.4 seconds; most pages take under 150
 ms. `man` and `whatis` get only the absolute directories of `PATH`, so a
 relative entry cannot run a program from the current directory. The first Tab
-for a command waits for that reply, and a key press ends the wait early. Each
-shell keeps the last 32 lists.
+for a command opens the menu at once with `describing` on its state line, and
+the descriptions fill in when the reply arrives, without moving the selection
+or the filter. Closing the menu first cancels the lookup. When the manual page
+itself supplies the candidates, the menu waits for the reply, and a key press
+ends the wait early. Each shell keeps the last 32 lists.
 
 Command names show the summary line of their manual page, as `whatis` gives
 it, and so do the subcommands in the first argument: after `git`, `rebase`

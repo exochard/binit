@@ -78,7 +78,7 @@ static char status_reply[RESULT_LIMIT + 1u];
 
 static struct path_channel {
     uint32_t req_id;
-    bool pending, ready, cancelled;
+    bool pending, ready, cancelled, held;
     unsigned char status;
     size_t used, capacity;
     char *data;
@@ -297,7 +297,7 @@ static void cancel_requests(bool keep_notified)
     for (size_t i = 0; i < PROMPT_SLOTS; ++i)
         keep_status |= keep_notified && prompt_slots[i].notify && prompt_slots[i].daemon;
     for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i) {
-        if (keep_status && i == BINIT_PATH_GIT_STATUS) continue;
+        if ((keep_status && i == BINIT_PATH_GIT_STATUS) || path_channels[i].held) continue;
         if (path_channels[i].pending && !path_channels[i].cancelled) {
             path_channels[i].cancelled = true;
             daemon_send_cancel(path_channels[i].req_id);
@@ -609,6 +609,20 @@ void binit_path_worker_close(enum binit_path_channel index)
     channel->cancelled = false;
     channel->used = 0;
     update_input_hook();
+}
+
+/* A held channel survives the cancel that every key press sends, until the holder releases it. */
+void binit_path_worker_hold(enum binit_path_channel index, bool held)
+{
+    path_channels[index].held = held;
+}
+
+void binit_path_worker_cancel(enum binit_path_channel index)
+{
+    struct path_channel *channel = &path_channels[index];
+    daemon_check_fork();
+    if (channel->pending && !channel->ready && !channel->cancelled) daemon_send_cancel(channel->req_id);
+    binit_path_worker_close(index);
 }
 
 int binit_path_worker_start(enum binit_path_channel index, const char *manager, const char *request, size_t size)

@@ -73,6 +73,33 @@ int main(void)
     assert(menu.count == 1 && binit_menu_choice(&menu) == 3);
     binit_menu_free(&menu);
 
+    /* Notes that arrive while the menu is open: the query applies to them and the chosen value stays chosen. */
+    const char *late_notes[] = {"a gate opens", "the second letter", NULL};
+    assert(binit_menu_init(&menu, options, 3) == 0);
+    append(&menu, "second");
+    assert(menu.count == 0 && binit_menu_choice(&menu) == 0);
+    menu.notes = late_notes;
+    binit_menu_refilter(&menu);
+    assert(menu.count == 1 && binit_menu_choice(&menu) == 2);
+    menu.notes = NULL;
+    binit_menu_clear(&menu);
+    append(&menu, "ga");
+    assert(menu.count == 1 && menu.selected == 0 && binit_menu_choice(&menu) == 3);
+    menu.notes = late_notes;
+    binit_menu_refilter(&menu);
+    assert(menu.count == 2 && menu.selected == 1 && binit_menu_choice(&menu) == 3);
+    binit_menu_clear(&menu);
+    binit_menu_move(&menu, -1);
+    assert(binit_menu_choice(&menu) == 2);
+    menu.notes = NULL;
+    binit_menu_refilter(&menu);
+    assert(menu.count == 3 && binit_menu_choice(&menu) == 2);
+    append(&menu, "alpha");
+    menu.notes = late_notes;
+    binit_menu_refilter(&menu);
+    assert(menu.count == 1 && menu.selected < menu.count && binit_menu_choice(&menu) == 1);
+    binit_menu_free(&menu);
+
     char output[128];
     assert(binit_text(output, sizeof output, "normal", 30) == 6);
     assert(strcmp(output, "normal") == 0);

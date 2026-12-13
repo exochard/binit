@@ -1,6 +1,8 @@
 #include "editor_internal.h"
 
 static bool keys_shown;
+/* Set while the picker waits for a new key; the reads inside an escape sequence never watch the lookup. */
+static bool reply_watched;
 
 static int escape_time(void)
 {
@@ -13,19 +15,23 @@ static int escape_time(void)
 
 static int timed_getc(FILE *stream)
 {
-    struct pollfd fd = {.fd = fileno(stream), .events = POLLIN};
+    struct pollfd fds[2] = {{.fd = fileno(stream), .events = POLLIN}, {.fd = -1, .events = POLLIN}};
     int timeout = binit_ed_active && binit_ed_active->escape_wait ? escape_time() : 50;
     if (binit_ed_active && binit_ed_active->input_deadline) {
         long now = binit_ed_milliseconds();
         if (!now || now >= binit_ed_active->input_deadline) return READERR;
         long remaining = binit_ed_active->input_deadline - now;
         if (remaining < timeout) timeout = (int)remaining;
+    } else if (reply_watched && binit_ed_active && binit_ed_active->describing && !binit_ed_active->escape_wait) {
+        fds[1].fd = binit_path_worker_fd(BINIT_PATH_OPTIONS);
     }
-    int ready = poll(&fd, 1, timeout);
+    int ready = poll(fds, 2, timeout);
     if (ready <= 0) {
         if (binit_ed_active) binit_ed_active->interrupted = ready < 0 && errno == EINTR;
         return READERR;
     }
+    /* Only the lookup's reply is waiting: the caller applies it and repaints. */
+    if (!fds[0].revents) return READERR;
     rl_getc_func_t *reader = binit_ed_active ? binit_ed_active->input_getc : NULL;
     return reader ? reader(stream) : rl_getc(stream);
 }
@@ -410,6 +416,11 @@ static void paint_menu(struct binit_context *ctx)
             else fputs(count_buf, rl_outstream);
             col += count_cols;
         }
+        if (ctx->describing && col + 12 <= limit) {
+            if (color) fputs("  \033[2mdescribing\033[0m", rl_outstream);
+            else fputs("  describing", rl_outstream);
+            col += 12;
+        }
         bool help = !(ctx->filtering && ctx->menu.query[0]) && !keys_shown;
         int help_reserve = help ? 8 : 0;
         size_t choice = binit_menu_choice(&ctx->menu);
@@ -478,10 +489,13 @@ static int input_key(struct binit_context *ctx, bool timed)
 {
     if (ctx->input_index < ctx->input_count) return ctx->input[ctx->input_index++];
     for (;;) {
+        reply_watched = !timed;
         int key = read_timed(ctx);
+        reply_watched = false;
         if (key != READERR || timed) return key;
         menu_event();
         if (ctx->resized || !(ctx->history ? binit_ed_history_enabled() : binit_ed_menu_enabled())) return 27;
+        if (!ctx->history && ctx->describing && binit_ed_describe_poll(ctx)) return KEY_REFRESH;
     }
 }
 
@@ -566,17 +580,19 @@ int binit_ed_picker(struct binit_context *ctx)
     char text[2048];
     int longest = 0;
     size_t widths[61] = {0};
+    /* A lookup in flight lays the menu out for its descriptions, so their arrival keeps the panel's shape. */
+    bool described = ctx->descriptions || ctx->describing;
     for (size_t i = 0; !ctx->history && i < ctx->menu.total; ++i) {
         const char *value = ctx->menu.values[i];
         int width = binit_text(text, sizeof text, binit_ed_label(ctx, value),
-                               binit_ed_path_like(ctx, value) || ctx->descriptions ? 60 : 32) +
+                               binit_ed_path_like(ctx, value) || described ? 60 : 32) +
                     ctx->filenames;
         if (width > longest) longest = width;
         ++widths[width < 60 ? width : 60];
     }
     int typical = 0;
     for (size_t seen = 0; typical < 60 && (seen += widths[typical]) * 10u < ctx->menu.total * 9u;) ++typical;
-    int cell = ctx->history || ctx->descriptions ? ctx->columns - 2 : longest + 3;
+    int cell = ctx->history || described ? ctx->columns - 2 : longest + 3;
     if (cell < 12) cell = 12;
     ctx->cells = (ctx->columns - 2) / cell;
     if (ctx->cells < 1) ctx->cells = 1;
@@ -586,7 +602,7 @@ int binit_ed_picker(struct binit_context *ctx)
     ctx->cell_width = (ctx->columns - 2) / ctx->cells < cell ? (ctx->columns - 2) / ctx->cells : cell;
     ctx->description_column = typical < ctx->cell_width / 3 ? typical : ctx->cell_width / 3;
     int rows = ctx->history_cycling ? 5 : (int)((ctx->menu.total + (size_t)ctx->cells - 1) / (size_t)ctx->cells);
-    if (rows > (ctx->history ? 5 : ctx->descriptions ? 8 : 6)) rows = ctx->history ? 5 : ctx->descriptions ? 8 : 6;
+    if (rows > (ctx->history ? 5 : described ? 8 : 6)) rows = ctx->history ? 5 : described ? 8 : 6;
     if (rows > ctx->rows / 3) rows = ctx->rows / 3;
     if (rows < 1) rows = 1;
     ctx->list_rows = rows;
@@ -596,6 +612,7 @@ int binit_ed_picker(struct binit_context *ctx)
         paint_menu(ctx);
         int key = read_key(ctx);
         if (ctx->resized) break;
+        if (key == KEY_REFRESH) continue;
         if (ctx->delete_pending) {
             ctx->delete_pending = false;
             if (key == 'y') {

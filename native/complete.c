@@ -45,6 +45,22 @@ static void capture(char **matches, int count, int width)
     }
 }
 
+/* Ends the description lookup; a closed menu cancels it so no later menu takes its reply. */
+static void describe_end(struct binit_context *ctx, bool cancel)
+{
+    if (ctx->describing) {
+        binit_path_worker_hold(BINIT_PATH_OPTIONS, false);
+        if (cancel) binit_path_worker_cancel(BINIT_PATH_OPTIONS);
+        ctx->describing = false;
+    }
+    for (size_t i = 0; ctx->describe_names && i < ctx->menu.total; ++i) free(ctx->describe_names[i]);
+    free(ctx->describe_names);
+    free((void *)ctx->describe_fields);
+    ctx->describe_names = NULL;
+    ctx->describe_fields = NULL;
+    ctx->describe_field_count = 0;
+}
+
 void binit_ed_completion_cleanup(void *data)
 {
     struct binit_context *ctx = data;
@@ -52,6 +68,7 @@ void binit_ed_completion_cleanup(void *data)
         rl_getc_function = ctx->input_getc;
         rl_event_hook = ctx->input_event;
     }
+    describe_end(ctx, true);
     binit_ed_clear_panel(ctx);
     rl_completion_display_matches_hook = ctx->display;
     rl_completion_query_items = ctx->query_items;
@@ -340,16 +357,16 @@ static size_t option_pages(const struct binit_context *ctx, int start, char page
     return pages_found;
 }
 
-static char *worker_reply(const char *const *fields, size_t count, size_t required)
+static bool worker_send(const char *const *fields, size_t count, size_t required)
 {
     const char *manager = get_string_value("__binit_manager");
-    if (!manager || manager[0] != '/') return NULL;
+    if (!manager || manager[0] != '/') return false;
     char frame[2u + 16384u];
     size_t size = 2;
     for (size_t i = 0; i < count; ++i) {
         size_t length = strlen(fields[i]) + 1u;
         if (length > sizeof frame - size) {
-            if (i < required) return NULL;
+            if (i < required) return false;
             break;
         }
         memcpy(frame + size, fields[i], length);
@@ -357,7 +374,41 @@ static char *worker_reply(const char *const *fields, size_t count, size_t requir
     }
     frame[0] = (char)((size - 2u) & 255u);
     frame[1] = (char)((size - 2u) >> 8u);
-    if (binit_path_worker_start(BINIT_PATH_OPTIONS, manager, frame, size) < 0) return NULL;
+    return binit_path_worker_start(BINIT_PATH_OPTIONS, manager, frame, size) >= 0;
+}
+
+static char *checked_reply(char *reply, size_t length)
+{
+    reply[length] = '\0';
+    if (strlen(reply) == length) return reply;
+    free(reply);
+    return NULL;
+}
+
+/* Returns false while the reply is still on its way; otherwise the request is over and *reply
+   holds the reply, or NULL when it failed. */
+static bool worker_collect(char **reply)
+{
+    *reply = NULL;
+    char *buffer = malloc(65537u);
+    if (!buffer) {
+        binit_path_worker_cancel(BINIT_PATH_OPTIONS);
+        return true;
+    }
+    size_t length = 0;
+    int status = binit_path_worker_take(BINIT_PATH_OPTIONS, buffer, 65536u, &length);
+    if (!status) {
+        free(buffer);
+        return false;
+    }
+    if (status > 0) *reply = checked_reply(buffer, length);
+    else free(buffer);
+    return true;
+}
+
+/* Waits for the reply to a request just sent; a key press ends the wait. */
+static char *worker_wait(void)
+{
     char *reply = malloc(65537u);
     if (!reply) {
         binit_path_worker_close(BINIT_PATH_OPTIONS);
@@ -382,29 +433,44 @@ static char *worker_reply(const char *const *fields, size_t count, size_t requir
         free(reply);
         return NULL;
     }
-    reply[length] = '\0';
-    if (strlen(reply) != length) {
-        free(reply);
-        return NULL;
-    }
-    return reply;
+    return checked_reply(reply, length);
 }
 
-static const char *command_options(const struct binit_context *ctx, int start)
-{
+struct option_request {
     char pages[3][96];
-    size_t count = option_pages(ctx, start, pages);
-    if (!count) return NULL;
-    const char *help_fb = get_string_value("BINIT_HELP_FALLBACK");
-    bool use_help = help_fb && strcmp(help_fb, "1") == 0;
+    size_t count;
+    bool help;
     char key[sizeof option_cache[0].key];
-    snprintf(key, sizeof key, "%c|%.90s|%.90s|%.90s", use_help ? 'H' : 'O',
-             pages[0], count > 1 ? pages[1] : "", count > 2 ? pages[2] : "");
+};
+
+static bool option_request(const struct binit_context *ctx, int start, struct option_request *request)
+{
+    request->count = option_pages(ctx, start, request->pages);
+    if (!request->count) return false;
+    const char *help_fb = get_string_value("BINIT_HELP_FALLBACK");
+    request->help = help_fb && strcmp(help_fb, "1") == 0;
+    snprintf(request->key, sizeof request->key, "%c|%.90s|%.90s|%.90s", request->help ? 'H' : 'O', request->pages[0],
+             request->count > 1 ? request->pages[1] : "", request->count > 2 ? request->pages[2] : "");
+    return true;
+}
+
+static const char *cached_options(const char *key)
+{
     for (size_t i = 0; i < OPTION_CACHE; ++i)
         if (option_cache[i].list && !strcmp(option_cache[i].key, key)) return option_cache[i].list;
+    return NULL;
+}
+
+static bool send_options(const struct option_request *request)
+{
     const char *path = get_string_value("PATH"), *home = get_string_value("HOME");
-    const char *fields[] = {use_help ? "H" : "O", path ? path : "", home ? home : "", pages[0], pages[1], pages[2]};
-    char *reply = worker_reply(fields, 3u + count, 3u + count);
+    const char *fields[] = {request->help ? "H" : "O", path ? path : "", home ? home : "",
+                            request->pages[0], request->pages[1], request->pages[2]};
+    return worker_send(fields, 3u + request->count, 3u + request->count);
+}
+
+static const char *store_options(const char *key, char *reply)
+{
     if (reply && strncmp(reply, "O\n", 2) != 0) {
         free(reply);
         reply = NULL;
@@ -416,6 +482,15 @@ static const char *command_options(const struct binit_context *ctx, int start)
     snprintf(option_cache[slot].key, sizeof option_cache[slot].key, "%s", key);
     option_cache[slot].list = reply;
     return reply;
+}
+
+static const char *command_options(const struct binit_context *ctx, int start)
+{
+    struct option_request request;
+    if (!option_request(ctx, start, &request)) return NULL;
+    const char *list = cached_options(request.key);
+    if (list) return list;
+    return send_options(&request) ? store_options(request.key, worker_wait()) : NULL;
 }
 
 static const char *listed_text(const char *list, const char *name, size_t length, char *text, size_t size)
@@ -551,6 +626,31 @@ static void cache_summary(const char *name, const char *text)
     }
 }
 
+static void apply_summaries(struct binit_context *ctx, char *const *names, size_t total)
+{
+    const char **descriptions = calloc(ctx->menu.total, sizeof *descriptions);
+    size_t found = 0;
+    for (size_t i = 0; descriptions && i < total; ++i) {
+        const char *summary = names[i] ? cached_summary(names[i]) : NULL;
+        if (summary && *summary && (descriptions[i] = strdup(summary))) ++found;
+    }
+    if (!found) {
+        free(descriptions);
+        return;
+    }
+    ctx->descriptions = descriptions;
+    ctx->description_count = ctx->menu.total;
+    ctx->menu.notes = descriptions;
+}
+
+/* Key presses in the picker would cancel the request; the hold keeps it until the menu closes. */
+static void begin_describing(struct binit_context *ctx, char kind)
+{
+    ctx->describing = true;
+    ctx->describe_kind = kind;
+    binit_path_worker_hold(BINIT_PATH_OPTIONS, true);
+}
+
 static void describe_summaries(struct binit_context *ctx, const char *command)
 {
     size_t total = ctx->menu.total, prefix = command ? strlen(command) + 1u : 0;
@@ -586,49 +686,37 @@ static void describe_summaries(struct binit_context *ctx, const char *command)
         fields[0] = "W";
         fields[1] = path ? path : "";
         fields[2] = home ? home : "";
-        char *reply = worker_reply(fields, count, 4);
-        const char *list = reply && !strncmp(reply, "W\n", 2) ? reply + 2 : NULL;
-        size_t answered = 0;
-        for (size_t i = 3; list && i < count; ++i) {
-            char text[256];
-            const char *summary = listed_text(list, fields[i], strlen(fields[i]), text, sizeof text);
-            answered += summary != NULL;
-            cache_summary(fields[i], summary);
+        if (worker_send(fields, count, 4)) {
+            begin_describing(ctx, 'W');
+            snprintf(ctx->describe_family, sizeof ctx->describe_family, "%s", family);
+            ctx->describe_names = names;
+            ctx->describe_fields = fields;
+            ctx->describe_field_count = count;
+            return;
         }
-        if (list && command && !answered) cache_summary(family, NULL);
-        free(reply);
     }
-    const char **descriptions = calloc(ctx->menu.total, sizeof *descriptions);
-    size_t found = 0;
-    for (size_t i = 0; descriptions && i < total; ++i) {
-        const char *summary = names[i] ? cached_summary(names[i]) : NULL;
-        if (summary && *summary && (descriptions[i] = strdup(summary))) ++found;
-    }
+    apply_summaries(ctx, names, total);
     for (size_t i = 0; names && i < total; ++i) free(names[i]);
     free(names);
     free(fields);
-    if (!found) {
-        free(descriptions);
-        return;
-    }
-    ctx->descriptions = descriptions;
-    ctx->description_count = ctx->menu.total;
-    ctx->menu.notes = descriptions;
 }
 
-static void describe_candidates(struct binit_context *ctx)
+static void store_summaries(const char *const *fields, size_t count, const char *family, char *reply)
 {
-    int start = word_start(ctx->line, ctx->point);
-    struct binit_command_context words;
-    if (!ctx->menu.total || !binit_analyze_command(ctx->line, strlen(ctx->line), (size_t)start,
-                                                   binit_ed_alias_lookup, binit_ed_extra_precommands(), &words)) return;
-    if (ctx->line[start] != '-') {
-        if (takes_processes(words.command)) describe_processes(ctx);
-        else if (words.command_position) describe_summaries(ctx, NULL);
-        else if (words.command[0] && !words.arg_count && !ctx->filenames) describe_summaries(ctx, words.command);
-        return;
+    const char *list = reply && !strncmp(reply, "W\n", 2) ? reply + 2 : NULL;
+    size_t answered = 0;
+    for (size_t i = 3; list && i < count; ++i) {
+        char text[256];
+        const char *summary = listed_text(list, fields[i], strlen(fields[i]), text, sizeof text);
+        answered += summary != NULL;
+        cache_summary(fields[i], summary);
     }
-    const char *list = command_options(ctx, start);
+    if (list && *family && !answered) cache_summary(family, NULL);
+    free(reply);
+}
+
+static void describe_options(struct binit_context *ctx, const char *list)
+{
     if (!list || !*list) return;
     const char **descriptions = calloc(ctx->menu.total, sizeof *descriptions);
     if (!descriptions) return;
@@ -645,6 +733,44 @@ static void describe_candidates(struct binit_context *ctx)
     ctx->descriptions = descriptions;
     ctx->description_count = ctx->menu.total;
     ctx->menu.notes = descriptions;
+}
+
+/* Cached descriptions apply now; a lookup is only sent here, and the picker applies its reply. */
+static void describe_candidates(struct binit_context *ctx)
+{
+    int start = word_start(ctx->line, ctx->point);
+    struct binit_command_context words;
+    if (!ctx->menu.total || !binit_analyze_command(ctx->line, strlen(ctx->line), (size_t)start,
+                                                   binit_ed_alias_lookup, binit_ed_extra_precommands(), &words)) return;
+    if (ctx->line[start] != '-') {
+        if (takes_processes(words.command)) describe_processes(ctx);
+        else if (words.command_position) describe_summaries(ctx, NULL);
+        else if (words.command[0] && !words.arg_count && !ctx->filenames) describe_summaries(ctx, words.command);
+        return;
+    }
+    struct option_request request;
+    if (!option_request(ctx, start, &request)) return;
+    const char *list = cached_options(request.key);
+    if (list) describe_options(ctx, list);
+    else if (send_options(&request)) {
+        begin_describing(ctx, 'O');
+        snprintf(ctx->describe_key, sizeof ctx->describe_key, "%s", request.key);
+    }
+}
+
+/* Applies the lookup's reply once it has come; true when the menu needs a repaint. */
+bool binit_ed_describe_poll(struct binit_context *ctx)
+{
+    char *reply;
+    if (!ctx->describing || !worker_collect(&reply)) return false;
+    if (ctx->describe_kind == 'O') describe_options(ctx, store_options(ctx->describe_key, reply));
+    else {
+        store_summaries(ctx->describe_fields, ctx->describe_field_count, ctx->describe_family, reply);
+        apply_summaries(ctx, ctx->describe_names, ctx->menu.total);
+    }
+    describe_end(ctx, false);
+    if (ctx->descriptions) binit_menu_refilter(&ctx->menu);
+    return true;
 }
 
 static bool options_menu(struct binit_context *ctx)
@@ -816,6 +942,7 @@ restart:;
         rl_mark = ctx->mark;
         if (!ctx->typed_line) describe_candidates(ctx);
         int selected = enabled ? binit_ed_picker(ctx) : 0;
+        describe_end(ctx, true);
         rl_point = ctx->point;
         rl_mark = ctx->mark;
         if (selected <= 0) binit_ed_restore_typed_line(ctx);

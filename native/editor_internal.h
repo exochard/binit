@@ -59,7 +59,7 @@
 
 enum binit_key {
     KEY_UP = 256, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_BACKWARD,
-    KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_REPLAY
+    KEY_HOME, KEY_END, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_REPLAY, KEY_REFRESH
 };
 
 enum binit_history_scope {
@@ -124,6 +124,14 @@ struct binit_context {
     const char **descriptions;
     size_t description_count;
     char **option_values;
+    /* A description lookup in flight while the menu is open; its reply fills descriptions. */
+    bool describing;
+    char describe_kind;
+    char describe_key[300];
+    char describe_family[100];
+    char **describe_names;
+    const char **describe_fields;
+    size_t describe_field_count;
 };
 
 struct binit_binding {
@@ -257,6 +265,7 @@ int binit_ed_picker(struct binit_context *ctx);
 /* complete.c */
 int binit_ed_native_complete(int count, int key);
 void binit_ed_completion_cleanup(void *data);
+bool binit_ed_describe_poll(struct binit_context *ctx);
 int binit_ed_enable_menu(void);
 void binit_ed_disable_menu(void);
 bool binit_ed_menu_enabled(void);

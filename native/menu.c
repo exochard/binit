@@ -200,6 +200,12 @@ void binit_menu_backspace(struct binit_menu *menu)
     filter(menu);
 }
 
+/* Applies the query again after values or notes changed; the selected value stays selected while it matches. */
+void binit_menu_refilter(struct binit_menu *menu)
+{
+    filter(menu);
+}
+
 void binit_menu_clear(struct binit_menu *menu)
 {
     menu->query[0] = '\0';

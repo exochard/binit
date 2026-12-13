@@ -28,6 +28,7 @@ void binit_menu_free(struct binit_menu *);
 bool binit_menu_append(struct binit_menu *, unsigned char);
 void binit_menu_backspace(struct binit_menu *);
 void binit_menu_clear(struct binit_menu *);
+void binit_menu_refilter(struct binit_menu *);
 void binit_menu_move(struct binit_menu *, ptrdiff_t);
 void binit_menu_grid_move(struct binit_menu *, int, int, size_t);
 size_t binit_menu_choice(const struct binit_menu *);

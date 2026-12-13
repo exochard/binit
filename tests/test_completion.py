@@ -174,7 +174,8 @@ class CompletionTests(unittest.TestCase):
     def test_debug_stdout_does_not_hide_the_native_builtin(self):
         with Session(framework=True, extra="set -T\ntrap 'printf \"TRACE:%s\\n\" \"$BASH_COMMAND\"' DEBUG\n") as session:
             session.send("binit completion\n")
-            session.wait(lambda: "menu          on" in session.text)
+            # The traced prompt can scroll the answer off the screen, so read the transcript.
+            session.wait(lambda: b"menu          on" in session.transcript)
             session.open()
 
     def test_missing_cursor_reply_preserves_input_received_during_probe(self):
@@ -355,7 +356,7 @@ class CompletionTests(unittest.TestCase):
                            f"cat <<'EOF'\n{page}EOF\n")
             man.chmod(0o700)
             session.open("described_cmd --")
-            self.assertIn("--alpha  the first letter", session.text)
+            session.wait(lambda: "--alpha  the first letter" in session.text)
             self.assertIn("--beta   the second letter", session.text)
             self.assertIn("--gamma", session.text)
             # The filter searches descriptions too.
@@ -381,7 +382,7 @@ class CompletionTests(unittest.TestCase):
             for line in ("sudo -u root plain_cmd --ver", "s plain_cmd --ver"):
                 session.send(b"\x15")
                 session.open(line)
-                self.assertIn("--verbose  say more", session.text)
+                session.wait(lambda: "--verbose  say more" in session.text)
                 session.send(b"\x1b")
                 session.wait(lambda: not session.panel)
             session.send(b"\x15tool_cmd -C dir sub --d\t")
@@ -407,13 +408,13 @@ class CompletionTests(unittest.TestCase):
                               "esac; done; exit 16\n")
             whatis.chmod(0o700)
             session.open("zzbinit-")
-            self.assertRegex(session.text, r"zzbinit-one +the first tool")
+            session.wait(lambda: re.search(r"zzbinit-one +the first tool", session.text))
             self.assertRegex(session.text, r"zzbinit-two +the second tool")
             session.send(b"\x1b")
             session.wait(lambda: not session.panel)
             session.send(b"\x15")
             session.open("svc_cmd ")
-            self.assertIn("start  begin the service", session.text)
+            session.wait(lambda: "start  begin the service" in session.text)
             self.assertRegex(session.text, r"(?m)^  stop *$")
             # Each name is looked up once, and a command whose arguments have no pages only once.
             for line in ("zzbinit-", "svc_cmd ", "host_cmd ", "host_cmd "):
@@ -421,8 +422,86 @@ class CompletionTests(unittest.TestCase):
                 session.wait(lambda: not session.panel)
                 session.send(b"\x15")
                 session.open(line)
+                session.wait(lambda: "describing" not in session.text)
             self.assertRegex(session.text, r"zzbinit|alpha")
             self.assertEqual(len(calls.read_text().splitlines()), 3)
+
+    def slow_manual_session(self):
+        manager = shlex.quote(str(terminal.BINARY.resolve()))
+        extra = (f"__binit_manager={manager}\nPATH=$PWD/bin:$PATH\n"
+                 "complete -W '--alpha --beta --gamma' described_cmd\n")
+        session = Session(extra=extra, values=0)
+        tools = session.directory / "bin"
+        tools.mkdir()
+        man = tools / "man"
+        man.write_text("#!/bin/sh\nsleep 0.4\ncat <<'EOF'\nOPTIONS\n       --alpha\n              the first letter\n\n"
+                       "       --beta  the second letter\n\n       --gamma\n              the third letter\nEOF\n")
+        man.chmod(0o700)
+        return session
+
+    @staticmethod
+    def panel_layout(session):
+        rows = session.screen.display
+        places = {name: next((i, row.find(name)) for i, row in enumerate(rows) if name in row)
+                  for name in ("--alpha", "--beta", "--gamma")}
+        state = next(i for i, row in enumerate(rows) if re.search(r"\d+/\d+", row))
+        return places, state, sum(1 for row in rows if row.strip())
+
+    def test_options_menu_opens_before_slow_descriptions_and_keeps_its_layout(self):
+        with self.slow_manual_session() as session:
+            session.open("described_cmd --")
+            self.assertNotIn("the first letter", session.text)
+            self.assertIn("1/3  describing", session.text)
+            before = self.panel_layout(session)
+            session.wait(lambda: "--alpha  the first letter" in session.text)
+            self.assertIn("--beta   the second letter", session.text)
+            self.assertNotIn("describing", session.text)
+            self.assertEqual(self.panel_layout(session), before)
+
+    def test_slow_descriptions_keep_the_selection_and_the_filter(self):
+        with self.slow_manual_session() as session:
+            session.open("described_cmd --")
+            session.send(b"\t\t")
+            session.wait(lambda: "▸ --gamma" in session.text)
+            self.assertNotIn("the third letter", session.text)
+            session.wait(lambda: "the third letter" in session.text)
+            self.assertIn("▸ --gamma", session.text)
+            self.assertIn("3/3", session.text)
+            session.send(b"\r")
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], "described_cmd --gamma ")
+        with self.slow_manual_session() as session:
+            session.open("described_cmd --")
+            session.send(b"/second")
+            session.wait(lambda: "no matches" in session.text)
+            self.assertIn("describing", session.text)
+            session.wait(lambda: "1/1" in session.text)
+            self.assertIn("--beta   the second letter", session.text)
+            self.assertNotIn("--alpha", session.text)
+
+    def test_closing_the_menu_before_slow_descriptions_cancels_them(self):
+        with self.slow_manual_session() as session:
+            session.open("described_cmd --")
+            self.assertIn("describing", session.text)
+            session.send(b"\x1b")
+            session.wait(lambda: not session.panel)
+            session.pump(.6)
+            self.assertNotIn("the first letter", session.text)
+            self.assertEqual(session.capture(), (len("described_cmd --"), "described_cmd --"))
+            session.send(b"\t")
+            session.wait(lambda: session.panel)
+            session.wait(lambda: "--alpha  the first letter" in session.text)
+        with self.slow_manual_session() as session:
+            session.open("described_cmd --")
+            self.assertIn("describing", session.text)
+            session.send(b"\x03")
+            session.wait(lambda: not session.panel and session.text.count("READY>") >= 2)
+            session.pump(.6)
+            self.assertNotIn("the first letter", session.text)
+            session.send("printf 'ok-%s\\n' $((1+1))\r")
+            session.wait(lambda: "ok-2" in session.text)
+            session.open("described_cmd --")
+            session.wait(lambda: "--alpha  the first letter" in session.text)
 
     def test_process_ids_show_their_command_line(self):
         extra = "sleep 20 & sleeper=$!\ncomplete -W '$sleeper $$ %1' kill\n"

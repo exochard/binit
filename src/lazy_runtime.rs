@@ -20,6 +20,7 @@ const EAGER: &[&str] = &[
     "__binit_has_completion",
     "__binit_call",
     "__binit_prompt_dispatch",
+    "__binit_prompt_render",
     "__binit_first_prompt_work",
     "__binit_wait_arm",
 ];

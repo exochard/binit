@@ -13,7 +13,8 @@ static int print_capabilities(WORD_LIST *args)
 {
     static const char *const list[] = {
         "menu", "suggestions", "suggestion-options", "history", "history-context",
-        "abbreviations", "keys", "wait", "poll", "effects", "prompt-worker", "report",
+        "abbreviations", "keys", "wait", "poll", "effects", "prompt-worker", "prompt-notify",
+        "prompt-git-status", "report",
 #ifdef BINIT_HIGHLIGHT
         "highlighting", "highlight-options",
 #endif

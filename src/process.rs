@@ -377,16 +377,15 @@ fn prompt_output(
     }
     let mut bytes = Vec::new();
     let mut buffer = [0; PROMPT_OUTPUT_LIMIT + 1];
-    let exit_fd = if cancel_fd < 0 {
-        // When stdout closes before the child exits, a pidfd lets poll wait for both events.
+    // When stdout closes before the child exits, a pidfd lets poll wait for both events
+    // instead of checking the exit every 10 ms.
+    let exit_fd = {
         let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
         if descriptor >= 0 {
             Some(unsafe { OwnedFd::from_raw_fd(descriptor as RawFd) })
         } else {
             None
         }
-    } else {
-        None
     };
     let mut eof = false;
     let mut exited = false;
@@ -524,6 +523,33 @@ pub(super) fn capture_prompt(
         return Err(io::Error::from(io::ErrorKind::InvalidData).into());
     }
     Ok(bytes.filter(|bytes| status.success() && !bytes.contains(&0)))
+}
+
+/// Runs one Git query of the daemon's status scan: as `capture_prompt`, but the output may hold
+/// NUL bytes and comes back with the exit code. `None` means cancelled, timed out or too long.
+pub(super) fn capture_status(
+    mut command: Command,
+    deadline: Instant,
+    cancel_fd: RawFd,
+    limit: usize,
+) -> Result<Option<(i32, Vec<u8>)>> {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    prompt_permissions(&mut command);
+    let mut child = command.spawn()?;
+    let mut group = OwnedGroup(Some(child.id() as libc::pid_t));
+    let result = prompt_output(
+        child.stdout.take().expect("piped stdout"),
+        child.id(),
+        deadline,
+        cancel_fd,
+        limit,
+    );
+    group.stop();
+    let status = child.wait()?;
+    Ok(result?.map(|bytes| (status.code().unwrap_or(-1), bytes)))
 }
 
 pub(super) fn capture_prompt_output(

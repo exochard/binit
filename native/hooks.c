@@ -113,14 +113,15 @@ int binit_ed_delegate_binding(struct binit_binding *owned, size_t count, int n, 
 
 static bool reply_in_flight(void)
 {
-    return binit_path_worker_in_flight(BINIT_PATH_HIGHLIGHT) || binit_path_worker_in_flight(BINIT_PATH_SUGGESTION);
+    return binit_path_worker_in_flight(BINIT_PATH_HIGHLIGHT) || binit_path_worker_in_flight(BINIT_PATH_SUGGESTION) ||
+           binit_prompt_worker_notify_pending();
 }
 
 /* While a reply is in flight Readline's select gets a zero timeout, so the poll
-   hook runs at once and waits on the terminal and the daemon together. */
+   hook runs at once and waits on the terminal, the daemon and notified workers together. */
 static void update_fast_poll(void)
 {
-    bool on = fast_poll_highlight || fast_poll_suggestion;
+    bool on = fast_poll_highlight || fast_poll_suggestion || binit_prompt_worker_notify_pending();
     if (on) {
         int previous = rl_set_keyboard_input_timeout(reply_in_flight() ? 0 : BINIT_FAST_POLL_US);
         if (saved_keyboard_timeout < 0) saved_keyboard_timeout = previous;
@@ -133,6 +134,15 @@ static void update_fast_poll(void)
 void binit_ed_update_fast_poll(void)
 {
     update_fast_poll();
+}
+
+/* The longest the idle hook waits for a reply: the fast-poll interval while the line
+   waits for a lookup, Readline's own timeout while only a prompt worker runs. */
+static int reply_wait_ms(void)
+{
+    if (fast_poll_highlight || fast_poll_suggestion) return BINIT_FAST_POLL_US / 1000;
+    int timeout = saved_keyboard_timeout > 0 ? saved_keyboard_timeout : 100000;
+    return timeout / 1000 > 0 ? timeout / 1000 : 1;
 }
 
 /* True when a key is already waiting, so work for the current line would be stale at once. */
@@ -190,7 +200,7 @@ static void history_deprep(void)
         return;
     }
     history_deprep_running = true;
-    binit_prompt_worker_input();
+    binit_prompt_worker_line_end();
     binit_ed_release_job_notices();
     binit_ed_highlight_line_end();
     binit_ed_shared_history_mark_due();
@@ -226,7 +236,7 @@ void binit_ed_deprep_install(void)
 void binit_ed_deprep_release(void)
 {
     if (!history_deprep_active || binit_ed_suggestions_enabled() || binit_ed_history_enabled() ||
-        binit_ed_highlighting_enabled() || wait_edit_armed) return;
+        binit_ed_highlighting_enabled() || wait_edit_armed || binit_ed_prompt_poll()) return;
     if (rl_deprep_term_function == history_deprep) {
         rl_deprep_term_function = history_previous_deprep;
         history_previous_deprep = NULL;
@@ -440,10 +450,11 @@ static int poll_hook(void)
     if (previous_event_hook && previous_event_hook != poll_hook) previous_event_hook();
     if (!input) {
         if (!binit_ed_active && !(interrupt_state || terminating_signal) && !RL_ISSTATE(RL_STATE_MACROINPUT))
-            binit_path_worker_wait_reply(BINIT_FAST_POLL_US / 1000);
+            binit_path_worker_wait_reply(reply_wait_ms());
         binit_ed_refresh_highlighting();
         binit_ed_refresh_completion_suggestion();
         if (binit_ed_suggestions_enabled()) binit_ed_refresh_path_suggestion();
+        binit_ed_refresh_prompt();
     }
     poll_running = false;
     update_fast_poll();
@@ -504,7 +515,8 @@ void binit_ed_remove_poll_hook(void)
 
 void binit_ed_maybe_remove_poll_hook(void)
 {
-    if (!binit_ed_suggestion_poll() && !binit_ed_highlighting_poll() && !poll_explicit && !binit_ed_notice_poll())
+    if (!binit_ed_suggestion_poll() && !binit_ed_highlighting_poll() && !poll_explicit && !binit_ed_notice_poll() &&
+        !binit_ed_prompt_poll())
         binit_ed_remove_poll_hook();
 }
 

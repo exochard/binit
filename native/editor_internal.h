@@ -180,6 +180,8 @@ void binit_ed_set_fast_poll_highlight(bool on);
 void binit_ed_set_fast_poll_suggestion(bool on);
 void binit_ed_update_fast_poll(void);
 bool binit_ed_input_waiting(void);
+void binit_ed_refresh_prompt(void);
+bool binit_ed_prompt_poll(void);
 rl_voidfunc_t **binit_ed_editor_display_slot(void);
 void binit_ed_install_editor_display(void);
 void binit_ed_remove_editor_display(void);

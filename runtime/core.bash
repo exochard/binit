@@ -566,6 +566,13 @@ __binit_prompt_dispatch() {
         for __binit_prompt_dispatch_callback in "${__binit_directory_hooks[@]}"; do __binit_call "$__binit_prompt_dispatch_callback"; done
     fi
     for __binit_prompt_dispatch_callback in "${__binit_prompt_hooks[@]}"; do __binit_call "$__binit_prompt_dispatch_callback"; done
+    __binit_prompt_render
+    return "$__binit_prompt_dispatch_status"
+}
+
+# Joins the prompt segments into BINIT_PROMPT_TEXT, which PS1 expands.
+__binit_prompt_render() {
+    local __binit_prompt_dispatch_id __binit_prompt_dispatch_value
     BINIT_PROMPT_TEXT=''
     local __binit_prompt_fmt=${BINIT_PROMPT_SEGMENT_FORMAT-'[%s]'}
     local __binit_prompt_sep=${BINIT_PROMPT_SEPARATOR-' '}
@@ -588,7 +595,17 @@ __binit_prompt_dispatch() {
         fi
         BINIT_PROMPT_TEXT+="${__binit_prompt_part}${__binit_prompt_sep}"
     done
-    return "$__binit_prompt_dispatch_status"
+}
+
+# Runs a prompt worker's callback when its result arrives while the line is edited, then joins
+# the segments again; the native module redraws the prompt in place when the text changed.
+__binit_prompt_refresh() {
+    local __binit_refresh_saved=$__binit_callback_owner
+    [[ -n ${2-} && ${__binit_state[$2]-} == loaded ]] && declare -F -- "$1" >/dev/null || return 0
+    __binit_callback_owner=$2
+    if "$1" "$BINIT_LAST_STATUS" "$PWD"; then :; else :; fi
+    __binit_callback_owner=$__binit_refresh_saved
+    __binit_prompt_render
 }
 
 # Loads every pending wait plugin in line order. The Readline hook of the

@@ -6,12 +6,19 @@
 int binit_prompt_worker(WORD_LIST *arguments);
 void binit_prompt_worker_input(void);
 void binit_prompt_worker_close(void);
+void binit_prompt_worker_line_end(void);
+bool binit_prompt_worker_notify_pending(void);
+bool binit_prompt_worker_notice_ready(void);
+bool binit_prompt_worker_take_notice(char *command, size_t size);
+/* Implemented by the editor: keeps its idle hook running while a notified worker is pending. */
+void binit_ed_prompt_notice_armed(void);
 
 enum binit_path_channel {
     BINIT_PATH_HIGHLIGHT = 0,
     BINIT_PATH_SUGGESTION = 1,
     BINIT_PATH_OPTIONS = 2,
-    BINIT_PATH_RPC = 3
+    BINIT_PATH_RPC = 3,
+    BINIT_PATH_GIT_STATUS = 4
 };
 
 int binit_path_worker_start(enum binit_path_channel channel, const char *manager, const char *request, size_t size);

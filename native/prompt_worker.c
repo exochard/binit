@@ -34,11 +34,20 @@
 
 static void write_le32(unsigned char *p, uint32_t v);
 static void daemon_check_fork(void);
+static void daemon_drain(void);
+static void daemon_send_cancel(uint32_t req_id);
 
 struct prompt_slot {
     char name[32];
     int connection;
     bool cancelled, ready;
+    /* A notified slot outlives key presses; its callback runs when the result arrives at the prompt. */
+    bool notify;
+    int command_number;
+    char callback[64], owner[65];
+    /* A daemon-backed slot waits for a Git status reply instead of a worker process. */
+    bool daemon;
+    uint32_t req_id;
     size_t used;
     char data[RESULT_LIMIT + 1u];
     char *directory, *generation;
@@ -65,6 +74,7 @@ static char highlight_reply[BINIT_HIGHLIGHT_TOKENS + 1u];
 static char suggestion_reply[1025];
 static char options_reply[65537];
 static char rpc_reply[65537];
+static char status_reply[RESULT_LIMIT + 1u];
 
 static struct path_channel {
     uint32_t req_id;
@@ -77,6 +87,7 @@ static struct path_channel {
     [BINIT_PATH_SUGGESTION] = {.capacity = sizeof suggestion_reply, .data = suggestion_reply},
     [BINIT_PATH_OPTIONS] = {.capacity = sizeof options_reply, .data = options_reply},
     [BINIT_PATH_RPC] = {.capacity = sizeof rpc_reply, .data = rpc_reply},
+    [BINIT_PATH_GIT_STATUS] = {.capacity = sizeof status_reply, .data = status_reply},
 };
 
 static void ensure_slots_init(void)
@@ -84,6 +95,7 @@ static void ensure_slots_init(void)
     if (prompt_slots_initialized) return;
     for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
         prompt_slots[i].connection = -1;
+        prompt_slots[i].command_number = -1;
         prompt_slots[i].name[0] = '\0';
     }
     strcpy(prompt_slots[0].name, "default");
@@ -122,15 +134,24 @@ static const char *value(const char *name)
     return text ? text : "";
 }
 
-static void update_input_hook(void)
+static bool slot_running(const struct prompt_slot *slot)
+{
+    return slot->connection >= 0 || slot->daemon;
+}
+
+/* Only a new request installs the key hook. A cancel or a read can run from inside a picker
+   that swapped in its own reader, and installing over that reader would make the two call
+   each other forever; those paths only remove the hook. */
+static void set_input_hook(bool install)
 {
     ensure_slots_init();
     bool waiting = false;
     for (size_t i = 0; i < PROMPT_SLOTS; ++i)
-        waiting |= prompt_slots[i].connection >= 0 && !prompt_slots[i].cancelled;
+        waiting |= slot_running(&prompt_slots[i]) && !prompt_slots[i].cancelled;
     for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i)
         waiting |= path_channels[i].pending && !path_channels[i].cancelled;
     if (waiting && rl_getc_function) {
+        if (!install) return;
         if (rl_getc_function != prompt_getc) {
             previous_getc = rl_getc_function;
             rl_getc_function = prompt_getc;
@@ -140,11 +161,24 @@ static void update_input_hook(void)
     }
 }
 
+static void update_input_hook(void)
+{
+    set_input_hook(false);
+}
+
 static void close_slot(struct prompt_slot *slot)
 {
     if (slot->connection >= 0) close(slot->connection);
+    if (slot->daemon && path_channels[BINIT_PATH_GIT_STATUS].req_id == slot->req_id) {
+        if (path_channels[BINIT_PATH_GIT_STATUS].pending && !path_channels[BINIT_PATH_GIT_STATUS].ready)
+            daemon_send_cancel(slot->req_id);
+        binit_path_worker_close(BINIT_PATH_GIT_STATUS);
+    }
+    slot->daemon = false;
     slot->connection = -1;
-    slot->ready = slot->cancelled = false;
+    slot->ready = slot->cancelled = slot->notify = false;
+    slot->command_number = -1;
+    slot->callback[0] = slot->owner[0] = '\0';
     slot->used = 0;
     free(slot->directory);
     free(slot->generation);
@@ -193,8 +227,36 @@ void binit_prompt_worker_close(void)
     update_input_hook();
 }
 
+static void collect_daemon_slot(struct prompt_slot *slot)
+{
+    struct path_channel *channel = &path_channels[BINIT_PATH_GIT_STATUS];
+    daemon_drain();
+    if (!channel->pending || channel->req_id != slot->req_id || channel->cancelled ||
+        (!channel->ready && daemon_fd < 0)) {
+        if (channel->req_id == slot->req_id) binit_path_worker_close(BINIT_PATH_GIT_STATUS);
+        slot->daemon = false;
+        update_input_hook();
+        return;
+    }
+    if (!channel->ready) return;
+    bool valid = channel->status == 0 && channel->used && channel->used <= RESULT_LIMIT &&
+                 !memchr(channel->data, '\0', channel->used);
+    if (valid) {
+        memcpy(slot->data, channel->data, channel->used);
+        slot->used = channel->used;
+        slot->data[slot->used] = '\0';
+    }
+    slot->ready = valid && !slot->cancelled;
+    slot->daemon = false;
+    binit_path_worker_close(BINIT_PATH_GIT_STATUS);
+}
+
 static void collect_slot(struct prompt_slot *slot)
 {
+    if (slot->daemon) {
+        collect_daemon_slot(slot);
+        return;
+    }
     while (slot->connection >= 0) {
         ssize_t count = read(slot->connection, slot->data + slot->used, sizeof(slot->data) - slot->used);
         if (count > 0) {
@@ -214,13 +276,14 @@ static void collect_slot(struct prompt_slot *slot)
     }
 }
 
-void binit_prompt_worker_input(void)
+static void cancel_requests(bool keep_notified)
 {
     int saved_errno = errno;
     ensure_slots_init();
     for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
         struct prompt_slot *slot = &prompt_slots[i];
-        if (slot->connection >= 0 && !slot->cancelled) {
+        if (keep_notified && slot->notify) continue;
+        if (slot_running(slot) && !slot->cancelled) {
             collect_slot(slot);
             if (slot->connection >= 0) {
                 (void)shutdown(slot->connection, SHUT_WR);
@@ -230,22 +293,69 @@ void binit_prompt_worker_input(void)
     }
     /* Cancel in-flight daemon lookups by notifying the daemon and marking the channel cancelled. */
     daemon_check_fork();
+    bool keep_status = false;
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i)
+        keep_status |= keep_notified && prompt_slots[i].notify && prompt_slots[i].daemon;
     for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i) {
+        if (keep_status && i == BINIT_PATH_GIT_STATUS) continue;
         if (path_channels[i].pending && !path_channels[i].cancelled) {
             path_channels[i].cancelled = true;
-            if (daemon_fd >= 0) {
-                unsigned char frame[11];
-                write_le32(frame, 7u);
-                write_le32(frame + 4, path_channels[i].req_id);
-                frame[8] = (unsigned char)DAEMON_CHANNEL_CANCEL;
-                frame[9] = 0;
-                frame[10] = 0;
-                (void)send(daemon_fd, frame, sizeof frame, MSG_NOSIGNAL | MSG_DONTWAIT);
-            }
+            daemon_send_cancel(path_channels[i].req_id);
         }
     }
     update_input_hook();
     errno = saved_errno;
+}
+
+void binit_prompt_worker_input(void)
+{
+    cancel_requests(true);
+}
+
+/* The accepted or abandoned line ends every request, notified ones included:
+   a result computed before the command runs would describe the old state. */
+void binit_prompt_worker_line_end(void)
+{
+    cancel_requests(false);
+}
+
+bool binit_prompt_worker_notify_pending(void)
+{
+    ensure_slots_init();
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i)
+        if (prompt_slots[i].notify && slot_running(&prompt_slots[i]) && !prompt_slots[i].cancelled) return true;
+    return false;
+}
+
+/* Reads finished notified workers and writes the refresh command for one that is ready, once. */
+bool binit_prompt_worker_take_notice(char *command, size_t size)
+{
+    ensure_slots_init();
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
+        struct prompt_slot *slot = &prompt_slots[i];
+        if (!slot->notify) continue;
+        if (slot_running(slot)) collect_slot(slot);
+        if (slot_running(slot)) continue;
+        slot->notify = false;
+        if (!slot->ready || slot->command_number != current_command_number) {
+            close_slot(slot);
+            continue;
+        }
+        int written = snprintf(command, size, "__binit_prompt_refresh %s %s", slot->callback, slot->owner);
+        if (written > 0 && (size_t)written < size) return true;
+    }
+    return false;
+}
+
+bool binit_prompt_worker_notice_ready(void)
+{
+    ensure_slots_init();
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
+        struct prompt_slot *slot = &prompt_slots[i];
+        if (slot->notify && slot_running(slot)) collect_slot(slot);
+        if (slot->notify && !slot_running(slot)) return true;
+    }
+    return false;
 }
 
 static int prompt_getc(FILE *stream)
@@ -435,6 +545,18 @@ static bool daemon_send_all(const unsigned char *buf, size_t len)
     return true;
 }
 
+static void daemon_send_cancel(uint32_t req_id)
+{
+    if (daemon_fd < 0) return;
+    unsigned char frame[11];
+    write_le32(frame, 7u);
+    write_le32(frame + 4, req_id);
+    frame[8] = (unsigned char)DAEMON_CHANNEL_CANCEL;
+    frame[9] = 0;
+    frame[10] = 0;
+    (void)send(daemon_fd, frame, sizeof frame, MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
 static int daemon_dispatch(enum binit_path_channel index, const char *manager,
                            const char *payload, size_t payload_len)
 {
@@ -471,7 +593,7 @@ static int daemon_dispatch(enum binit_path_channel index, const char *manager,
             ch->cancelled = false;
             ch->status = 0;
             ch->used = 0;
-            update_input_hook();
+            set_input_hook(true);
             return 0;
         }
         daemon_close_fd();
@@ -509,20 +631,37 @@ bool binit_path_worker_in_flight(enum binit_path_channel index)
 int binit_path_worker_wait_reply(int ms)
 {
     daemon_check_fork();
+    ensure_slots_init();
     bool waiting = false;
     for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i)
         waiting |= i != BINIT_PATH_RPC && binit_path_worker_in_flight((enum binit_path_channel)i);
-    if (!waiting || ms <= 0 || rl_pending_input || !rl_instream) return 0;
+    struct pollfd events[2u + PROMPT_SLOTS];
+    struct prompt_slot *watched[2u + PROMPT_SLOTS] = {0};
+    nfds_t count = 0;
+    if (!rl_instream || rl_pending_input || ms <= 0) return 0;
+    events[count++] = (struct pollfd){.fd = fileno(rl_instream), .events = POLLIN};
+    if (waiting) events[count++] = (struct pollfd){.fd = daemon_fd, .events = POLLIN};
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
+        struct prompt_slot *slot = &prompt_slots[i];
+        if (!slot->notify || slot->connection < 0 || slot->cancelled) continue;
+        watched[count] = slot;
+        events[count++] = (struct pollfd){.fd = slot->connection, .events = POLLIN};
+    }
+    if (count == 1) return 0;
     int saved_errno = errno;
-    struct pollfd events[2] = {
-        {.fd = fileno(rl_instream), .events = POLLIN},
-        {.fd = daemon_fd, .events = POLLIN},
-    };
     int ready = 0;
-    if (poll(events, 2, ms) > 0 && events[1].revents) {
-        daemon_drain();
-        for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i)
-            ready |= path_channels[i].pending && path_channels[i].ready;
+    if (poll(events, count, ms) > 0 && !events[0].revents) {
+        for (nfds_t i = 1; i < count; ++i) {
+            if (!events[i].revents) continue;
+            if (watched[i]) {
+                collect_slot(watched[i]);
+                ready |= watched[i]->connection < 0;
+            } else {
+                daemon_drain();
+                for (size_t j = 0; j < sizeof path_channels / sizeof *path_channels; ++j)
+                    ready |= path_channels[j].pending && path_channels[j].ready;
+            }
+        }
     }
     errno = saved_errno;
     return ready;
@@ -624,14 +763,14 @@ static bool hold_input(int input, struct termios *saved)
 static void await_slot(struct prompt_slot *slot, const struct timespec *deadline, bool stop_on_input)
 {
     collect_slot(slot);
-    if (slot->connection < 0) return;
+    if (!slot_running(slot)) return;
     int input = fileno(rl_instream ? rl_instream : stdin);
     struct termios saved;
     bool held = hold_input(input, &saved);
-    while (slot->connection >= 0 && !interrupt_state && !terminating_signal) {
+    while (slot_running(slot) && !interrupt_state && !terminating_signal) {
         long left = milliseconds_left(deadline);
         if (left <= 0) break;
-        struct pollfd watched[2] = {{slot->connection, POLLIN, 0}, {input, POLLIN, 0}};
+        struct pollfd watched[2] = {{slot->daemon ? daemon_fd : slot->connection, POLLIN, 0}, {input, POLLIN, 0}};
         if (poll(watched, stop_on_input ? 2 : 1, (int)left) < 0 && errno != EINTR) break;
         if (stop_on_input && watched[1].revents) break;
         if (watched[0].revents) collect_slot(slot);
@@ -651,20 +790,62 @@ static bool parse_slot_arg(WORD_LIST **args, const char **slot_name)
     return true;
 }
 
+/* Sends the shell's Git environment to the daemon's status scan for this slot. */
+static int start_status(struct prompt_slot *slot, const char *manager)
+{
+    static char payload[DAEMON_MAX_PAYLOAD - 8192u];
+    size_t size = 0;
+    maybe_make_export_env();
+    for (char **entry = export_env; entry && *entry; ++entry) {
+        const char *text = *entry;
+        if (strncmp(text, "GIT_", 4) != 0 && strncmp(text, "PATH=", 5) != 0 && strncmp(text, "HOME=", 5) != 0 &&
+            strncmp(text, "XDG_CONFIG_HOME=", 16) != 0) continue;
+        size_t length = strlen(text) + 1u;
+        if (length > sizeof payload - size) return EXECUTION_FAILURE;
+        memcpy(payload + size, text, length);
+        size += length;
+    }
+    slot->directory = strdup(value("PWD"));
+    slot->generation = strdup(value("__binit_generation_dir"));
+    if (!slot->directory || !slot->generation || stat(".", &slot->cwd) != 0 ||
+        daemon_dispatch(BINIT_PATH_GIT_STATUS, manager, payload, size) < 0) {
+        close_slot(slot);
+        return EXECUTION_FAILURE;
+    }
+    slot->daemon = true;
+    slot->req_id = path_channels[BINIT_PATH_GIT_STATUS].req_id;
+    set_input_hook(true);
+    return EXECUTION_SUCCESS;
+}
+
 static int start(WORD_LIST *arguments, const char *slot_name)
 {
     if (!parse_slot_arg(&arguments, &slot_name)) return EX_USAGE;
     struct prompt_slot *slot = find_slot(slot_name, true);
     if (!slot) return EXECUTION_FAILURE;
-    if (!interactive_shell || !rl_getc_function || !arguments || !arguments->next ||
-        arguments->word->word[0] != '/' || arguments->next->word->word[0] != '/') return EXECUTION_FAILURE;
+    bool status = arguments && strcmp(arguments->word->word, "--git-status") == 0;
+    if (status) arguments = arguments->next;
+    if (!interactive_shell || !rl_getc_function || !arguments || arguments->word->word[0] != '/' ||
+        (status ? arguments->next != NULL : !arguments->next || arguments->next->word->word[0] != '/'))
+        return EXECUTION_FAILURE;
     collect_slot(slot);
-    if (slot->connection >= 0 && slot->cancelled) {
+    if (slot->command_number >= 0 && slot->command_number != current_command_number) {
+        /* A notified scan from before the last command can only describe the old state, and
+           nothing takes its result once the command ran. */
+        if (slot->connection >= 0 && !slot->cancelled) {
+            (void)shutdown(slot->connection, SHUT_WR);
+            slot->cancelled = true;
+        } else if (slot->connection < 0) {
+            close_slot(slot);
+        }
+    }
+    if (slot_running(slot) && slot->cancelled) {
         struct timespec deadline = deadline_after(STOP_WAIT_MS);
         await_slot(slot, &deadline, false);
     }
-    if (slot->connection >= 0 || slot->ready) return EXECUTION_FAILURE;
+    if (slot_running(slot) || slot->ready) return EXECUTION_FAILURE;
     close_slot(slot);
+    if (status) return start_status(slot, arguments->word->word);
     char *argv[ARGUMENT_LIMIT + 1u] = {arguments->word->word, "__prompt-worker"};
     size_t count = 2, size = 0;
     if (!append_size(&size, argv[0])) return EXECUTION_FAILURE;
@@ -699,7 +880,7 @@ static int start(WORD_LIST *arguments, const char *slot_name)
         close_slot(slot);
         return EXECUTION_FAILURE;
     }
-    update_input_hook();
+    set_input_hook(true);
     return EXECUTION_SUCCESS;
 }
 
@@ -726,11 +907,13 @@ static int take(WORD_LIST *arguments, const char *slot_name)
     bool named = strncmp(name, "__binit_", 8) == 0 && legal_identifier(name);
     SHELL_VAR *target = named ? find_variable_noref(name) : NULL;
     if (!slot) return named ? EXECUTION_FAILURE : EX_USAGE;
-    if (slot->connection >= 0 && !slot->cancelled) {
+    if (slot_running(slot) && !slot->cancelled) {
         collect_slot(slot);
         if (slot->connection >= 0) {
             (void)shutdown(slot->connection, SHUT_WR);
             slot->cancelled = true;
+        } else if (slot->daemon) {
+            close_slot(slot);
         }
     }
     collect_slot(slot);
@@ -742,12 +925,34 @@ static int take(WORD_LIST *arguments, const char *slot_name)
     if (slot->connection >= 0) return EXECUTION_FAILURE;
     int status = EXECUTION_FAILURE;
     struct stat current;
-    if (slot->ready && strcmp(value("PWD"), slot->directory) == 0 &&
+    bool same_command = slot->command_number < 0 || slot->command_number == current_command_number;
+    if (slot->ready && same_command && strcmp(value("PWD"), slot->directory) == 0 &&
         strcmp(value("__binit_generation_dir"), slot->generation) == 0 &&
         stat(".", &current) == 0 && current.st_dev == slot->cwd.st_dev && current.st_ino == slot->cwd.st_ino &&
         bind_variable(name, slot->data, 0)) status = EXECUTION_SUCCESS;
     close_slot(slot);
     return status;
+}
+
+static int notify(WORD_LIST *arguments, const char *slot_name)
+{
+    if (!parse_slot_arg(&arguments, &slot_name) || !arguments || arguments->next) return EX_USAGE;
+    const char *callback = arguments->word->word, *owner = get_string_value("__binit_callback_owner");
+    if (!legal_identifier(callback) || strlen(callback) >= sizeof prompt_slots[0].callback) return EX_USAGE;
+    /* The callback runs as the plugin whose prompt hook armed it. */
+    if (!owner || !*owner || strlen(owner) >= sizeof prompt_slots[0].owner ||
+        strspn(owner, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(owner))
+        return EXECUTION_FAILURE;
+    struct prompt_slot *slot = find_slot(slot_name, false);
+    if (!slot) return EXECUTION_FAILURE;
+    collect_slot(slot);
+    if ((!slot_running(slot) && !slot->ready) || slot->cancelled) return EXECUTION_FAILURE;
+    snprintf(slot->callback, sizeof slot->callback, "%s", callback);
+    snprintf(slot->owner, sizeof slot->owner, "%s", owner);
+    slot->command_number = current_command_number;
+    slot->notify = true;
+    binit_ed_prompt_notice_armed();
+    return EXECUTION_SUCCESS;
 }
 
 int binit_prompt_worker(WORD_LIST *arguments)
@@ -760,5 +965,6 @@ int binit_prompt_worker(WORD_LIST *arguments)
     if (strcmp(action, "start") == 0) return start(options, slot_name);
     if (strcmp(action, "take") == 0) return take(options, slot_name);
     if (strcmp(action, "wait") == 0) return await(options, slot_name);
+    if (strcmp(action, "notify") == 0) return notify(options, slot_name);
     return EX_USAGE;
 }

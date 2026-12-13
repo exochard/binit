@@ -1753,3 +1753,112 @@ class DaemonAndPromptWorkerTests(unittest.TestCase):
 
 
 
+
+
+def probe_plugin(delay, prompt=None):
+    """A prompt hook whose worker result arrives after the prompt is drawn, read from ./value."""
+    worker = f'sleep {delay}; cat value 2>/dev/null || printf none'
+    return (
+        (f'PS1={shlex.quote(prompt)}\n' if prompt else '') +
+        '__probe_deliver() {\n'
+        '    local __binit_probe_value=\'\'\n'
+        '    binit_complete prompt-worker take __binit_probe_value || return 0\n'
+        '    binit_segment probe "$__binit_probe_value"\n'
+        '}\n'
+        '__probe_prompt() {\n'
+        f'    if binit_complete prompt-worker start "$__binit_manager" /bin/sh -c {shlex.quote(worker)}; then\n'
+        '        binit_complete prompt-worker notify __probe_deliver\n'
+        '    fi\n'
+        '}\n'
+        'binit_on prompt __probe_prompt\n'
+    )
+
+
+class PromptRefreshTests(unittest.TestCase):
+    """A prompt segment that arrives after the prompt is drawn replaces it in place."""
+
+    def prompt_line(self, session):
+        return session.screen.display[prompt_row(session)].rstrip()
+
+    def test_a_late_segment_redraws_the_prompt_and_keeps_the_typed_line(self):
+        for mode in ('emacs', 'vi'):
+            with self.subTest(mode=mode), Session(extra=probe_plugin(.4), framework=True, mode=mode) as session:
+                session.wait(lambda: self.prompt_line(session).startswith('[none] READY>'))
+                rows = session.text.count(PROMPT)
+                (session.directory / 'value').write_text('two')
+                session.send(b'\n')
+                session.wait(lambda: session.text.count(PROMPT) == rows + 1)
+                # The earlier segment shows at once; typing continues while the worker runs.
+                self.assertTrue(self.prompt_line(session).startswith('[none] READY>'))
+                session.send('echo kept')
+                session.wait(lambda: self.prompt_line(session) == '[two] READY> echo kept')
+                self.assertEqual(session.text.count(PROMPT), rows + 1)
+                self.assertEqual(session.capture(), (9, 'echo kept'))
+                session.send(' more\n')
+                session.wait(lambda: 'kept more' in session.screen.display[prompt_row(session) - 1])
+
+    def test_a_multiline_prompt_is_redrawn_without_extra_rows(self):
+        with Session(extra=probe_plugin(.4, 'top line\nREADY> '), framework=True) as session:
+            session.wait(lambda: '[none] top line' in session.text)
+            (session.directory / 'value').write_text('two')
+            session.send(b'\n')
+            session.wait(lambda: '[two] top line' in session.text)
+            session.send('echo kept')
+            session.wait(lambda: self.prompt_line(session) == 'READY> echo kept')
+            row = prompt_row(session)
+            self.assertEqual(session.screen.display[row - 1].rstrip(), '[two] top line')
+            self.assertEqual([line.rstrip() for line in session.screen.display].count('[two] top line'), 1)
+            self.assertNotIn('[none]', session.screen.display[row - 1])
+
+    def test_a_result_for_an_earlier_directory_is_never_drawn(self):
+        with Session(extra=probe_plugin(.4), framework=True) as session:
+            for name in ('a', 'b'):
+                (session.directory / name).mkdir()
+                (session.directory / name / 'value').write_text(f'in-{name}')
+            session.wait(lambda: self.prompt_line(session).startswith('[none] READY>'))
+            start = len(session.transcript)
+            # The second line is read before the first directory's worker finishes.
+            session.send(b'cd a\ncd ../b\n')
+            session.wait(lambda: self.prompt_line(session).startswith('[in-b] READY>'))
+            session.pump(.6)
+            self.assertNotIn(b'in-a', bytes(session.transcript[start:]))
+            self.assertTrue(self.prompt_line(session).startswith('[in-b] READY>'))
+
+    def test_the_menu_holds_the_redraw_until_it_closes(self):
+        # A bare Esc reads one more key to tell Esc from Esc Tab and pastes, so the redraw waits for it.
+        for close, after in ((b'\x07', b''), (b'\x1b', b'x')):
+            with self.subTest(close=close), Session(extra=probe_plugin(.5), framework=True) as session:
+                session.wait(lambda: self.prompt_line(session).startswith('[none] READY>'))
+                (session.directory / 'value').write_text('two')
+                rows = session.text.count(PROMPT)
+                session.send(b'\n')
+                session.wait(lambda: session.text.count(PROMPT) == rows + 1)
+                session.open()
+                session.pump(.9)
+                self.assertTrue(session.panel)
+                self.assertNotIn('[two]', session.text)
+                session.send(close)
+                session.wait(lambda: not session.panel)
+                session.send(after)
+                line = 'printf "%s" al' + after.decode()
+                session.wait(lambda: self.prompt_line(session) == '[two] READY> ' + line)
+                self.assertEqual(session.capture()[1], line)
+
+    def test_a_running_command_is_never_drawn_over(self):
+        with Session(extra=probe_plugin(.3), framework=True) as session:
+            session.wait(lambda: self.prompt_line(session).startswith('[none] READY>'))
+            (session.directory / 'value').write_text('two')
+            start = len(session.transcript)
+            # Accepting the next line before the worker finishes drops its result.
+            session.send(b'\nsleep .6; echo finished\n')
+            session.wait(lambda: 'finished' in session.text, seconds=3)
+            output = bytes(session.transcript[start:])
+            self.assertNotIn(b'[two]', output[:output.index(b'finished\r\n')])
+            session.wait(lambda: self.prompt_line(session).startswith('[two] READY>'))
+
+    def test_notify_needs_a_plugin_callback_and_a_running_worker(self):
+        with Session(framework=True) as session:
+            session.send(b'binit_complete prompt-worker notify "bad name"; echo "usage=$?"\n')
+            session.send(b'binit_complete prompt-worker notify __none; echo "owner=$?"\n')
+            session.send(b'__binit_callback_owner=test binit_complete prompt-worker notify __none; echo "idle=$?"\n')
+            session.wait(lambda: all(word in session.text for word in ('usage=2', 'owner=1', 'idle=1')))

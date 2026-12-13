@@ -899,6 +899,89 @@ static void redisplay_line(void)
     fflush(rl_outstream);
 }
 
+static bool prompt_poll;
+
+bool binit_ed_prompt_poll(void) { return prompt_poll; }
+
+void binit_ed_prompt_notice_armed(void)
+{
+    prompt_poll = true;
+    /* The accepted line must end the request, so its result never describes the old state. */
+    binit_ed_deprep_install();
+    binit_ed_install_poll_hook();
+    binit_ed_update_fast_poll();
+}
+
+extern int promptvars __attribute__((weak));
+
+/* Only the top-level command reader, waiting for a key, may get a new prompt. */
+static bool prompt_can_change(void)
+{
+    return interactive_shell && !executing_builtin && !running_trap && !parse_and_execute_level &&
+           get_current_prompt_level() == 1 && !binit_ed_active && !(interrupt_state || terminating_signal) &&
+           rl_prompt && rl_display_prompt == rl_prompt && rl_outstream && RL_ISSTATE(RL_STATE_READCMD) &&
+           !RL_ISSTATE(RL_STATE_ISEARCH | RL_STATE_NSEARCH | RL_STATE_COMPLETING | RL_STATE_SIGHANDLER |
+                       RL_STATE_DONE | RL_STATE_CALLBACK | RL_STATE_MACROINPUT | RL_STATE_NUMERICARG |
+                       RL_STATE_MOREINPUT | RL_STATE_DISPATCHING | RL_STATE_MULTIKEY | RL_STATE_VIMOTION |
+                       RL_STATE_CHARSEARCH);
+}
+
+/* Replaces the segment text at the start of the shown prompt and draws it again in place.
+   PS1 is not decoded again, so command substitutions in it do not run a second time; a
+   prompt that no longer starts with the segment text keeps its old value until the next one. */
+static void repaint_prompt(const char *old, const char *text)
+{
+    static const char marker[] = "${BINIT_PROMPT_TEXT}";
+    const char *ps1 = get_string_value("PS1");
+    size_t old_length = strlen(old);
+    if (!&promptvars || !promptvars || !ps1 || strncmp(ps1, marker, sizeof marker - 1) != 0 ||
+        strncmp(rl_prompt, old, old_length) != 0) return;
+    const char *rest = rl_prompt + old_length;
+    size_t text_length = strlen(text), rest_length = strlen(rest);
+    char *prompt = malloc(text_length + rest_length + 1u);
+    if (!prompt) return;
+    memcpy(prompt, text, text_length);
+    memcpy(prompt + text_length, rest, rest_length + 1u);
+    struct binit_layout layout;
+    int rows, columns, above = -1, wanted = -1;
+    if (binit_ed_current_layout(&layout, &rows, &columns) && binit_prompt_cells(prompt) >= 0) {
+        above = binit_prompt_rows(rl_prompt, columns);
+        wanted = binit_prompt_rows(prompt, columns);
+    }
+    if (above < 0 || wanted < 0 || layout.rows + 1 + (above > wanted ? above : wanted) >= rows) {
+        free(prompt);
+        return;
+    }
+    rl_clear_visible_line();
+    if (above) fprintf(rl_outstream, "\033[%dA", above);
+    fputs("\r\033[J", rl_outstream);
+    rl_set_prompt(prompt);
+    free(prompt);
+    rl_forced_update_display();
+    fflush(rl_outstream);
+}
+
+void binit_ed_refresh_prompt(void)
+{
+    if (!prompt_poll) return;
+    if (!binit_prompt_worker_notify_pending() && !binit_prompt_worker_notice_ready()) {
+        prompt_poll = false;
+        binit_ed_maybe_remove_poll_hook();
+        binit_ed_deprep_release();
+        return;
+    }
+    if (!prompt_can_change() || binit_ed_input_waiting()) return;
+    char command[160];
+    if (!binit_prompt_worker_take_notice(command, sizeof command)) return;
+    const char *before = get_string_value("BINIT_PROMPT_TEXT");
+    char *old = strdup(before ? before : "");
+    if (!old) return;
+    binit_ed_run_wait_dispatch(command, WAIT_REDRAW_NONE, true);
+    const char *after = get_string_value("BINIT_PROMPT_TEXT");
+    if (after && strcmp(old, after) != 0 && prompt_can_change()) repaint_prompt(old, after);
+    free(old);
+}
+
 /* Lookups for the new line start once it is on screen, so typing never waits for them. */
 void binit_ed_redisplay(void)
 {

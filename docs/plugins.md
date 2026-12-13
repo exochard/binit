@@ -305,6 +305,31 @@ shell's terminal, and Ctrl-C and other terminal signals do not reach it. The wor
 their process group. Binit stops that group when the request ends. Worker output is passed as data and never evaluated. Use
 `binit_segment` to render it through the prompt-text filter and length limit.
 
+`builtin binit_complete prompt-worker notify FUNCTION` keeps the running
+request after a key press and calls `FUNCTION` as soon as its result is
+ready, while the line is being edited. The function runs as the plugin whose
+prompt hook armed it, with the hook's arguments, and usually takes the result
+and sets a segment. If the segment text changes, Binit draws the prompt again
+in place, keeping the typed line and the cursor. This happens only at the
+top-level prompt, never inside `read -e`, a completion menu, history search,
+a trap or a key binding. Binit replaces only the segment text at the start of
+PS1, so a prompt that no longer begins with `${BINIT_PROMPT_TEXT}` keeps its
+old text until the next prompt; command substitutions in PS1 do not run
+again. An accepted or interrupted line ends the request, and a result from
+before the last command is never taken. Check for this with
+`builtin binit_complete capabilities prompt-notify`.
+
+`builtin binit_complete prompt-worker start --git-status MANAGER` asks the
+editor helper for the Git status of the current directory instead of
+starting a program. The helper runs Git with optional locks, the file system
+monitor and hooks disabled, and reports `status?` for counts when the
+repository's own configuration defines a content filter. It scans on its own
+thread, one request at a time; a newer request or a cancel stops the scan in
+progress. Only `PATH`, `HOME`, `XDG_CONFIG_HOME` and `GIT_*` variables from the
+exported environment reach Git. Wait, take and notify work as for a
+program. Check for this with
+`builtin binit_complete capabilities prompt-git-status`.
+
 ## Project data
 
 ```toml

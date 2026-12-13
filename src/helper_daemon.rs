@@ -32,7 +32,14 @@ const CHANNEL_HIGHLIGHT: u8 = 0;
 const CHANNEL_SUGGESTION: u8 = 1;
 const CHANNEL_OPTIONS: u8 = 2;
 const CHANNEL_RPC: u8 = 3;
+const CHANNEL_GIT_STATUS: u8 = 4;
 const CHANNEL_CANCEL: u8 = 0xff;
+
+// Bounds of one Git status scan, as the git-prompt plugin's shell worker sets them.
+const STATUS_SCAN: Duration = Duration::from_millis(700);
+const STATUS_LOOKUP: Duration = Duration::from_secs(1);
+const STATUS_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const STATUS_ENTRY_LIMIT: usize = 16_384;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DirStamp {
@@ -1011,6 +1018,327 @@ fn handle_options_payload(cache: &mut ManualCache, payload: &[u8]) -> Vec<u8> {
     }
 }
 
+/// One prompt's request for the Git status of its directory.
+struct StatusJob {
+    req_id: u32,
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+}
+
+/// The variables a status scan passes to Git: the command search path, the home and
+/// configuration directories, and Git's own variables, such as `GIT_DIR` and `GIT_WORK_TREE`.
+fn status_environment(payload: &[u8]) -> Vec<(OsString, OsString)> {
+    payload
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let split = entry.iter().position(|byte| *byte == b'=')?;
+            let (name, value) = (&entry[..split], &entry[split + 1..]);
+            let git = name.len() > 4
+                && name.starts_with(b"GIT_")
+                && name.iter().all(|byte| {
+                    byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_'
+                });
+            (git || matches!(name, b"PATH" | b"HOME" | b"XDG_CONFIG_HOME")).then(|| {
+                (
+                    OsString::from_vec(name.to_vec()),
+                    OsString::from_vec(value.to_vec()),
+                )
+            })
+        })
+        .collect()
+}
+
+struct StatusScan<'a> {
+    cwd: &'a Path,
+    env: &'a [(OsString, OsString)],
+    cancel: std::os::unix::io::RawFd,
+}
+
+impl StatusScan<'_> {
+    /// Exit code and output of one Git command, or `None` when it was cancelled or timed out.
+    fn git(&self, arguments: &[&str], timeout: Duration, limit: usize) -> Option<(i32, Vec<u8>)> {
+        let mut command = Command::new("git");
+        command
+            .current_dir(self.cwd)
+            .env_clear()
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .envs([
+                ("LC_ALL", "C"),
+                ("GIT_NO_LAZY_FETCH", "1"),
+                ("GIT_ALLOW_PROTOCOL", ""),
+                ("GIT_TERMINAL_PROMPT", "0"),
+            ])
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(arguments)
+            .stdin(Stdio::null());
+        process::capture_status(command, Instant::now() + timeout, self.cancel, limit)
+            .ok()
+            .flatten()
+    }
+
+    /// The first line of a successful command's output, when it has one.
+    fn line(&self, arguments: &[&str]) -> Option<String> {
+        let (code, bytes) = self.git(arguments, STATUS_LOOKUP, 4096)?;
+        let text = String::from_utf8(bytes).ok()?;
+        let line = text.lines().next().unwrap_or("").trim_end();
+        (code == 0 && !line.is_empty()).then(|| line.to_owned())
+    }
+
+    /// Git runs content filters while it hashes changed files. Filters from the user's own
+    /// or the system configuration are trusted; one the repository defines is not, so the
+    /// scan reports `status?` instead of running it. An answer Git cannot give counts as one.
+    fn repository_filter(&self) -> bool {
+        let Some((code, bytes)) = self.git(
+            &[
+                "config",
+                "--show-scope",
+                "--name-only",
+                "-z",
+                "--get-regexp",
+                r"^filter\..*\.(clean|process)$",
+            ],
+            STATUS_LOOKUP,
+            64 * 1024,
+        ) else {
+            return true;
+        };
+        if code != 0 && code != 1 {
+            return true;
+        }
+        let fields: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
+        fields
+            .chunks(2)
+            .filter(|pair| pair.len() == 2)
+            .any(|pair| !matches!(pair[0], b"global" | b"system" | b"command"))
+    }
+
+    /// The prompt text: what HEAD names, an operation in progress and the counts, in the
+    /// format of the plugin's shell worker. `None` when HEAD cannot be named.
+    fn describe(&self) -> Option<String> {
+        let Some(git_dir) = self.line(&["rev-parse", "--absolute-git-dir"]) else {
+            return Some(" ".to_owned());
+        };
+        let identity = self
+            .line(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .or_else(|| self.line(&["describe", "--tags", "--exact-match", "HEAD"]))
+            .or_else(|| self.line(&["rev-parse", "--short", "HEAD"]))?;
+        let mut text = truncate_bytes(&identity, 48).to_owned();
+        text.push_str(&status_action(Path::new(&git_dir)));
+        if self.repository_filter() {
+            text.push_str(" status?");
+            return Some(text);
+        }
+        let counts = self
+            .git(
+                &[
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--branch",
+                    "--ahead-behind",
+                    "--show-stash",
+                    "--untracked-files=all",
+                    "--ignore-submodules=dirty",
+                ],
+                STATUS_SCAN,
+                STATUS_OUTPUT_LIMIT,
+            )
+            .filter(|(code, _)| *code == 0)
+            .and_then(|(_, bytes)| status_counts(&bytes));
+        text.push_str(counts.as_deref().unwrap_or(" status?"));
+        Some(text)
+    }
+}
+
+fn truncate_bytes(text: &str, limit: usize) -> &str {
+    let mut end = text.len().min(limit);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Ahead, behind, stash, conflicted, staged, unstaged and untracked counts from
+/// `git status --porcelain=v2 -z --branch --show-stash`, each shown only when nonzero.
+fn status_counts(output: &[u8]) -> Option<String> {
+    let number = |text: &[u8]| -> Option<u64> {
+        std::str::from_utf8(text)
+            .ok()
+            .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))?
+            .parse()
+            .ok()
+    };
+    let (mut ahead, mut behind, mut stash) = (0, 0, 0);
+    let (mut staged, mut unstaged, mut conflicted, mut untracked) = (0, 0, 0, 0);
+    let mut records = output
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty());
+    let mut entries = 0;
+    while let Some(record) = records.next() {
+        if let Some(counts) = record.strip_prefix(b"# branch.ab ") {
+            let (plus, minus) = counts.split_at(counts.iter().position(|byte| *byte == b' ')?);
+            ahead = number(plus.strip_prefix(b"+")?)?;
+            behind = number(minus.strip_prefix(b" -")?)?;
+        } else if let Some(count) = record.strip_prefix(b"# stash ") {
+            stash = number(count)?;
+        } else if record.len() > 4 && (record[0] == b'1' || record[0] == b'2') && record[1] == b' '
+        {
+            staged += usize::from(record[2] != b'.');
+            unstaged += usize::from(record[3] != b'.');
+            if record[0] == b'2' {
+                records.next()?;
+            }
+        } else if record.starts_with(b"u ") {
+            conflicted += 1;
+        } else if record.starts_with(b"? ") {
+            untracked += 1;
+        }
+        entries += 1;
+        if entries > STATUS_ENTRY_LIMIT {
+            return None;
+        }
+    }
+    let mut text = String::new();
+    for (mark, count) in [
+        ('^', ahead as usize),
+        ('v', behind as usize),
+        ('*', stash as usize),
+        ('~', conflicted),
+        ('+', staged),
+        ('!', unstaged),
+        ('?', untracked),
+    ] {
+        if count != 0 {
+            text.push_str(&format!(" {mark}{count}"));
+        }
+    }
+    Some(text)
+}
+
+/// A rebase, merge, revert, cherry-pick or bisect in progress, with rebase progress.
+fn status_action(git_dir: &Path) -> String {
+    let read = |name: &str| -> Option<String> {
+        let text = fs::read(git_dir.join(name)).ok()?;
+        let text = String::from_utf8_lossy(&text[..text.len().min(16)]).into_owned();
+        Some(text.lines().next().unwrap_or("").to_owned())
+    };
+    let progress = |next: &str, last: &str| -> String {
+        match (read(next), read(last)) {
+            (Some(step), Some(total))
+                if !step.is_empty()
+                    && !total.is_empty()
+                    && step.bytes().all(|byte| byte.is_ascii_digit())
+                    && total.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                format!(" {step}/{total}")
+            }
+            _ => String::new(),
+        }
+    };
+    if git_dir.join("rebase-merge").is_dir() {
+        format!(
+            " rebase{}",
+            progress("rebase-merge/msgnum", "rebase-merge/end")
+        )
+    } else if git_dir.join("rebase-apply").is_dir() {
+        format!(
+            " rebase{}",
+            progress("rebase-apply/next", "rebase-apply/last")
+        )
+    } else if git_dir.join("MERGE_HEAD").is_file() {
+        " merge".to_owned()
+    } else if git_dir.join("REVERT_HEAD").is_file() {
+        " revert".to_owned()
+    } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+        " cherry-pick".to_owned()
+    } else if git_dir.join("sequencer/todo").is_file() {
+        match read("sequencer/todo")
+            .as_deref()
+            .and_then(|line| line.split_whitespace().next())
+        {
+            Some("pick") => " cherry-pick".to_owned(),
+            Some("revert") => " revert".to_owned(),
+            _ => String::new(),
+        }
+    } else if git_dir.join("BISECT_LOG").is_file() {
+        " bisect".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// Scans run one at a time on their own thread, so a large repository never delays typing.
+/// Only the newest request is scanned: a scan that a newer request or a cancel overtakes is
+/// stopped and sends nothing.
+fn spawn_status_thread(
+    writer: Arc<Mutex<UnixStream>>,
+) -> io::Result<(
+    mpsc::Sender<StatusJob>,
+    OwnedFd,
+    Arc<std::sync::atomic::AtomicU32>,
+)> {
+    let mut pipe = [0; 2];
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (cancel_read, cancel_write) =
+        unsafe { (OwnedFd::from_raw_fd(pipe[0]), OwnedFd::from_raw_fd(pipe[1])) };
+    let latest = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let current = Arc::clone(&latest);
+    let (sender, receiver) = mpsc::channel::<StatusJob>();
+    std::thread::spawn(move || {
+        use std::os::unix::io::AsRawFd;
+        while let Ok(mut job) = receiver.recv() {
+            while let Ok(newer) = receiver.try_recv() {
+                job = newer;
+            }
+            let mut drained = [0u8; 64];
+            while unsafe {
+                libc::read(
+                    cancel_read.as_raw_fd(),
+                    drained.as_mut_ptr().cast(),
+                    drained.len(),
+                )
+            } > 0
+            {}
+            let wanted = || current.load(std::sync::atomic::Ordering::Acquire) == job.req_id;
+            if !wanted() {
+                continue;
+            }
+            let scan = StatusScan {
+                cwd: &job.cwd,
+                env: &job.env,
+                cancel: cancel_read.as_raw_fd(),
+            };
+            let text = scan.describe();
+            if !wanted() {
+                continue;
+            }
+            let (status, reply) = match text {
+                Some(text) if !text.is_empty() => (0, text.into_bytes()),
+                _ => (1, Vec::new()),
+            };
+            if write_reply(&writer, job.req_id, CHANNEL_GIT_STATUS, status, &reply).is_err() {
+                break;
+            }
+        }
+    });
+    Ok((sender, cancel_write, latest))
+}
+
+/// Wakes a running scan so it stops; the scan thread drains the byte before the next one.
+fn interrupt_status_scan(cancel: &OwnedFd) {
+    use std::os::unix::io::AsRawFd;
+    let byte = 1u8;
+    unsafe { libc::write(cancel.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+}
+
 pub(super) fn run() -> Result<()> {
     // Enforce no-network seccomp sandbox for the daemon and all its children.
     process::apply_network_sandbox()?;
@@ -1043,6 +1371,8 @@ pub(super) fn run() -> Result<()> {
             }
         }
     });
+
+    let (status_jobs, status_cancel, status_latest) = spawn_status_thread(Arc::clone(&writer))?;
 
     let mut path_cache = PathCache::new();
     let mut git_aliases = GitAliasCache::new();
@@ -1098,8 +1428,28 @@ pub(super) fn run() -> Result<()> {
                     break;
                 }
             }
+            CHANNEL_GIT_STATUS => {
+                status_latest.store(req_id, std::sync::atomic::Ordering::Release);
+                interrupt_status_scan(&status_cancel);
+                let _ = status_jobs.send(StatusJob {
+                    req_id,
+                    cwd: cwd.clone(),
+                    env: status_environment(payload),
+                });
+            }
             CHANNEL_CANCEL => {
                 opt_cancelled.store(req_id, std::sync::atomic::Ordering::Relaxed);
+                if status_latest
+                    .compare_exchange(
+                        req_id,
+                        0,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    interrupt_status_scan(&status_cancel);
+                }
             }
             _ => {
                 let _ = write_reply(&writer, req_id, channel, 1, &[]);
@@ -1107,6 +1457,7 @@ pub(super) fn run() -> Result<()> {
         }
     }
     drop(opt_tx);
+    drop(status_jobs);
     let _ = opt_thread.join();
     Ok(())
 }
@@ -1114,6 +1465,87 @@ pub(super) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_counts_follow_the_shell_worker_format() {
+        let output = b"# branch.oid 0123\0# branch.head trunk\0# branch.ab +2 -1\0# stash 3\0\
+            1 M. N... 100644 100644 100644 a b staged\0\
+            1 .M N... 100644 100644 100644 a b changed\0\
+            2 R. N... 100644 100644 100644 a b R100 new\0old\0\
+            u UU N... 100644 100644 100644 100644 a b c conflict\0? untracked\0";
+        assert_eq!(
+            status_counts(output).as_deref(),
+            Some(" ^2 v1 *3 ~1 +2 !1 ?1")
+        );
+        assert_eq!(status_counts(b"# branch.head trunk\0").as_deref(), Some(""));
+        assert_eq!(status_counts(b"# branch.ab +x -1\0"), None);
+    }
+
+    #[test]
+    fn status_environment_keeps_only_what_git_reads() {
+        let env = status_environment(
+            b"PATH=/bin\0HOME=/h\0GIT_DIR=/r/.git\0GIT_lower=x\0LD_PRELOAD=/x.so\0BASH_ENV=/e\0GIT_=x\0",
+        );
+        let names: Vec<_> = env.iter().map(|(name, _)| name.to_str().unwrap()).collect();
+        assert_eq!(names, ["PATH", "HOME", "GIT_DIR"]);
+    }
+
+    #[test]
+    fn status_scan_names_the_branch_and_counts_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let env: Vec<(OsString, OsString)> = vec![
+            ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+            ("HOME".into(), root.path().into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ];
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&repo)
+                .env_clear()
+                .envs(env.iter().map(|(name, value)| (name, value)))
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        git(&["init", "-q", "-b", "trunk"]);
+        fs::write(repo.join("tracked"), "one\n").unwrap();
+        git(&["add", "tracked"]);
+        git(&["commit", "-qm", "initial"]);
+        fs::write(repo.join("tracked"), "two\n").unwrap();
+        fs::write(repo.join("fresh"), "").unwrap();
+        let scan = StatusScan {
+            cwd: &repo,
+            env: &env,
+            cancel: -1,
+        };
+        assert_eq!(scan.describe().as_deref(), Some("trunk !1 ?1"));
+        let outside = StatusScan {
+            cwd: root.path(),
+            env: &env,
+            cancel: -1,
+        };
+        let mut ceiling = env.clone();
+        ceiling.push((
+            "GIT_CEILING_DIRECTORIES".into(),
+            root.path().parent().unwrap().into(),
+        ));
+        let outside = StatusScan {
+            env: &ceiling,
+            ..outside
+        };
+        assert_eq!(outside.describe().as_deref(), Some(" "));
+    }
 
     #[test]
     fn path_cache_finds_and_invalidates_executables() {

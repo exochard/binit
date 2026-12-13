@@ -736,6 +736,24 @@ pub(crate) fn verify_generation(state: &Path, id: &str) -> Result<Lock> {
     result
 }
 
+/// A generation's lock, checked against its digest but without hashing the generation's files.
+/// For read-only summaries such as the bare `binit` overview; anything that sources or copies
+/// plugin files verifies the whole generation.
+pub(crate) fn read_lock(state: &Path, id: &str) -> Result<Lock> {
+    if !valid_digest(id) {
+        return Err("invalid generation".into());
+    }
+    let bytes = read_regular(&state.join("generations").join(id).join("lock.toml"))?;
+    if hash(&bytes) != id {
+        return Err("lock content does not match generation".into());
+    }
+    let lock: Lock = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    if ![1, 2].contains(&lock.schema) {
+        return Err("unsupported lock schema".into());
+    }
+    Ok(lock)
+}
+
 pub(crate) fn verify_generation_checks(state: &Path, id: &str) -> Result<Lock> {
     if !valid_digest(id) {
         return Err("invalid generation".into());

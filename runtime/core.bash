@@ -925,7 +925,9 @@ __binit_cli_complete() {
 }
 
 binit() {
-    if (( $# == 0 )) || [[ ${1-} =~ ^(--version|-V|--help|-h|help)$ ]] ||
+    if (( $# == 0 )); then
+        command "$__binit_manager" --stdin --state "$BINIT_STATE_DIR" < <(__binit_live_stream)
+    elif [[ ${1-} =~ ^(--version|-V|--help|-h|help)$ ]] ||
        { (( $# == 2 )) && [[ ${2-} =~ ^(--help|-h)$ && $1 != run ]]; }; then
         command "$__binit_manager" "$@"
     elif [[ $# == 4 && $1 == candidate && $2 == restore && $4 == --pick ]]; then
@@ -1073,6 +1075,74 @@ __binit_plugin_session() {
                 "${__binit_load_kind[$__binit_plugin_session_id]-}" "${__binit_reason[$__binit_plugin_session_id]-}"
         done
     )
+}
+
+# Streams this shell's state to the manager as records of a tag and fixed fields, each ended by
+# NUL: the shell, then one record per plugin. An ID adds that plugin's triggers, requirements
+# resolved the way __binit_load resolves them, and the names it owns.
+__binit_live_stream() {
+    local __binit_live_id __binit_live_key __binit_live_word __binit_live_kind __binit_live_editor=off
+    local -a __binit_live_words=()
+    if __binit_has_completion; then __binit_live_editor=on; fi
+    printf '%s\0' shell "$BASH_VERSION" "${__binit_generation_dir##*/}" "$__binit_live_editor"
+    for __binit_live_id in "${__binit_ids[@]}"; do
+        printf '%s\0' plugin "$__binit_live_id" "${__binit_state[$__binit_live_id]-}" \
+            "${__binit_load_kind[$__binit_live_id]-}" "${__binit_reason[$__binit_live_id]-}" \
+            "${__binit_load_us[$__binit_live_id]-0}"
+    done
+    __binit_live_id=${1-}
+    [[ -n $__binit_live_id && -v __binit_state[$__binit_live_id] ]] || return 0
+    printf '%s\0' \
+        detail event "${__binit_event[$__binit_live_id]-}" \
+        detail delay_ms "${__binit_delay_ms[$__binit_live_id]-}" \
+        detail when "${__binit_when[$__binit_live_id]-}" \
+        detail watch "${__binit_watch[$__binit_live_id]-}" \
+        detail requires "${__binit_requires[$__binit_live_id]-}" \
+        detail depends "${__binit_depends[$__binit_live_id]-}" \
+        detail commands "${__binit_commands[$__binit_live_id]-}" \
+        detail hook_us "${__binit_hook_us[$__binit_live_id]-0}" \
+        detail calls "${__binit_hook_calls[$__binit_live_id]-0}" \
+        detail before "${__binit_before_callbacks[$__binit_live_id]-}" \
+        detail after "${__binit_after_callbacks[$__binit_live_id]-}"
+    if [[ -n ${__binit_when[$__binit_live_id]-} ]] && declare -F -- "${__binit_when[$__binit_live_id]}" >/dev/null; then
+        printf '%s\0' detail when_defined 1
+    fi
+    if [[ -n ${__binit_deadline[$__binit_live_id]-} ]]; then
+        printf '%s\0' detail due_ms "$(( (__binit_deadline[$__binit_live_id] - ${EPOCHREALTIME/./}) / 1000 ))"
+    fi
+    for __binit_live_word in "${__binit_wait_queue[@]}"; do
+        [[ $__binit_live_word == "$__binit_live_id" ]] && printf '%s\0' detail queued 1
+    done
+    if [[ -n ${__binit_watch_dirty[$__binit_live_id]-} ]]; then printf '%s\0' detail watch_changed 1; fi
+    if [[ -n ${__binit_requires[$__binit_live_id]-} ]]; then
+        IFS=' ' read -r -a __binit_live_words <<< "${__binit_requires[$__binit_live_id]}"
+    fi
+    for __binit_live_word in "${__binit_live_words[@]}"; do
+        __binit_live_kind=$(builtin type -t -- "$__binit_live_word" 2>/dev/null) || __binit_live_kind=''
+        if [[ $__binit_live_kind == file ]]; then
+            __binit_live_kind=$(builtin type -P -- "$__binit_live_word" 2>/dev/null) || __binit_live_kind=''
+        fi
+        printf '%s\0' resolve "$__binit_live_word" "$__binit_live_kind"
+    done
+    for __binit_live_key in "${!__binit_owned_functions[@]}"; do
+        [[ $__binit_live_key == "$__binit_live_id:"* ]] && printf '%s\0' detail function "${__binit_live_key#*:}"
+    done
+    for __binit_live_key in "${!__binit_owned_aliases[@]}"; do
+        [[ $__binit_live_key == "$__binit_live_id:"* ]] && printf '%s\0' detail alias "${__binit_live_key#*:}"
+    done
+    for __binit_live_key in "${!__binit_completion_owner[@]}"; do
+        [[ ${__binit_completion_owner[$__binit_live_key]} == "$__binit_live_id" ]] && printf '%s\0' detail completion "$__binit_live_key"
+    done
+    for __binit_live_key in "${!__binit_provider_owner[@]}"; do
+        [[ ${__binit_provider_owner[$__binit_live_key]} == "$__binit_live_id" ]] && printf '%s\0' detail provider "$__binit_live_key"
+    done
+    for __binit_live_key in "${!__binit_segment_owner[@]}"; do
+        [[ ${__binit_segment_owner[$__binit_live_key]} == "$__binit_live_id" ]] && printf '%s\0' detail segment "$__binit_live_key"
+    done
+    for __binit_live_key in "${!__binit_hook_owner[@]}"; do
+        [[ ${__binit_hook_owner[$__binit_live_key]} == "$__binit_live_id" ]] && printf '%s\0' detail hook "$__binit_live_key"
+    done
+    return 0
 }
 
 # Records this shell's plugin lines as records of an argument count and that

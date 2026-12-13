@@ -1924,3 +1924,224 @@ pub(super) fn sync_with_jobs(
     );
     Ok(())
 }
+
+/// The bytes a shell may send about itself; a plugin's owned names fit many times over.
+const LIVE_MAX: u64 = 1024 * 1024;
+
+/// One plugin as the running shell sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct LivePlugin {
+    pub(super) id: String,
+    pub(super) state: String,
+    pub(super) kind: String,
+    pub(super) reason: String,
+    pub(super) load_us: u64,
+}
+
+/// What `__binit_live_stream` in runtime/core.bash reports: the shell, every plugin's state, and
+/// for one asked-about plugin its triggers, requirements and owned names. Records are a tag and
+/// a fixed number of fields, each ended by NUL.
+#[derive(Debug, Default)]
+pub(super) struct Live {
+    pub(super) bash: String,
+    pub(super) generation: String,
+    pub(super) editor: String,
+    pub(super) plugins: Vec<LivePlugin>,
+    pub(super) details: Vec<(String, String)>,
+    /// Each requirement of the asked-about plugin and what the shell resolves it to: a path, a
+    /// kind such as `function`, or nothing when it is missing.
+    pub(super) resolved: Vec<(String, String)>,
+}
+
+impl Live {
+    pub(super) fn read() -> Result<Self> {
+        let mut input = Vec::new();
+        std::io::stdin()
+            .take(LIVE_MAX + 1)
+            .read_to_end(&mut input)?;
+        if input.len() as u64 > LIVE_MAX {
+            return Err("shell state exceeds 1 MiB".into());
+        }
+        Self::parse(&input)
+    }
+
+    pub(super) fn parse(bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "shell state must be UTF-8")?;
+        let mut fields = text
+            .strip_suffix('\0')
+            .ok_or("incomplete shell state")?
+            .split('\0');
+        let mut live = Live::default();
+        while let Some(tag) = fields.next() {
+            let mut next = |limit: usize| -> Result<String> {
+                let field = fields.next().ok_or("incomplete shell state record")?;
+                if field.len() > limit {
+                    return Err("shell state field too long".into());
+                }
+                Ok(field.to_owned())
+            };
+            match tag {
+                "shell" => {
+                    live.bash = next(64)?;
+                    live.generation = next(64)?;
+                    live.editor = next(16)?;
+                    if !valid_digest(&live.generation) {
+                        return Err("invalid shell generation".into());
+                    }
+                }
+                "plugin" => {
+                    let plugin = LivePlugin {
+                        id: next(64)?,
+                        state: next(32)?,
+                        kind: next(32)?,
+                        reason: next(1024)?,
+                        load_us: next(20)?.parse().unwrap_or(0),
+                    };
+                    if !valid_name(&plugin.id) {
+                        return Err("invalid plugin in shell state".into());
+                    }
+                    if live.plugin(&plugin.id).is_some() {
+                        return Err("duplicate plugin in shell state".into());
+                    }
+                    live.plugins.push(plugin);
+                }
+                "detail" => {
+                    let key = next(32)?;
+                    let value = next(64 * 1024)?;
+                    live.details.push((key, value));
+                }
+                "resolve" => {
+                    let name = next(256)?;
+                    let path = next(4096)?;
+                    live.resolved.push((name, path));
+                }
+                _ => return Err("invalid shell state record".into()),
+            }
+        }
+        if live.generation.is_empty() {
+            return Err("shell state has no generation".into());
+        }
+        Ok(live)
+    }
+
+    pub(super) fn plugin(&self, id: &str) -> Option<&LivePlugin> {
+        self.plugins.iter().find(|plugin| plugin.id == id)
+    }
+
+    pub(super) fn detail(&self, key: &str) -> &str {
+        self.details
+            .iter()
+            .find(|(name, _)| name == key)
+            .map_or("", |(_, value)| value.as_str())
+    }
+
+    pub(super) fn all(&self, key: &str) -> Vec<String> {
+        let mut values: Vec<String> = self
+            .details
+            .iter()
+            .filter(|(name, _)| name == key)
+            .map(|(_, value)| crate::releases::plain_text(value))
+            .collect();
+        values.sort();
+        values
+    }
+}
+
+/// The word a table shows for a shell state; `pending` reads as `waiting`, as in
+/// `plugins --session`.
+pub(super) fn state_label(state: &str) -> &'static str {
+    match state {
+        "" => "absent",
+        "loaded" => "loaded",
+        "loading" => "loading",
+        "pending" => "waiting",
+        "failed" => "failed",
+        "unavailable" => "unavailable",
+        "blocked" => "blocked",
+        "disabled" => "disabled",
+        "undeclared" => "undeclared",
+        "unloaded" => "unloaded",
+        "checking" => "checking",
+        _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    fn stream(fields: &[&str]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for field in fields {
+            bytes.extend_from_slice(field.as_bytes());
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn parses_shell_plugins_and_details() {
+        let generation = "a".repeat(64);
+        let live = Live::parse(&stream(&[
+            "shell",
+            "5.2.37(1)-release",
+            &generation,
+            "on",
+            "plugin",
+            "git-prompt",
+            "loaded",
+            "prompt",
+            "",
+            "2707",
+            "plugin",
+            "nvm",
+            "unavailable",
+            "wait",
+            "missing command: node",
+            "",
+            "detail",
+            "function",
+            "__git_ps1",
+            "resolve",
+            "node",
+            "",
+        ]))
+        .unwrap();
+        assert_eq!(live.bash, "5.2.37(1)-release");
+        assert_eq!(live.editor, "on");
+        assert_eq!(live.plugin("git-prompt").unwrap().load_us, 2707);
+        assert_eq!(live.plugin("nvm").unwrap().reason, "missing command: node");
+        assert_eq!(live.all("function"), ["__git_ps1"]);
+        assert_eq!(live.resolved, [("node".to_owned(), String::new())]);
+    }
+
+    #[test]
+    fn rejects_malformed_streams() {
+        let generation = "a".repeat(64);
+        for bad in [
+            stream(&["shell", "5.2", "short", "on"]),
+            stream(&["shell", "5.2", &generation]),
+            stream(&[
+                "shell",
+                "5.2",
+                &generation,
+                "on",
+                "plugin",
+                "../x",
+                "loaded",
+                "",
+                "",
+                "0",
+            ]),
+            stream(&["shell", "5.2", &generation, "on", "other", "x"]),
+            stream(&["plugin", "a", "loaded", "", "", "0"]),
+            b"shell".to_vec(),
+        ] {
+            assert!(
+                Live::parse(&bad).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(&bad)
+            );
+        }
+    }
+}

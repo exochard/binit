@@ -544,12 +544,22 @@ pub(super) fn kv_block(rows: &[(&str, String)], style: &Style) -> Vec<String> {
 /// wrap under their column; when the terminal is too narrow for two columns, each description
 /// goes below its term.
 pub(super) fn definitions(rows: &[(String, String)], style: &Style) -> Vec<String> {
+    definitions_at(rows, 0, style)
+}
+
+/// [`definitions`] with terms at least `term_width` wide, so that several lists line up.
+pub(super) fn definitions_at(
+    rows: &[(String, String)],
+    term_width: usize,
+    style: &Style,
+) -> Vec<String> {
     const NARROWEST: usize = 16;
     let term_width = rows
         .iter()
         .map(|(term, _)| columns(term))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(term_width);
     let room = style.width.saturating_sub(term_width + 4);
     let mut lines = Vec::new();
     for (term, description) in rows {

@@ -10,6 +10,11 @@ pub(crate) struct ParsedCli {
 
 pub(crate) enum Command {
     Version,
+    /// Bare `binit`: a status block and the primary commands. `live` reads the shell's state
+    /// from standard input.
+    Overview {
+        live: bool,
+    },
     Releases(Vec<String>),
     Config(Vec<String>),
     Jump(Vec<String>),
@@ -27,11 +32,17 @@ pub(crate) enum Command {
         args: Vec<String>,
         jobs: usize,
     },
-    Plugins,
+    Plugins {
+        live: bool,
+    },
     PluginsSession {
         json: bool,
     },
-    Inspect(String),
+    Inspect {
+        id: String,
+        live: bool,
+    },
+
     Shell,
     Apply,
     Prepare(PathBuf),
@@ -95,17 +106,6 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
         }
     }
 
-    let mut from_shell = false;
-    if let Some(position) = args.iter().position(|s| s == "--stdin") {
-        let shell_plugins = args.first().is_some_and(|s| s == "plugins")
-            && args.get(1).is_some_and(|s| s == "--session");
-        if !args.first().is_some_and(|s| s == "sync") && !shell_plugins {
-            return Err("--stdin is supported only for sync and plugins --session".into());
-        }
-        args.remove(position);
-        from_shell = true;
-    }
-
     let state = match args.iter().position(|s| s == "--state") {
         Some(pos) => {
             if pos + 1 >= args.len() {
@@ -119,6 +119,32 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
     };
     if args.iter().any(|s| s == "--state") {
         return Err("--state may only be specified once".into());
+    }
+
+    let mut from_shell = false;
+    if let Some(position) = args.iter().position(|s| s == "--stdin") {
+        args.remove(position);
+        let allowed = match args.as_slice() {
+            [] => true,
+            [first, ..] if first == "sync" => true,
+            [first] if first == "plugins" => true,
+            [first, second, ..] if first == "plugins" && second == "--session" => true,
+            [first, _] if first == "inspect" => true,
+            _ => false,
+        };
+        if !allowed {
+            return Err(
+                "--stdin is supported only for sync, plugins, inspect and bare binit".into(),
+            );
+        }
+        from_shell = true;
+    }
+
+    if args.is_empty() {
+        return Ok(ParsedCli {
+            state,
+            command: Command::Overview { live: from_shell },
+        });
     }
 
     let head = args.first().ok_or("missing command")?.clone();
@@ -142,7 +168,7 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
             args: args.split_off(1),
             jobs,
         },
-        ("plugins", 1) => Command::Plugins,
+        ("plugins", 1) => Command::Plugins { live: from_shell },
         ("plugins", 2 | 3)
             if args[1] == "--session" && (args.len() == 2 || args[2] == "--json") =>
         {
@@ -153,7 +179,11 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
                 json: args.len() == 3,
             }
         }
-        ("inspect", 2) => Command::Inspect(args[1].clone()),
+        ("inspect", 2) => Command::Inspect {
+            id: args[1].clone(),
+            live: from_shell,
+        },
+
         ("shell", 1) => Command::Shell,
         ("apply", 1) => Command::Apply,
         ("prepare", 2) => Command::Prepare(PathBuf::from(&args[1])),

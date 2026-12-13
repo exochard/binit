@@ -60,77 +60,6 @@ pub(super) fn complete() -> Result<()> {
     Ok(())
 }
 
-const GUIDE: &str = concat!(
-    "usage: binit COMMAND [ARG...]\n",
-    "\n",
-    "plugins\n",
-    "  plugins --session       compare with next shell\n",
-    "  inspect ID              show source and load rules\n",
-    "  sync --stage            stage current declarations\n",
-    "  update --check          preview plugin updates\n",
-    "  update --stage          stage plugin updates\n",
-    "\n",
-    "candidate\n",
-    "  candidate diff          review staged changes\n",
-    "  candidate check PLAN    run staged checks\n",
-    "  candidate select        use checked snapshot\n",
-    "  rollback                use previous snapshot\n",
-    "\n",
-    "current shell\n",
-    "  profile                 show plugin state and load time\n",
-    "  logs                    show recorded lifecycle events\n",
-    "  report ID               show recorded plugin effects\n",
-    "  completions             list managed completions\n",
-    "  editor                  show enabled editor features\n",
-    "\n",
-    "all commands     binit --help\n",
-    "command help     binit help COMMAND",
-);
-
-fn print_guide() {
-    let terminal = io::stdout().is_terminal();
-    let width = terminal_ui::width(terminal, libc::STDOUT_FILENO);
-    let style = terminal_ui::color(terminal);
-    for line in GUIDE.lines() {
-        if let Some((command, description)) =
-            line.strip_prefix("  ").and_then(|row| row.split_once("  "))
-        {
-            let command = command.trim_end();
-            let description = description.trim_start();
-            if width < 60 {
-                if command.len() + description.len() + 4 <= width {
-                    println!(
-                        "  {}  {}",
-                        terminal_ui::bold(command, style),
-                        terminal_ui::dim(description, style)
-                    );
-                } else {
-                    println!(
-                        "  {}\n    {}",
-                        terminal_ui::bold(command, style),
-                        terminal_ui::dim(description, style)
-                    );
-                }
-            } else {
-                let padded = format!("{command:<22}");
-                println!(
-                    "  {}  {}",
-                    terminal_ui::bold(&padded, style),
-                    terminal_ui::dim(description, style)
-                );
-            }
-        } else if style && matches!(line, "plugins" | "candidate" | "current shell") {
-            println!("{}", terminal_ui::accent_bold(line, style));
-        } else if style && line.starts_with("usage:") {
-            println!("{}", terminal_ui::bold(line, style));
-        } else if style && (line.starts_with("all commands") || line.starts_with("command help")) {
-            println!("{}", terminal_ui::dim(line, style));
-        } else {
-            println!("{line}");
-        }
-    }
-}
-
 fn argument(positional: &command_catalog::Positional) -> String {
     match (positional.required, positional.repeat) {
         (true, false) => positional.name.to_owned(),
@@ -291,10 +220,6 @@ fn unknown_topic(topic: &str) -> ! {
 
 pub(super) fn handle(args: &[OsString]) -> Result<bool> {
     let help_flag = |arg: &OsString| arg == "--help" || arg == "-h";
-    if args.is_empty() {
-        print_guide();
-        return Ok(true);
-    }
     if args.len() == 1 && (help_flag(&args[0]) || args[0] == "help") {
         print_lines(&full_help(&Style::stdout()));
         return Ok(true);
@@ -319,4 +244,138 @@ pub(super) fn handle(args: &[OsString]) -> Result<bool> {
         None => unknown_topic(&topic),
     }
     Ok(true)
+}
+
+/// Facts the state directory gives without a running shell: the selected snapshot and how many
+/// plugins it declares.
+fn static_facts(state: Option<&std::path::Path>, dash: &str) -> (String, String) {
+    let Some(state) = state else {
+        return (dash.to_owned(), dash.to_owned());
+    };
+    let selected = match super::candidate::selected_id(state) {
+        Ok(Some(id)) => id,
+        Ok(None) => return ("none".to_owned(), "none".to_owned()),
+        Err(_) => return ("unreadable".to_owned(), dash.to_owned()),
+    };
+    let plugins = match super::read_lock(state, &selected) {
+        Ok(lock) => {
+            let catalog = super::manager::catalog(&lock);
+            let disabled = catalog.iter().filter(|entry| !entry.enabled).count();
+            let mut text = format!("{} declared", catalog.len());
+            if disabled > 0 {
+                text.push_str(&format!(", {disabled} disabled"));
+            }
+            text
+        }
+        Err(_) => "unreadable".to_owned(),
+    };
+    (terminal_ui::short_id(&selected).to_owned(), plugins)
+}
+
+/// Counts of plugin states in the running shell, in the order a reader looks for them.
+fn live_counts(live: &super::manager::Live, style: &Style) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for plugin in &live.plugins {
+        let label = match plugin.state.as_str() {
+            "pending" | "loading" | "checking" => "waiting",
+            "failed" | "unavailable" | "blocked" => "failed",
+            other => super::manager::state_label(other),
+        };
+        match counts.iter_mut().find(|(name, _)| *name == label) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((label, 1)),
+        }
+    }
+    if counts.is_empty() {
+        return "none".to_owned();
+    }
+    let order = ["loaded", "waiting", "failed", "unloaded", "undeclared"];
+    counts.sort_by_key(|(label, _)| order.iter().position(|o| o == label).unwrap_or(order.len()));
+    counts
+        .iter()
+        .map(|(label, count)| format!("{count} {}", terminal_ui::badge(label, style.color)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Bare `binit`: what Binit is running, then the commands most work starts from.
+pub(super) fn overview(
+    state: Option<&std::path::Path>,
+    live: Option<&super::manager::Live>,
+    style: &Style,
+) -> Vec<String> {
+    use command_catalog::Section;
+    use terminal_ui::{Glyph, Paint};
+
+    let dash = style.glyph(Glyph::Dash);
+    let mut lines = vec![format!(
+        "{} {}",
+        style.paint("binit", Paint::Bold),
+        env!("CARGO_PKG_VERSION")
+    )];
+    let (snapshot, declared) = static_facts(state, dash);
+    let rows = match live {
+        Some(live) => {
+            let shell = format!("bash {}", crate::releases::plain_text(&live.bash));
+            let snapshot = if snapshot == terminal_ui::short_id(&live.generation) {
+                snapshot
+            } else {
+                format!(
+                    "{}, next {snapshot}",
+                    terminal_ui::short_id(&live.generation)
+                )
+            };
+            let editor = match live.editor.as_str() {
+                "on" => terminal_ui::badge("on", style.color),
+                _ => style.paint("off", Paint::Dim),
+            };
+            vec![
+                ("shell", shell),
+                ("editor", editor),
+                ("plugins", live_counts(live, style)),
+                ("snapshot", snapshot),
+            ]
+        }
+        None => vec![
+            ("shell", style.paint("outside shell", Paint::Dim)),
+            ("editor", style.paint(dash, Paint::Dim)),
+            ("plugins", declared),
+            ("snapshot", snapshot),
+        ],
+    };
+    lines.extend(terminal_ui::kv_block(&rows, style));
+    let term_width = command_catalog::COMMANDS
+        .iter()
+        .filter_map(|command| command.primary.as_ref())
+        .map(|primary| primary.shown.len())
+        .max()
+        .unwrap_or(0);
+    for section in Section::ALL {
+        let mut primaries: Vec<_> = command_catalog::COMMANDS
+            .iter()
+            .filter_map(|command| command.primary.as_ref())
+            .filter(|primary| primary.section == section)
+            .collect();
+        primaries.sort_by_key(|primary| primary.rank);
+        lines.push(String::new());
+        lines.push(terminal_ui::section(section.title(), style.color));
+        let rows: Vec<(String, String)> = primaries
+            .iter()
+            .map(|primary| (primary.shown.to_owned(), primary.summary.to_owned()))
+            .collect();
+        lines.extend(terminal_ui::definitions_at(&rows, term_width, style));
+    }
+    lines.push(String::new());
+    lines.push(style.paint("binit help COMMAND", Paint::Dim));
+    lines
+}
+
+pub(super) fn print_overview(state: Option<&std::path::Path>, live: bool) -> Result<()> {
+    let live = if live {
+        Some(super::manager::Live::read()?)
+    } else {
+        None
+    };
+    print_lines(&overview(state, live.as_ref(), &Style::stdout()));
+    Ok(())
 }

@@ -194,6 +194,11 @@ fn run() -> Result<()> {
     }
 
     let parsed = cli::parse(std::env::args().skip(1).collect())?;
+    if let cli::Command::Overview { live } = parsed.command {
+        // The overview never fails for want of a state directory; it says what it could not read.
+        let state = parsed.state.map_or_else(default_state, Ok).ok();
+        return help::print_overview(state.as_deref(), live);
+    }
     match parsed.command {
         cli::Command::Version => {
             println!("binit {}", env!("CARGO_PKG_VERSION"));
@@ -217,9 +222,9 @@ fn run() -> Result<()> {
         cli::Command::Update { args, jobs } => {
             manager::update_command_with_jobs(&state, &args, jobs)?
         }
-        cli::Command::Plugins => manager::list(&state)?,
+        cli::Command::Plugins { live: _ } => manager::list(&state)?,
         cli::Command::PluginsSession { json } => manager::plugin_session(&state, json)?,
-        cli::Command::Inspect(id) => manager::inspect(&state, &id)?,
+        cli::Command::Inspect { id, live: _ } => manager::inspect(&state, &id)?,
         cli::Command::Shell => manager::shell(&state)?,
         cli::Command::Apply => manager::apply(&state)?,
         cli::Command::Prepare(config_path) => {
@@ -256,7 +261,10 @@ fn run() -> Result<()> {
         cli::Command::Project { directory, framed } => {
             project::project(&state, &directory, framed)?
         }
-        cli::Command::Version | cli::Command::Releases(_) | cli::Command::Config(_) => {
+        cli::Command::Version
+        | cli::Command::Releases(_)
+        | cli::Command::Config(_)
+        | cli::Command::Overview { .. } => {
             unreachable!()
         }
     }

@@ -35,21 +35,43 @@ class CommandGuideTests(unittest.TestCase):
         return subprocess.run([str(BINARY), *args], capture_output=True, text=True,
                               env={**self.env, **env}, cwd=self.root, timeout=15)
 
-    def test_bare_guide_is_bounded_and_needs_no_state(self):
-        for width in ('80', '44'):
+    def test_bare_overview_is_bounded_and_needs_no_state(self):
+        for width in ('80', '40'):
             result = self.command(COLUMNS=width, NO_COLOR='1', BINIT_STATE='relative')
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('current shell', result.stdout)
-            commands = ('sync --stage', 'candidate diff', 'candidate check PLAN', 'candidate select')
-            for command in commands:
-                self.assertIn(command, result.stdout)
-            steps = [result.stdout.index(command) for command in commands]
+            lines = result.stdout.splitlines()
+            self.assertRegex(lines[0], r'^binit \d+\.\d+\.\d+$')
+            self.assertRegex(result.stdout, r'(?m)^  shell +outside shell$')
+            for section in ('manage', 'inspect', 'shell'):
+                self.assertIn(f'\n{section}\n', result.stdout)
+            commands = ('sync --stage', 'update --check', 'diff', 'candidate select', 'rollback')
+            steps = [result.stdout.index(f'  {command}  ') for command in commands]
             self.assertEqual(steps, sorted(steps))
-            self.assertIn('show recorded lifecycle events', result.stdout)
+            self.assertEqual(lines[-1], 'binit help COMMAND')
             self.assertNotIn('\x1b', result.stdout)
-            self.assertTrue(all(len(line) <= int(width) for line in result.stdout.splitlines()))
-            self.assertLessEqual(len(result.stdout.splitlines()), 24)
+            self.assertTrue(all(len(line) <= int(width) for line in lines), result.stdout)
         self.assertFalse(self.state.exists())
+
+    def test_overview_uses_ascii_outside_a_utf8_locale(self):
+        for locale in ({'LC_ALL': 'C'}, {'LC_ALL': '', 'LC_CTYPE': 'POSIX', 'LANG': 'en_US.UTF-8'}):
+            result = self.command(NO_COLOR='1', **locale)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stdout.isascii(), result.stdout)
+            self.assertRegex(result.stdout, r'(?m)^  editor +-$')
+        result = self.command(NO_COLOR='1', LC_ALL='C.UTF-8')
+        self.assertRegex(result.stdout, r'(?m)^  editor +\u2014$')
+
+    def test_overview_reads_static_facts_from_the_state(self):
+        plugin = self.root / 'one'
+        plugin.mkdir()
+        (plugin / 'plugin.toml').write_text("schema=1\nid='one'\nentry='plugin.bash'\nload='startup'\n")
+        (plugin / 'plugin.bash').write_text(':\n')
+        self.assertEqual(self.command('add', str(plugin), '--disabled').returncode, 0)
+        generation = (self.state / 'current').read_text()
+        result = self.command(NO_COLOR='1')
+        self.assertRegex(result.stdout, r'(?m)^  plugins +1 declared, 1 disabled$')
+        self.assertRegex(result.stdout, rf'(?m)^  snapshot +{generation[:7]}$')
+        self.assertEqual(result.stdout, self.command('--state', str(self.state), NO_COLOR='1').stdout)
 
     def test_command_help_and_unknown_topic(self):
         left = self.command('help', 'update')
@@ -58,7 +80,29 @@ class CommandGuideTests(unittest.TestCase):
         self.assertEqual(left.stdout, right.stdout)
         self.assertIn('default 4', left.stdout)
         self.assertIn('enable|disable --plugin ID', self.command('help', 'completions').stdout)
-        self.assertNotEqual(self.command('help', 'missing-command').returncode, 0)
+        unknown = self.command('help', 'missing-command')
+        self.assertEqual(unknown.returncode, 2)
+        self.assertEqual(unknown.stdout, '')
+        self.assertEqual(unknown.stderr, 'binit: unknown command: missing-command\n')
+
+    def test_every_command_has_structured_help(self):
+        words = subprocess.run([str(BINARY), '__complete'], input='help\0', capture_output=True,
+                               text=True, env=self.env, timeout=15).stdout.split()
+        self.assertIn('candidate', words)
+        for word in words:
+            with self.subTest(command=word):
+                result = self.command('help', word, COLUMNS='40', NO_COLOR='1')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith(f'usage: binit {word}'), result.stdout)
+                self.assertIn('\nexamples\n', result.stdout)
+                self.assertTrue(all(len(line) <= 40 for line in result.stdout.splitlines()),
+                                result.stdout)
+                self.assertEqual(result.stdout, self.command(word, '--help', COLUMNS='40',
+                                                             NO_COLOR='1').stdout)
+        candidate = self.command('help', 'candidate', NO_COLOR='1').stdout
+        for section in ('subcommands', 'options', 'examples'):
+            self.assertIn(f'\n{section}\n', candidate)
+        self.assertRegex(candidate, r'(?m)^  restore ID +stage one plugin from an earlier snapshot$')
 
     def test_guide_uses_terminal_width_and_respects_no_color(self):
         for no_color in ('', '1'):
@@ -72,8 +116,8 @@ class CommandGuideTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     output = os.read(reader, 4096).replace(b'\r\n', b'\n')
                     plain = output.replace(b'\x1b[1m', b'').replace(b'\x1b[2m', b'').replace(b'\x1b[0m', b'').replace(b'\x1b[1;36m', b'')
-                    self.assertIn(b'  update --check  preview plugin updates\n', plain)
-                    for heading in (b'plugins', b'candidate', b'current shell'):
+                    self.assertIn(b'  update --check    preview updates\n', plain)
+                    for heading in (b'manage', b'inspect', b'shell'):
                         self.assertEqual(b'\x1b[1;36m' + heading + b'\x1b[0m' in output, not no_color)
                 finally:
                     os.close(writer)
@@ -90,7 +134,8 @@ class CommandGuideTests(unittest.TestCase):
                                     capture_output=True, text=True, env=dict(self.env, INPUTRC=str(inputrc)),
                                     cwd=self.root, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn('current shell', result.stdout)
+            self.assertRegex(result.stdout, r'(?m)^  shell +bash 5\.')
+            self.assertRegex(result.stdout, r'(?m)^  snapshot +[0-9a-f]{7}$')
             self.assertIn('binit 0.', result.stdout)
             self.assertIn('usage: binit report ID', result.stdout)
             self.assertIn('enable|disable --plugin ID', result.stdout)

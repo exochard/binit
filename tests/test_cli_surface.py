@@ -55,10 +55,10 @@ class StaticViewTests(unittest.TestCase):
         self.assertRegex(two, r'(?m)^   └─ one +enabled$')
 
     def test_views_degrade_to_ascii_and_narrow_terminals(self):
-        for args in (('plugins',), ('inspect', 'one'), ('why', 'one'), ('why', 'two'), ()):
+        for args in (('plugins',), ('inspect', 'one'), ('why', 'one'), ('why', 'two'), ('doctor',), ()):
             with self.subTest(args=args):
                 ascii_run = self.command(*args, LC_ALL='C')
-                self.assertEqual(ascii_run.returncode, 0, ascii_run.stderr)
+                self.assertEqual(ascii_run.returncode, 1 if args == ('doctor',) else 0, ascii_run.stderr)
                 self.assertTrue(ascii_run.stdout.isascii(), ascii_run.stdout)
                 narrow = self.command(*args, COLUMNS='40')
                 self.assertTrue(all(len(line) <= 40 for line in narrow.stdout.splitlines()),
@@ -91,6 +91,32 @@ class StaticViewTests(unittest.TestCase):
         missing = self.command('why', 'absent')
         self.assertEqual(missing.returncode, 1)
         self.assertEqual(missing.stderr, 'binit: plugin not installed: absent\n')
+
+
+    def test_doctor_groups_findings_and_fails_on_a_missing_command(self):
+        result = self.command('doctor')
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, 'binit: doctor: 1 check failed\n')
+        self.assertRegex(result.stdout, r'^state\n✓ directory +private\n✓ current +[0-9a-f]{7} verified\n')
+        self.assertRegex(result.stdout, r'(?m)^plugins\n✓ one +sh +/\S+/sh$')
+        self.assertRegex(result.stdout, r'(?m)^✗ one +binit_absent_tool +missing$')
+        plan = self.root / 'checks.toml'
+        plan.write_text('schema = 1\n\n[[checks]]\nid = "starts"\nscript = "ok.bash"\nsamples = 2\n\n'
+                        '[[checks]]\nid = "greets"\nscript = "fail.bash"\n')
+        (self.root / 'ok.bash').write_text(':\n')
+        (self.root / 'fail.bash').write_text('false\n')
+        checked = self.command('doctor', str(plan), '--no-trace')
+        self.assertEqual(checked.returncode, 1, checked.stderr)
+        self.assertRegex(checked.stdout, r'(?m)^checks\n✓ starts +2 samples +\S+ (us|ms|s)$')
+        self.assertRegex(checked.stdout, r'(?m)^✗ greets +returned a failure$')
+        self.assertEqual(checked.stderr, 'binit: doctor: 2 checks failed\n')
+
+    def test_diff_is_candidate_diff(self):
+        shortcut = self.command('diff')
+        self.assertEqual(shortcut.returncode, 1)
+        direct = self.command('candidate', 'diff')
+        self.assertEqual((shortcut.stdout, shortcut.stderr), (direct.stdout, direct.stderr))
+        self.assertIn('no candidate prepared', shortcut.stderr)
 
 
 class LiveViewTests(unittest.TestCase):

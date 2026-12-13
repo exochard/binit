@@ -46,6 +46,8 @@ pub(crate) enum Command {
         id: String,
         live: bool,
     },
+    Diff(Vec<String>),
+    Doctor(Vec<String>),
 
     Shell,
     Apply,
@@ -191,6 +193,8 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
             id: args[1].clone(),
             live: from_shell,
         },
+        ("diff", _) => Command::Diff(args.split_off(1)),
+        ("doctor", _) => Command::Doctor(args.split_off(1)),
 
         ("shell", 1) => Command::Shell,
         ("apply", 1) => Command::Apply,

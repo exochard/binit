@@ -226,6 +226,11 @@ fn run() -> Result<()> {
         cli::Command::PluginsSession { json } => manager::plugin_session(&state, json)?,
         cli::Command::Inspect { id, live } => manager::inspect(&state, &id, live)?,
         cli::Command::Why { id, live } => manager::why(&state, &id, live)?,
+        cli::Command::Diff(mut args) => {
+            args.insert(0, "diff".to_owned());
+            candidate::command(&state, &args)?
+        }
+        cli::Command::Doctor(args) => diagnose::doctor(&state, &args)?,
         cli::Command::Shell => manager::shell(&state)?,
         cli::Command::Apply => manager::apply(&state)?,
         cli::Command::Prepare(config_path) => {

@@ -1820,7 +1820,7 @@ fn schedule(live: &Live) -> Option<String> {
 }
 
 /// A required command as the shell resolves it, or as `PATH` resolves it outside a shell.
-fn resolve(name: &str, live: Option<&Live>) -> String {
+pub(super) fn resolve(name: &str, live: Option<&Live>) -> String {
     if let Some(live) = live {
         if let Some((_, found)) = live.resolved.iter().find(|(word, _)| word == name) {
             return crate::releases::plain_text(found);

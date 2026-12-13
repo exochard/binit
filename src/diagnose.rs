@@ -333,19 +333,15 @@ fn print_report(report: &serde_json::Value) {
     }
 }
 
-pub(super) fn command(state: &Path, args: &[String]) -> Result<()> {
-    let (plan, json, trace) = match args {
-        [plan] => (Path::new(plan), false, true),
-        [plan, option] if option == "--json" => (Path::new(plan), true, true),
-        [plan, option] if option == "--no-trace" => (Path::new(plan), false, false),
-        [plan, first, second]
-            if (first == "--json" && second == "--no-trace")
-                || (first == "--no-trace" && second == "--json") =>
-        {
-            (Path::new(plan), true, false)
-        }
-        _ => return Err("usage: binit diagnose PLAN [--json] [--no-trace]".into()),
-    };
+/// One diagnostic run: the checked generation, the run's ID, its receipt and its reports.
+struct Run {
+    generation: String,
+    id: String,
+    receipt: checks::Receipt,
+    reports: Vec<serde_json::Value>,
+}
+
+fn run(state: &Path, plan: &Path, trace: bool) -> Result<Run> {
     if std::env::var_os("__binit_in_check").is_some() {
         return Err("diagnostic checks cannot be nested".into());
     }
@@ -366,6 +362,33 @@ pub(super) fn command(state: &Path, args: &[String]) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let receipt = checks::run(&subject, &state, plan, &root, trace, None)?;
     let reports = reports(&root)?;
+    Ok(Run {
+        generation,
+        id,
+        receipt,
+        reports,
+    })
+}
+
+pub(super) fn command(state: &Path, args: &[String]) -> Result<()> {
+    let (plan, json, trace) = match args {
+        [plan] => (Path::new(plan), false, true),
+        [plan, option] if option == "--json" => (Path::new(plan), true, true),
+        [plan, option] if option == "--no-trace" => (Path::new(plan), false, false),
+        [plan, first, second]
+            if (first == "--json" && second == "--no-trace")
+                || (first == "--no-trace" && second == "--json") =>
+        {
+            (Path::new(plan), true, false)
+        }
+        _ => return Err("usage: binit diagnose PLAN [--json] [--no-trace]".into()),
+    };
+    let Run {
+        generation,
+        id,
+        receipt,
+        reports,
+    } = run(state, plan, trace)?;
     if json {
         println!(
             "{}",
@@ -409,6 +432,265 @@ pub(super) fn command(state: &Path, args: &[String]) -> Result<()> {
     }
     if !receipt.passed() {
         return Err(receipt.failure_reason().into());
+    }
+    Ok(())
+}
+
+/// One row of `binit doctor`: whether it passed, what was checked and what was found.
+struct Finding {
+    passed: Option<bool>,
+    subject: String,
+    item: String,
+    detail: String,
+}
+
+impl Finding {
+    fn new(passed: Option<bool>, subject: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::item(passed, subject, "", detail)
+    }
+
+    fn item(
+        passed: Option<bool>,
+        subject: impl Into<String>,
+        item: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            passed,
+            subject: subject.into(),
+            item: item.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// State directory and snapshot checks that need no plan.
+fn state_findings(state: &Path) -> (Vec<Finding>, Option<Lock>) {
+    let mut findings = vec![match check_private_dir(state) {
+        Ok(()) => Finding::new(Some(true), "directory", "private"),
+        Err(error) => Finding::new(Some(false), "directory", error.to_string()),
+    }];
+    let mut lock = None;
+    for name in ["current", "previous"] {
+        let finding = match fs::symlink_metadata(state.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Finding::new(None, name, "none")
+            }
+            _ => match pointer(state, name)
+                .and_then(|id| verify_generation_checks(state, &id).map(|checked| (id, checked)))
+            {
+                Ok((id, checked)) => {
+                    let detail = format!("{} verified", terminal_ui::short_id(&id));
+                    if name == "current" {
+                        lock = Some(checked);
+                    }
+                    Finding::new(Some(true), name, detail)
+                }
+                Err(error) => Finding::new(Some(false), name, error.to_string()),
+            },
+        };
+        findings.push(finding);
+    }
+    (findings, lock)
+}
+
+/// Each enabled plugin's required commands on PATH and its dependencies in the snapshot.
+fn plugin_findings(lock: &Lock) -> Vec<Finding> {
+    let catalog = manager::catalog(lock);
+    let mut findings = Vec::new();
+    for entry in catalog.iter().filter(|entry| entry.enabled) {
+        let id = &entry.plugin.id;
+        for name in &entry.plugin.requires {
+            let found = manager::resolve(name, None);
+            let shown = releases::plain_text(name);
+            findings.push(if found.is_empty() {
+                Finding::item(Some(false), id, shown, "missing")
+            } else {
+                Finding::item(Some(true), id, shown, found)
+            });
+        }
+        for name in &entry.plugin.depends {
+            let state = match catalog.iter().find(|other| other.plugin.id == *name) {
+                Some(other) if other.enabled => "enabled",
+                Some(_) => "disabled",
+                None => "not installed",
+            };
+            findings.push(Finding::item(Some(state == "enabled"), id, name, state));
+        }
+    }
+    if findings.is_empty() {
+        let enabled = catalog.iter().filter(|entry| entry.enabled).count();
+        findings.push(Finding::new(
+            Some(true),
+            terminal_ui::plural(enabled, "plugin", "plugins"),
+            "no requirements",
+        ));
+    }
+    findings
+}
+
+/// Why one sample did not pass, in the words `failure_reason` uses, or `None` when it passed.
+fn sample_problem(sample: &serde_json::Value, max_elapsed_ms: Option<f64>) -> Option<&'static str> {
+    let flag = |key: &str| sample[key].as_bool().unwrap_or(false);
+    let number = |key: &str| sample[key].as_i64();
+    if flag("timed_out") {
+        Some("timed out")
+    } else if number("interrupted").unwrap_or(0) != 0 {
+        Some("was interrupted")
+    } else if sample["phase"] != "complete" || sample["check_return"].is_null() {
+        Some("stopped before its check script finished")
+    } else if number("check_return") != Some(0)
+        || number("code") != Some(0)
+        || !sample["signal"].is_null()
+    {
+        Some("returned a failure")
+    } else if !flag("output_complete") {
+        Some("left incomplete output capture")
+    } else if !flag("generation_unchanged") {
+        Some("changed its generation copy")
+    } else if sample["diagnostic"]["complete"] == false {
+        Some("left incomplete diagnostic evidence")
+    } else if max_elapsed_ms
+        .is_some_and(|limit| sample["elapsed_ms"].as_f64().unwrap_or(f64::MAX) > limit)
+    {
+        Some("exceeded its elapsed-time limit")
+    } else {
+        None
+    }
+}
+
+/// One row per check of the plan: its samples and slowest time, or the first problem found.
+fn check_findings(run: &Run) -> Result<Vec<Finding>> {
+    let receipt = serde_json::to_value(&run.receipt)?;
+    let specs = receipt["context"]["binding"]["plan"]["checks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let samples = receipt["samples"].as_array().cloned().unwrap_or_default();
+    let mut findings = Vec::new();
+    for spec in &specs {
+        let id = spec["id"].as_str().unwrap_or("unknown");
+        let limit = spec["max_elapsed_ms"].as_f64();
+        let ran: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample["check"] == id)
+            .collect();
+        let problem = ran.iter().find_map(|sample| sample_problem(sample, limit));
+        let expected = spec["samples"].as_u64().unwrap_or(1) as usize;
+        let slowest = ran
+            .iter()
+            .filter_map(|sample| sample["elapsed_ms"].as_f64())
+            .fold(0.0, f64::max);
+        findings.push(match problem {
+            Some(problem) => Finding::new(Some(false), releases::plain_text(id), problem),
+            None if ran.len() < expected => {
+                Finding::new(Some(false), releases::plain_text(id), "not run")
+            }
+            None => Finding::item(
+                Some(true),
+                releases::plain_text(id),
+                terminal_ui::plural(ran.len(), "sample", "samples"),
+                terminal_ui::format_micros((slowest * 1000.0) as u64),
+            ),
+        });
+    }
+    if !run.receipt.passed() && findings.iter().all(|finding| finding.passed == Some(true)) {
+        findings.push(Finding::new(
+            Some(false),
+            "receipt",
+            run.receipt.failure_reason(),
+        ));
+    }
+    let mut conflicts = Vec::new();
+    for report in &run.reports {
+        for conflict in report["namespace"]["conflicts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            conflicts.push(Finding::item(
+                Some(false),
+                releases::plain_text(conflict["plugin"].as_str().unwrap_or("unknown")),
+                releases::plain_text(conflict["symbol"].as_str().unwrap_or("unknown")),
+                format!(
+                    "blocked by {}",
+                    releases::plain_text(
+                        conflict["existing_owner"]
+                            .as_str()
+                            .unwrap_or("caller or unknown")
+                    )
+                ),
+            ));
+        }
+    }
+    findings.extend(conflicts);
+    Ok(findings)
+}
+
+fn findings_table(findings: &[Finding], style: &terminal_ui::Style) -> Vec<String> {
+    use terminal_ui::{Cell, Paint};
+
+    let mut table = terminal_ui::Table::new(&[]);
+    let items = findings.iter().any(|finding| !finding.item.is_empty());
+    for finding in findings {
+        let word = match finding.passed {
+            Some(true) => "passed",
+            Some(false) => "failed",
+            None => "none",
+        };
+        let mut cells = vec![Cell::plain(&finding.subject)];
+        if items {
+            cells.push(Cell::plain(&finding.item));
+        }
+        cells.push(Cell::new(
+            &finding.detail,
+            if finding.passed == Some(false) {
+                Paint::Err
+            } else {
+                Paint::Dim
+            },
+        ));
+        table.row(Some(terminal_ui::state_mark(word, style.utf8)), cells);
+    }
+    table.render(style)
+}
+
+/// `binit doctor [PLAN [--no-trace]]`: the state directory, the snapshots and each plugin's
+/// requirements, then with a plan the `diagnose` checks, grouped with a mark per row.
+pub(super) fn doctor(state: &Path, args: &[String]) -> Result<()> {
+    let (plan, trace) = match args {
+        [] => (None, true),
+        [plan] => (Some(Path::new(plan)), true),
+        [plan, option] if option == "--no-trace" => (Some(Path::new(plan)), false),
+        _ => return Err("usage: binit doctor [PLAN [--no-trace]]".into()),
+    };
+    let style = terminal_ui::Style::stdout();
+    let (state_rows, lock) = state_findings(state);
+    let mut groups = vec![("state", state_rows)];
+    if let Some(lock) = &lock {
+        groups.push(("plugins", plugin_findings(lock)));
+    }
+    if let Some(plan) = plan {
+        let run = run(state, plan, trace)?;
+        groups.push(("checks", check_findings(&run)?));
+    }
+    let failed = groups
+        .iter()
+        .flat_map(|(_, findings)| findings)
+        .filter(|finding| finding.passed == Some(false))
+        .count();
+    for (title, findings) in &groups {
+        println!("{}", terminal_ui::section(title, style.color));
+        for line in findings_table(findings, &style) {
+            println!("{line}");
+        }
+    }
+    if failed > 0 {
+        return Err(format!(
+            "doctor: {} failed",
+            terminal_ui::plural(failed, "check", "checks")
+        )
+        .into());
     }
     Ok(())
 }

@@ -338,10 +338,21 @@ pub(super) fn title_lines(title: &str, meta: &str, style: &Style) -> Vec<String>
     if columns(title) + 2 + columns(meta) <= style.width || meta.is_empty() {
         return vec![heading(title, meta, style.color)];
     }
-    let mut lines = vec![bold(title, style.color)];
-    for part in wrap(meta, style.width.saturating_sub(2)) {
-        lines.push(dim(&format!("  {part}"), style.color));
+    // Facts break at their separators, so `outside shell` stays on one line.
+    let room = style.width.saturating_sub(2);
+    let separator = format!(" {} ", style.dot());
+    let mut rows: Vec<String> = Vec::new();
+    for fact in meta.split(separator.as_str()) {
+        match rows.last_mut() {
+            Some(row) if columns(row) + columns(&separator) + columns(fact) <= room => {
+                row.push_str(&separator);
+                row.push_str(fact);
+            }
+            _ => rows.extend(wrap(fact, room)),
+        }
     }
+    let mut lines = vec![bold(title, style.color)];
+    lines.extend(rows.iter().map(|row| dim(&format!("  {row}"), style.color)));
     lines
 }
 
@@ -944,6 +955,30 @@ mod tests {
             &style(17, false, true),
         );
         assert_eq!(block, ["  source  a b c d", "  pin     x"]);
+    }
+
+    #[test]
+    fn titles_move_their_facts_below_when_narrow() {
+        assert_eq!(
+            title_lines(
+                "plugins",
+                "5 plugins · snapshot 71b6016",
+                &style(80, false, true)
+            ),
+            ["plugins  5 plugins · snapshot 71b6016"]
+        );
+        assert_eq!(
+            title_lines(
+                "plugins",
+                "5 plugins - snapshot 71b6016 - outside shell",
+                &style(30, false, false)
+            ),
+            [
+                "plugins",
+                "  5 plugins - snapshot 71b6016",
+                "  outside shell"
+            ]
+        );
     }
 
     #[test]

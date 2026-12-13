@@ -9,7 +9,22 @@ pub(super) const CHANGED: &str = "↗";
 pub(super) const DASH: &str = "-";
 
 pub(super) fn ansi(terminal: bool) -> bool {
-    terminal && std::env::var_os("TERM").is_some_and(|term| !term.is_empty() && term != "dumb")
+    ansi_from(terminal, |name| std::env::var_os(name))
+}
+
+/// `ansi` with the environment passed in: a terminal whose `TERM` is set and not `dumb`.
+pub(super) fn ansi_from(terminal: bool, read: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    terminal && read("TERM").is_some_and(|term| !term.is_empty() && term != "dumb")
+}
+
+/// Whether `BINIT_REDUCED_MOTION` asks for output that changes only when its state does:
+/// set to anything but empty or `0`.
+pub(super) fn reduced_motion() -> bool {
+    reduced_motion_from(|name| std::env::var_os(name))
+}
+
+fn reduced_motion_from(read: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    read("BINIT_REDUCED_MOTION").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
 pub(super) fn color(terminal: bool) -> bool {
@@ -1083,6 +1098,29 @@ mod tests {
                 "             N]"
             ]
         );
+    }
+
+    #[test]
+    fn dumb_terminals_get_no_escapes_and_motion_reduces_on_request() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        assert!(ansi_from(true, env(&[("TERM", "xterm-256color")])));
+        assert!(!ansi_from(true, env(&[("TERM", "dumb")])));
+        assert!(!ansi_from(true, env(&[("TERM", "")])));
+        assert!(!ansi_from(true, env(&[])));
+        assert!(!ansi_from(false, env(&[("TERM", "xterm-256color")])));
+
+        assert!(reduced_motion_from(env(&[("BINIT_REDUCED_MOTION", "1")])));
+        assert!(reduced_motion_from(env(&[("BINIT_REDUCED_MOTION", "yes")])));
+        assert!(!reduced_motion_from(env(&[("BINIT_REDUCED_MOTION", "0")])));
+        assert!(!reduced_motion_from(env(&[("BINIT_REDUCED_MOTION", "")])));
+        assert!(!reduced_motion_from(env(&[])));
     }
 
     #[test]

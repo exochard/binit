@@ -1,13 +1,14 @@
-use crate::terminal_ui;
+use crate::terminal_ui::{self, Glyph};
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const SPINNER_UTF8: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 const BAR_WIDTH: usize = 24;
 const MAX_NAME_WIDTH: usize = 27;
 const NARROW_THRESHOLD: usize = 60;
@@ -16,16 +17,88 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static SIGNALED: AtomicBool = AtomicBool::new(false);
+/// Lines of the live frame above the cursor, for the signal handler to erase.
+static DRAWN: AtomicUsize = AtomicUsize::new(0);
+/// The running `FetchAction`, so the signal handler can name what stopped.
+static ACTION: AtomicU8 = AtomicU8::new(0);
 
 fn progress_enabled() -> bool {
-    terminal_ui::ansi(io::stdout().is_terminal() && io::stderr().is_terminal())
-        && !std::env::var_os("BINIT_PROGRESS").is_some_and(|value| value == "0")
+    progress_enabled_from(
+        io::stdout().is_terminal() && io::stderr().is_terminal(),
+        |name| std::env::var_os(name),
+    )
+}
+
+/// Live output needs a terminal on stdout and stderr that understands cursor movement.
+fn progress_enabled_from(
+    terminals: bool,
+    read: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    !read("BINIT_PROGRESS").is_some_and(|value| value == "0")
+        && terminal_ui::ansi_from(terminals, read)
+}
+
+/// What live output may use: color, non-ASCII marks and motion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Look {
+    color: bool,
+    utf8: bool,
+    /// `BINIT_REDUCED_MOTION`: fixed marks, no animated bar, and a redraw only on a change.
+    still: bool,
+}
+
+impl Look {
+    fn detect() -> Self {
+        Self {
+            color: terminal_ui::color(true),
+            utf8: terminal_ui::utf8_locale(),
+            still: terminal_ui::reduced_motion(),
+        }
+    }
+
+    fn glyph(self, glyph: Glyph) -> &'static str {
+        terminal_ui::glyph(glyph, self.utf8)
+    }
+
+    /// The mark of work in progress: a spinner frame, or a fixed mark when motion is reduced.
+    fn working(self, frame: usize) -> &'static str {
+        match (self.still, self.utf8) {
+            (false, true) => SPINNER_UTF8[frame % SPINNER_UTF8.len()],
+            (false, false) => SPINNER_ASCII[frame % SPINNER_ASCII.len()],
+            (true, true) => "▸",
+            (true, false) => ">",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Activity {
     Sample { current: usize, total: usize },
     Phase(&'static str),
+}
+
+/// One frame of the single-line spinner, clipped to `limit` characters of text.
+fn spinner_line(
+    label: &str,
+    activity: Option<Activity>,
+    frame: usize,
+    look: Look,
+    limit: usize,
+) -> String {
+    let text = match activity {
+        Some(Activity::Sample { current, total }) => format!("{label}  sample {current}/{total}"),
+        Some(Activity::Phase(phase)) => format!("{label}  {phase}"),
+        None => label.to_owned(),
+    };
+    let end = text
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(index, _)| index);
+    format!(
+        "{} {}",
+        terminal_ui::accent(look.working(frame), look.color),
+        &text[..end]
+    )
 }
 
 pub(super) struct Progress {
@@ -42,39 +115,28 @@ impl Progress {
         let (stop, receive) = mpsc::channel();
         let activity = Arc::new(Mutex::new(None::<Activity>));
         let displayed = Arc::clone(&activity);
-        let color = terminal_ui::color(true);
+        let look = Look::detect();
         let thread = thread::Builder::new()
             .spawn(move || {
                 if receive.recv_timeout(INITIAL_DELAY) != Err(RecvTimeoutError::Timeout) {
                     return;
                 }
-                for frame in SPINNER_FRAMES.into_iter().cycle() {
+                let mut shown = String::new();
+                for frame in 0usize.. {
                     let detail = displayed.lock().ok().and_then(|activity| *activity);
-                    let mut stderr = io::stderr().lock();
-                    let text = match detail {
-                        Some(Activity::Sample { current, total }) => {
-                            format!("{label}  sample {current}/{total}")
-                        }
-                        Some(Activity::Phase(phase)) => format!("{label}  {phase}"),
-                        None => label.to_owned(),
-                    };
                     let limit = terminal_ui::width(true, libc::STDERR_FILENO).saturating_sub(3);
-                    let end = text
-                        .char_indices()
-                        .nth(limit)
-                        .map_or(text.len(), |(index, _)| index);
-                    let (accent, reset) = if color {
-                        ("\x1b[36m", "\x1b[0m")
-                    } else {
-                        ("", "")
-                    };
-                    if write!(stderr, "\r\x1b[2K{accent}{frame}{reset} {}", &text[..end])
-                        .and_then(|()| stderr.flush())
-                        .is_err()
-                    {
-                        break;
+                    let line = spinner_line(label, detail, frame, look, limit);
+                    // With reduced motion the line is drawn again only when its text changes.
+                    if !(look.still && line == shown) {
+                        let mut stderr = io::stderr().lock();
+                        if write!(stderr, "\r\x1b[2K{line}")
+                            .and_then(|()| stderr.flush())
+                            .is_err()
+                        {
+                            break;
+                        }
+                        shown = line;
                     }
-                    drop(stderr);
                     if receive.recv_timeout(FRAME_INTERVAL) != Err(RecvTimeoutError::Timeout) {
                         break;
                     }
@@ -116,17 +178,48 @@ impl Drop for Progress {
     }
 }
 
+/// What a signal leaves in place of the live frame: the frame erased, one plain line naming
+/// what stopped, and the cursor shown. It fills `out` without allocating, so the signal
+/// handler can call it, and returns the length used.
+fn signal_frame(drawn: usize, action: u8, out: &mut [u8; 64]) -> usize {
+    let mut len = 0;
+    let mut put = |bytes: &[u8]| {
+        let take = bytes.len().min(out.len() - len);
+        out[len..len + take].copy_from_slice(&bytes[..take]);
+        len += take;
+    };
+    if drawn > 0 {
+        let mut digits = [0u8; 20];
+        let mut start = digits.len();
+        let mut rest = drawn;
+        while rest > 0 {
+            start -= 1;
+            digits[start] = b'0' + (rest % 10) as u8;
+            rest /= 10;
+        }
+        put(b"\x1b[");
+        put(&digits[start..]);
+        put(b"F\x1b[J");
+    }
+    if let Some(action) = FetchAction::from_code(action) {
+        put(action.stopped_title().as_bytes());
+    }
+    put(b"\n\x1b[?25h");
+    len
+}
+
 extern "C" fn restore_cursor_on_signal(signal: libc::c_int) {
     SIGNALED.store(true, Ordering::SeqCst);
     if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
-        let sequence = b"\x1b[?25h\n";
+        let mut sequence = [0u8; 64];
+        let len = signal_frame(
+            DRAWN.load(Ordering::SeqCst),
+            ACTION.load(Ordering::SeqCst),
+            &mut sequence,
+        );
         // write(2), sigaction(2), pthread_sigmask(3) and raise(3) are async-signal-safe.
         unsafe {
-            let _ = libc::write(
-                libc::STDERR_FILENO,
-                sequence.as_ptr().cast(),
-                sequence.len(),
-            );
+            let _ = libc::write(libc::STDERR_FILENO, sequence.as_ptr().cast(), len);
         }
     }
     unsafe {
@@ -203,27 +296,53 @@ pub(super) enum FetchAction {
 }
 
 impl FetchAction {
+    fn code(self) -> u8 {
+        match self {
+            Self::Sync => 1,
+            Self::Update => 2,
+            Self::Check => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Sync),
+            2 => Some(Self::Update),
+            3 => Some(Self::Check),
+            _ => None,
+        }
+    }
+
     fn active_verb(self) -> &'static str {
         match self {
-            Self::Sync => "Syncing",
-            Self::Update => "Updating",
-            Self::Check => "Checking",
+            Self::Sync => "syncing",
+            Self::Update => "updating",
+            Self::Check => "checking",
         }
     }
 
     fn done_verb(self) -> &'static str {
         match self {
-            Self::Sync => "Synced",
-            Self::Update => "Updated",
-            Self::Check => "Checked",
+            Self::Sync => "synced",
+            Self::Update => "updated",
+            Self::Check => "checked",
         }
     }
 
     fn stopped_title(self) -> &'static str {
         match self {
-            Self::Sync => "Sync stopped",
-            Self::Update => "Update stopped",
-            Self::Check => "Check stopped",
+            Self::Sync => "sync stopped",
+            Self::Update => "update stopped",
+            Self::Check => "check stopped",
+        }
+    }
+
+    /// The final state of a row that finished without one. Sync builds such a row from a
+    /// fresh Git checkout; the other actions name every final state themselves.
+    fn plain_status(self) -> Option<&'static str> {
+        match self {
+            Self::Sync => Some("synced"),
+            Self::Update | Self::Check => None,
         }
     }
 }
@@ -252,6 +371,13 @@ enum RowState {
         started: Instant,
         event: &'static str,
         bytes: Option<u64>,
+    },
+    /// The source is fetched and the row waits for its package; not a final state.
+    Fetched {
+        started: Instant,
+        pin: Option<String>,
+        bytes: Option<u64>,
+        elapsed: Duration,
     },
     Done {
         started: Option<Instant>,
@@ -310,7 +436,8 @@ impl RowReporter {
             RowState::Receiving { started, bytes, .. }
             | RowState::Resolving { started, bytes, .. }
             | RowState::Snapshotting { started, bytes }
-            | RowState::RunningHook { started, bytes, .. } => (*started, *bytes),
+            | RowState::RunningHook { started, bytes, .. }
+            | RowState::Fetched { started, bytes, .. } => (*started, *bytes),
             RowState::Done { started, bytes, .. } => (started.unwrap_or_else(Instant::now), *bytes),
             _ => (Instant::now(), None),
         }
@@ -377,16 +504,25 @@ impl RowReporter {
         }
     }
 
+    /// Ends the current phase. A finish without a status straight after a fetch ends only the
+    /// fetch: the row reads `fetched` until the next finish gives its final state.
     pub(super) fn finish(&self, pin: Option<String>, status: Option<String>, changed: bool) {
         if let Ok(mut rows) = self.rows.lock()
             && let Some(row) = rows.get_mut(self.index)
         {
+            let fetching = matches!(
+                row.state,
+                RowState::Connecting { .. }
+                    | RowState::Receiving { .. }
+                    | RowState::Resolving { .. }
+            );
             let (started, elapsed, bytes) = match row.state {
                 RowState::Connecting { started } => (Some(started), Some(started.elapsed()), None),
                 RowState::Receiving { started, bytes, .. }
                 | RowState::Resolving { started, bytes, .. }
                 | RowState::Snapshotting { started, bytes }
-                | RowState::RunningHook { started, bytes, .. } => {
+                | RowState::RunningHook { started, bytes, .. }
+                | RowState::Fetched { started, bytes, .. } => {
                     (Some(started), Some(started.elapsed()), bytes)
                 }
                 RowState::Done {
@@ -397,13 +533,21 @@ impl RowReporter {
                 } => (started, started.map(|t| t.elapsed()).or(elapsed), bytes),
                 _ => (None, None, None),
             };
-            row.state = RowState::Done {
-                started,
-                pin,
-                status,
-                changed,
-                bytes,
-                elapsed,
+            row.state = match (fetching, started, elapsed) {
+                (true, Some(started), Some(elapsed)) if status.is_none() => RowState::Fetched {
+                    started,
+                    pin,
+                    bytes,
+                    elapsed,
+                },
+                _ => RowState::Done {
+                    started,
+                    pin,
+                    status,
+                    changed,
+                    bytes,
+                    elapsed,
+                },
             };
         }
     }
@@ -434,10 +578,12 @@ impl FetchProgress {
         ));
         let shared = Arc::clone(&rows);
         let (commands, receive) = mpsc::channel();
-        let color = terminal_ui::color(true);
+        let look = Look::detect();
         let started = Instant::now();
+        ACTION.store(action.code(), Ordering::SeqCst);
+        DRAWN.store(0, Ordering::SeqCst);
         let thread = thread::Builder::new()
-            .spawn(move || render_loop(action, shared, receive, color, started))
+            .spawn(move || render_loop(action, shared, receive, look, started))
             .ok()?;
         Some(Self {
             rows,
@@ -497,6 +643,7 @@ fn clear_drawn(drawn: &mut usize) {
     if *drawn > 0 {
         let _ = write!(buf, "\x1b[{}F\x1b[J", *drawn);
         *drawn = 0;
+        DRAWN.store(0, Ordering::SeqCst);
     }
     if CURSOR_HIDDEN.swap(false, Ordering::SeqCst) {
         buf.push_str("\x1b[?25h");
@@ -515,12 +662,13 @@ fn write_frame(
     hide_cursor: bool,
     show_cursor: bool,
 ) -> io::Result<()> {
+    // The signal handler has already replaced the frame; drawing again would bring it back.
+    if SIGNALED.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let mut buf = String::new();
     let mut hid_now = false;
-    if hide_cursor
-        && !SIGNALED.load(Ordering::SeqCst)
-        && !CURSOR_HIDDEN.swap(true, Ordering::SeqCst)
-    {
+    if hide_cursor && !CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
         buf.push_str("\x1b[?25l");
         hid_now = true;
     }
@@ -547,6 +695,7 @@ fn write_frame(
     }
     if result.is_ok() {
         *drawn = lines.len();
+        DRAWN.store(*drawn, Ordering::SeqCst);
     }
     result
 }
@@ -555,12 +704,31 @@ fn render_loop(
     action: FetchAction,
     rows: Arc<Mutex<Vec<Row>>>,
     receive: mpsc::Receiver<Command>,
-    color: bool,
+    look: Look,
     started: Instant,
 ) {
     let mut paused = false;
     let mut drawn = 0usize;
     let mut frame = 0usize;
+    let mut shown: Vec<String> = Vec::new();
+    let render = |finished: bool, frame: usize| {
+        let snapshot = rows.lock().map(|guard| guard.clone()).unwrap_or_default();
+        render_frame(
+            action,
+            &snapshot,
+            finished,
+            started.elapsed(),
+            frame,
+            terminal_ui::width(true, libc::STDERR_FILENO),
+            terminal_ui::height(true, libc::STDERR_FILENO),
+            look,
+        )
+    };
+    // The closing frame replaces the live one, so no spinner or meter stays on screen.
+    let close = |drawn: &mut usize, frame: usize| {
+        let _ = write_frame(&render(true, frame), drawn, false, true);
+        ensure_cursor_visible();
+    };
 
     // Drain any immediate command (e.g., an already-finished fast local run or an initial SSH/hook pause).
     loop {
@@ -573,21 +741,7 @@ fn render_loop(
                 paused = false;
             }
             Ok(Command::Finish) => {
-                let snapshot = rows.lock().map(|guard| guard.clone()).unwrap_or_default();
-                let width = terminal_ui::width(true, libc::STDERR_FILENO);
-                let height = terminal_ui::height(true, libc::STDERR_FILENO);
-                let lines = render_frame(
-                    action,
-                    &snapshot,
-                    true,
-                    started.elapsed(),
-                    frame,
-                    width,
-                    height,
-                    color,
-                );
-                let _ = write_frame(&lines, &mut drawn, false, true);
-                ensure_cursor_visible();
+                close(&mut drawn, frame);
                 return;
             }
             Ok(Command::Abort) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -600,22 +754,15 @@ fn render_loop(
 
     loop {
         if !paused {
-            let snapshot = rows.lock().map(|guard| guard.clone()).unwrap_or_default();
-            let width = terminal_ui::width(true, libc::STDERR_FILENO);
-            let height = terminal_ui::height(true, libc::STDERR_FILENO);
-            let lines = render_frame(
-                action,
-                &snapshot,
-                false,
-                started.elapsed(),
-                frame,
-                width,
-                height,
-                color,
-            );
-            if write_frame(&lines, &mut drawn, true, false).is_err() {
-                ensure_cursor_visible();
-                return;
+            let lines = render(false, frame);
+            // With reduced motion a frame is drawn again only when a phase or percentage
+            // changed, since nothing else in it moves.
+            if !(look.still && drawn > 0 && lines == shown) {
+                if write_frame(&lines, &mut drawn, true, false).is_err() {
+                    ensure_cursor_visible();
+                    return;
+                }
+                shown = lines;
             }
             frame = frame.wrapping_add(1);
         }
@@ -635,25 +782,16 @@ fn render_loop(
                 paused = false;
             }
             Ok(Command::Finish) => {
-                let snapshot = rows.lock().map(|guard| guard.clone()).unwrap_or_default();
-                let width = terminal_ui::width(true, libc::STDERR_FILENO);
-                let height = terminal_ui::height(true, libc::STDERR_FILENO);
-                let lines = render_frame(
-                    action,
-                    &snapshot,
-                    true,
-                    started.elapsed(),
-                    frame,
-                    width,
-                    height,
-                    color,
-                );
-                let _ = write_frame(&lines, &mut drawn, false, true);
-                ensure_cursor_visible();
+                close(&mut drawn, frame);
                 return;
             }
             Ok(Command::Abort) | Err(RecvTimeoutError::Disconnected) => {
-                ensure_cursor_visible();
+                // Dropped without a finish: a frame on screen still reads as a stopped run.
+                if drawn > 0 {
+                    close(&mut drawn, frame);
+                } else {
+                    ensure_cursor_visible();
+                }
                 return;
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -661,12 +799,14 @@ fn render_loop(
     }
 }
 
-fn format_name(name: &str, col_width: usize) -> String {
+fn format_name(name: &str, col_width: usize, utf8: bool) -> String {
     let count = name.chars().count();
     if count > col_width {
-        if col_width > 1 {
-            let mut truncated: String = name.chars().take(col_width - 1).collect();
-            truncated.push('…');
+        let ellipsis = terminal_ui::glyph(Glyph::Ellipsis, utf8);
+        let room = ellipsis.chars().count();
+        if col_width > room {
+            let mut truncated: String = name.chars().take(col_width - room).collect();
+            truncated.push_str(ellipsis);
             truncated
         } else {
             name.chars().take(col_width).collect()
@@ -681,9 +821,15 @@ fn format_name(name: &str, col_width: usize) -> String {
     }
 }
 
-fn render_bar(percent: u8, frame: usize, color: bool) -> String {
+fn render_bar(percent: u8, frame: usize, look: Look) -> String {
+    let (full, empty) = if look.utf8 {
+        ("█", "░")
+    } else {
+        ("#", ".")
+    };
     let filled = (usize::from(percent.min(100)) * BAR_WIDTH) / 100;
-    let tip = if filled >= BAR_WIDTH {
+    // Only the UTF-8 bar has a moving tip; the ASCII and still bars change with the percentage.
+    let tip = if filled >= BAR_WIDTH || look.still || !look.utf8 {
         ""
     } else if frame.is_multiple_of(2) {
         "▚"
@@ -691,69 +837,131 @@ fn render_bar(percent: u8, frame: usize, color: bool) -> String {
         "▞"
     };
     let rest = BAR_WIDTH.saturating_sub(filled + usize::from(!tip.is_empty()));
-    let mut left = "█".repeat(filled);
+    let mut left = full.repeat(filled);
     left.push_str(tip);
-    let right = "░".repeat(rest);
+    let right = empty.repeat(rest);
     format!(
         "{}{}",
-        terminal_ui::accent(&left, color),
-        terminal_ui::dim(&right, color)
+        terminal_ui::accent(&left, look.color),
+        terminal_ui::dim(&right, look.color)
     )
 }
 
-fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: bool) -> String {
-    let name = format_name(&row.name, name_col);
-    let spin = terminal_ui::accent(
-        &SPINNER_FRAMES[frame % SPINNER_FRAMES.len()].to_string(),
-        color,
-    );
-    let show_bar = width >= NARROW_THRESHOLD;
+/// Width of the pin column; phase words and final states start after it.
+const PIN_WIDTH: usize = 7;
+/// Width of the phase word before a meter: the longest is `resolving`.
+const PHASE_WIDTH: usize = 9;
+
+/// A row at rest: its mark, then pin, state word and the size and time it took.
+fn settled_row(
+    mark: &str,
+    name: &str,
+    pin: Option<&str>,
+    status: Option<(&str, terminal_ui::Paint)>,
+    bytes: Option<u64>,
+    elapsed: Option<Duration>,
+    color: bool,
+) -> String {
+    let mut line = format!("{mark} {name}");
+    // Times under a tenth of a second are noise on every local row.
+    let elapsed = elapsed.filter(|duration| *duration >= Duration::from_millis(100));
+    let bytes = bytes.filter(|&count| count > 0);
+    let has_detail = bytes.is_some() || elapsed.is_some();
+    if let Some(pin_value) = pin {
+        let padded = if status.is_some() || has_detail {
+            format!("{pin_value:<PIN_WIDTH$}")
+        } else {
+            pin_value.to_owned()
+        };
+        // Cyan marks a commit; a local source has none.
+        let pin_text = if pin_value == "local" {
+            terminal_ui::dim(&padded, color)
+        } else {
+            terminal_ui::accent(&padded, color)
+        };
+        let _ = write!(line, "  {pin_text}");
+    }
+    if let Some((status_text, paint)) = status {
+        let padded = if has_detail {
+            format!("{status_text:<10}")
+        } else {
+            status_text.to_owned()
+        };
+        let _ = write!(line, "  {}", terminal_ui::paint(&padded, paint, color));
+    }
+    let detail = match (bytes, elapsed) {
+        (Some(count), Some(duration)) => format!(
+            "  {:>8}  {}",
+            terminal_ui::format_size(count),
+            terminal_ui::format_elapsed(duration)
+        ),
+        (Some(count), None) => format!("  {:>8}", terminal_ui::format_size(count)),
+        (None, Some(duration)) => format!("  {}", terminal_ui::format_elapsed(duration)),
+        (None, None) => String::new(),
+    };
+    line.push_str(&terminal_ui::dim(&detail, color));
+    line
+}
+
+/// One row. Work in progress names its phase after a spinner (`fetching`, `resolving`,
+/// `snapshotting`, `running atpull`); a row at rest ends in one state word.
+fn format_row(
+    action: FetchAction,
+    row: &Row,
+    name_col: usize,
+    frame: usize,
+    width: usize,
+    look: Look,
+) -> String {
+    use terminal_ui::Paint;
+    let color = look.color;
+    let name = format_name(&row.name, name_col, look.utf8);
+    let working = || terminal_ui::accent(look.working(frame), color);
+    let phase = |word: &str| format!("{} {name}  {}", working(), terminal_ui::dim(word, color));
+    let meter = |word: &str, percent: u8, bytes: Option<u64>| {
+        let limit = width.saturating_sub(1);
+        let base = 2 + name_col + 2 + PHASE_WIDTH + 2 + 4;
+        let bar_cost = BAR_WIDTH + 1;
+        let show_bar = width >= NARROW_THRESHOLD && base + bar_cost <= limit;
+        let used = base + if show_bar { bar_cost } else { 0 };
+        // A still row leaves out the received size, which moves between percentages.
+        let size = bytes
+            .filter(|&count| count > 0 && !look.still)
+            .map(terminal_ui::format_size)
+            .filter(|size| used + 2 + size.chars().count() <= limit)
+            .map(|size| format!("  {}", terminal_ui::dim(&size, color)))
+            .unwrap_or_default();
+        let word = terminal_ui::dim(&format!("{word:<PHASE_WIDTH$}"), color);
+        let bar = if show_bar {
+            format!("{} ", render_bar(percent, frame, look))
+        } else {
+            String::new()
+        };
+        format!("{} {name}  {word}  {bar}{percent:3}%{size}", working())
+    };
     match &row.state {
         RowState::Queued => {
-            terminal_ui::dim(&format!("{} {name}  queued", terminal_ui::DOT), color)
+            terminal_ui::dim(&format!("{} {name}  queued", look.glyph(Glyph::Dot)), color)
         }
-        RowState::Connecting { .. } => {
-            format!("{spin} {name}  {}", terminal_ui::dim("connecting", color))
-        }
-        RowState::Receiving { percent, bytes, .. } => {
-            let size = bytes
-                .filter(|&count| count > 0)
-                .map(|count| {
-                    format!(
-                        "  {}",
-                        terminal_ui::dim(&terminal_ui::format_size(count), color)
-                    )
-                })
-                .unwrap_or_default();
-            if show_bar {
-                format!(
-                    "{spin} {name}  {} {percent:3}%{size}",
-                    render_bar(*percent, frame, color)
-                )
-            } else {
-                format!("{spin} {name}  {percent:3}%{size}")
-            }
-        }
-        RowState::Resolving { .. } => {
-            let label = terminal_ui::dim("resolving", color);
-            if show_bar {
-                format!(
-                    "{spin} {name}  {} 100%  {label}",
-                    render_bar(100, frame, color)
-                )
-            } else {
-                format!("{spin} {name}  100%  {label}")
-            }
-        }
-        RowState::Snapshotting { .. } => {
-            format!("{spin} {name}  {}", terminal_ui::dim("snapshotting", color))
-        }
-        RowState::RunningHook { event, .. } => {
-            format!(
-                "{spin} {name}  {}",
-                terminal_ui::highlight(&format!("running {event}"), color)
-            )
-        }
+        RowState::Connecting { .. } => phase("fetching"),
+        RowState::Receiving { percent, bytes, .. } => meter("fetching", *percent, *bytes),
+        RowState::Resolving { .. } => meter("resolving", 100, None),
+        RowState::Snapshotting { .. } => phase("snapshotting"),
+        RowState::RunningHook { event, .. } => phase(&format!("running {event}")),
+        RowState::Fetched {
+            pin,
+            bytes,
+            elapsed,
+            ..
+        } => settled_row(
+            &terminal_ui::dim(look.glyph(Glyph::Dot), color),
+            &name,
+            pin.as_deref(),
+            Some(("fetched", Paint::Dim)),
+            *bytes,
+            Some(*elapsed),
+            color,
+        ),
         RowState::Done {
             started: _,
             pin,
@@ -762,61 +970,26 @@ fn format_row(row: &Row, name_col: usize, frame: usize, width: usize, color: boo
             bytes,
             elapsed,
         } => {
-            let check = terminal_ui::ok(terminal_ui::OK, color);
-            let mut line = format!("{check} {name}");
-            if let Some(pin_value) = pin.as_deref() {
-                let padded = format!("{pin_value:<7}");
-                // Cyan marks a commit; a local source has none.
-                let pin_text = if pin_value == "local" {
-                    terminal_ui::dim(&padded, color)
-                } else {
-                    terminal_ui::accent(&padded, color)
-                };
-                let _ = write!(line, "  {pin_text}");
-            }
-            // Times under a tenth of a second are noise on every local row.
-            let elapsed = elapsed.filter(|duration| *duration >= Duration::from_millis(100));
-            let has_detail = bytes.is_some_and(|count| count > 0) || elapsed.is_some();
-            if let Some(status_text) = status.as_deref() {
-                let padded = if has_detail {
-                    format!("{status_text:<10}")
-                } else {
-                    status_text.to_owned()
-                };
-                let styled_status = if *changed {
-                    terminal_ui::highlight(&padded, color)
-                } else {
-                    terminal_ui::dim(&padded, color)
-                };
-                let _ = write!(line, "  {styled_status}");
-            }
-            let detail = match (bytes.filter(|&count| count > 0), elapsed) {
-                (Some(count), Some(duration)) => terminal_ui::dim(
-                    &format!(
-                        "  {:>8}  {}",
-                        terminal_ui::format_size(count),
-                        terminal_ui::format_elapsed(duration)
-                    ),
-                    color,
-                ),
-                (Some(count), None) => {
-                    terminal_ui::dim(&format!("  {:>8}", terminal_ui::format_size(count)), color)
-                }
-                (None, Some(duration)) => terminal_ui::dim(
-                    &format!("  {}", terminal_ui::format_elapsed(duration)),
-                    color,
-                ),
-                (None, None) => String::new(),
+            let status = match status.as_deref() {
+                Some(text) => Some((text, if *changed { Paint::Warn } else { Paint::Dim })),
+                // Sync names a freshly built row `synced`, as it does a local one.
+                None => action.plain_status().map(|text| (text, Paint::Warn)),
             };
-            line.push_str(&detail);
-            line
-        }
-        RowState::Failed { reason } => {
-            format!(
-                "{} {name}  {reason}",
-                terminal_ui::err(terminal_ui::FAIL, color)
+            settled_row(
+                &terminal_ui::ok(look.glyph(Glyph::Ok), color),
+                &name,
+                pin.as_deref(),
+                status,
+                *bytes,
+                *elapsed,
+                color,
             )
         }
+        RowState::Failed { reason } => format!(
+            "{} {name}  {}  {reason}",
+            terminal_ui::err(look.glyph(Glyph::Fail), color),
+            terminal_ui::err(&format!("{:<PIN_WIDTH$}", "failed"), color)
+        ),
     }
 }
 
@@ -829,8 +1002,10 @@ fn render_frame(
     frame: usize,
     width: usize,
     height: usize,
-    color: bool,
+    look: Look,
 ) -> Vec<String> {
+    let color = look.color;
+    let dot = look.glyph(Glyph::Dot);
     let total = rows.len();
     let noun = terminal_ui::plural(total, "plugin", "plugins");
     let done = rows
@@ -852,7 +1027,7 @@ fn render_frame(
         let failed = done - complete;
         let mut meta = format!("{complete} of {total} done");
         if failed > 0 {
-            meta.push_str(&format!(" {} {failed} failed", terminal_ui::DOT));
+            let _ = write!(meta, " {dot} {failed} failed");
         }
         format!(
             "{}{}",
@@ -885,13 +1060,15 @@ fn render_frame(
     if finished || total <= max_rows {
         for row in rows {
             let text = if finished
-                && !matches!(row.state, RowState::Done { .. } | RowState::Failed { .. })
-            {
+                && !matches!(
+                    row.state,
+                    RowState::Done { .. } | RowState::Failed { .. } | RowState::Fetched { .. }
+                ) {
                 // A stopped run leaves no frozen spinner behind.
-                let name = format_name(&row.name, max_name);
-                terminal_ui::dim(&format!("{} {name}  not run", terminal_ui::DOT), color)
+                let name = format_name(&row.name, max_name, look.utf8);
+                terminal_ui::dim(&format!("{dot} {name}  not run"), color)
             } else {
-                format_row(row, max_name, frame, width, color)
+                format_row(action, row, max_name, frame, width, look)
             };
             lines.push(terminal_ui::clip(&text, col_limit));
         }
@@ -915,9 +1092,10 @@ fn render_frame(
             )
         })
         .collect();
+    // A fetched row waits for its package like a queued one.
     let queued = rows
         .iter()
-        .filter(|row| matches!(row.state, RowState::Queued))
+        .filter(|row| matches!(row.state, RowState::Queued | RowState::Fetched { .. }))
         .count();
     let has_footer = queued > 0 || active.len() > max_rows;
     let running_slots = if has_footer {
@@ -928,7 +1106,7 @@ fn render_frame(
 
     for row in active.iter().take(running_slots) {
         lines.push(terminal_ui::clip(
-            &format_row(row, max_name, frame, width, color),
+            &format_row(action, row, max_name, frame, width, look),
             col_limit,
         ));
     }
@@ -936,9 +1114,9 @@ fn render_frame(
     if has_footer {
         let extra_running = active.len().saturating_sub(running_slots);
         let summary = match (extra_running, queued) {
-            (0, q) => format!("{} +{q} queued", terminal_ui::DOT),
-            (r, 0) => format!("{} +{r} more", terminal_ui::DOT),
-            (r, q) => format!("{} +{r} running, +{q} queued", terminal_ui::DOT),
+            (0, q) => format!("{dot} +{q} queued"),
+            (r, 0) => format!("{dot} +{r} more"),
+            (r, q) => format!("{dot} +{r} running, +{q} queued"),
         };
         lines.push(terminal_ui::clip(
             &terminal_ui::dim(&summary, color),
@@ -992,11 +1170,38 @@ mod tests {
         out
     }
 
+    const PLAIN: Look = Look {
+        color: false,
+        utf8: true,
+        still: false,
+    };
+
     #[test]
     fn bar_uses_24_cells_and_alternates_leading_cell() {
-        let even = strip_ansi(&render_bar(50, 0, true));
-        let odd = strip_ansi(&render_bar(50, 1, true));
-        let full = strip_ansi(&render_bar(100, 0, true));
+        let even = strip_ansi(&render_bar(
+            50,
+            0,
+            Look {
+                color: true,
+                ..PLAIN
+            },
+        ));
+        let odd = strip_ansi(&render_bar(
+            50,
+            1,
+            Look {
+                color: true,
+                ..PLAIN
+            },
+        ));
+        let full = strip_ansi(&render_bar(
+            100,
+            0,
+            Look {
+                color: true,
+                ..PLAIN
+            },
+        ));
         assert_eq!(even.chars().count(), 24);
         assert_eq!(odd.chars().count(), 24);
         assert_eq!(full.chars().count(), 24);
@@ -1024,7 +1229,7 @@ mod tests {
             0,
             80,
             24,
-            false,
+            PLAIN,
         );
         let narrow = render_frame(
             FetchAction::Sync,
@@ -1034,7 +1239,7 @@ mod tests {
             0,
             50,
             24,
-            false,
+            PLAIN,
         );
         assert!(wide[1].contains('█'));
         assert!(!narrow[1].contains('█'));
@@ -1093,10 +1298,10 @@ mod tests {
             0,
             80,
             6,
-            false,
+            PLAIN,
         );
         assert!(lines.len() <= 5, "got {} lines: {lines:?}", lines.len());
-        assert!(lines[0].contains("Updating 6 plugins"));
+        assert!(lines[0].contains("updating 6 plugins"));
         assert!(lines[0].contains("1 done"));
         assert!(lines.last().unwrap().contains("+3 queued"));
     }
@@ -1131,18 +1336,20 @@ mod tests {
                 },
             },
         ];
-        for finished in [false, true] {
-            for line in render_frame(
-                FetchAction::Check,
-                &rows,
-                finished,
-                Duration::from_secs(2),
-                1,
-                80,
-                24,
-                false,
-            ) {
-                assert!(!line.contains('\x1b'), "unexpected escape in {line:?}");
+        for look in looks().into_iter().filter(|look| !look.color) {
+            for finished in [false, true] {
+                for line in render_frame(
+                    FetchAction::Check,
+                    &rows,
+                    finished,
+                    Duration::from_secs(2),
+                    1,
+                    80,
+                    24,
+                    look,
+                ) {
+                    assert!(!line.contains('\x1b'), "{look:?}: escape in {line:?}");
+                }
             }
         }
     }
@@ -1194,10 +1401,10 @@ mod tests {
             3,
             80,
             24,
-            false,
+            PLAIN,
         );
-        assert_eq!(frame[0], "Update stopped  1 of 4 done · 1 failed  0.4s");
-        assert!(frame.iter().all(|line| !line.contains("Updated")));
+        assert_eq!(frame[0], "update stopped  1 of 4 done · 1 failed  0.4s");
+        assert!(frame.iter().all(|line| !line.contains("updated")));
         assert!(
             frame[3].ends_with("beta-helper   not run"),
             "{:?}",
@@ -1211,7 +1418,518 @@ mod tests {
         assert!(
             frame
                 .iter()
-                .all(|line| !SPINNER_FRAMES.iter().any(|spin| line.contains(*spin)))
+                .all(|line| !SPINNER_UTF8.iter().any(|spin| line.contains(*spin)))
         );
+    }
+
+    fn looks() -> Vec<Look> {
+        let mut all = Vec::new();
+        for color in [false, true] {
+            for utf8 in [false, true] {
+                for still in [false, true] {
+                    all.push(Look { color, utf8, still });
+                }
+            }
+        }
+        all
+    }
+
+    fn reporter(name: &str) -> RowReporter {
+        RowReporter {
+            rows: Arc::new(Mutex::new(vec![Row {
+                name: name.into(),
+                state: RowState::Queued,
+            }])),
+            index: 0,
+        }
+    }
+
+    fn shown(action: FetchAction, row: &RowReporter) -> String {
+        let snapshot = row.rows.lock().unwrap()[0].clone();
+        strip_ansi(&format_row(action, &snapshot, 8, 0, 80, PLAIN))
+    }
+
+    #[test]
+    fn rows_name_each_phase_and_end_in_one_state() {
+        let row = reporter("alpha");
+        assert_eq!(shown(FetchAction::Sync, &row), "· alpha     queued");
+        row.start();
+        assert_eq!(shown(FetchAction::Sync, &row), "⠋ alpha     fetching");
+        row.receiving(42, Some(2048));
+        let receiving = shown(FetchAction::Sync, &row);
+        assert!(
+            receiving.starts_with("⠋ alpha     fetching   █"),
+            "{receiving}"
+        );
+        assert!(receiving.ends_with(" 42%  2 KiB"), "{receiving}");
+        row.resolving(30);
+        let resolving = shown(FetchAction::Sync, &row);
+        assert!(
+            resolving.starts_with("⠋ alpha     resolving  █"),
+            "{resolving}"
+        );
+        assert!(resolving.ends_with("100%"), "{resolving}");
+
+        // The fetch ends; the row is not final until its package is built.
+        row.finish(Some("abc1234".into()), None, false);
+        let fetched = shown(FetchAction::Sync, &row);
+        assert!(
+            fetched.starts_with("· alpha     abc1234  fetched"),
+            "{fetched}"
+        );
+        let rows = row.rows.lock().unwrap().clone();
+        let live = render_frame(
+            FetchAction::Sync,
+            &rows,
+            false,
+            Duration::ZERO,
+            0,
+            80,
+            24,
+            PLAIN,
+        );
+        assert_eq!(live[0], "syncing 1 plugin  0 done");
+
+        row.snapshotting();
+        assert_eq!(shown(FetchAction::Sync, &row), "⠋ alpha     snapshotting");
+        row.running_hook("atclone");
+        assert_eq!(
+            shown(FetchAction::Sync, &row),
+            "⠋ alpha     running atclone"
+        );
+        row.finish(Some("abc1234".into()), None, false);
+        let done = shown(FetchAction::Sync, &row);
+        assert!(done.starts_with("✓ alpha     abc1234  synced "), "{done}");
+        assert!(done.ends_with("2 KiB"), "{done}");
+        let rows = row.rows.lock().unwrap().clone();
+        let last = render_frame(
+            FetchAction::Sync,
+            &rows,
+            true,
+            Duration::from_millis(300),
+            0,
+            80,
+            24,
+            PLAIN,
+        );
+        assert_eq!(last[0], "synced 1 plugin  0.3s");
+    }
+
+    #[test]
+    fn update_and_check_rows_keep_the_state_their_caller_names() {
+        let row = reporter("beta");
+        row.start();
+        row.finish(Some("abc1234".into()), None, false);
+        row.finish(Some("abc1234".into()), Some("up to date".into()), false);
+        assert_eq!(
+            shown(FetchAction::Update, &row),
+            "✓ beta      abc1234  up to date"
+        );
+
+        // `update --check` leaves a local row without a state word.
+        let local = reporter("gamma");
+        local.finish(Some("local".into()), None, false);
+        assert_eq!(shown(FetchAction::Check, &local), "✓ gamma     local");
+
+        let failed = reporter("delta");
+        failed.start();
+        failed.receiving(10, None);
+        failed.fail("early EOF".into());
+        assert_eq!(
+            shown(FetchAction::Update, &failed),
+            "✗ delta     failed   early EOF"
+        );
+    }
+
+    fn every_state(now: Instant) -> Vec<Row> {
+        let row = |name: &str, state| Row {
+            name: name.into(),
+            state,
+        };
+        vec![
+            row(
+                "alpha",
+                RowState::Done {
+                    started: None,
+                    pin: Some("abc1234".into()),
+                    status: Some("up to date".into()),
+                    changed: false,
+                    bytes: Some(1024),
+                    elapsed: Some(Duration::from_millis(300)),
+                },
+            ),
+            row(
+                "bravo",
+                RowState::Failed {
+                    reason: "early EOF".into(),
+                },
+            ),
+            row(
+                "charlie",
+                RowState::Fetched {
+                    started: now,
+                    pin: Some("def5678".into()),
+                    bytes: None,
+                    elapsed: Duration::from_millis(200),
+                },
+            ),
+            row("delta", RowState::Connecting { started: now }),
+            row(
+                "echo",
+                RowState::Receiving {
+                    started: now,
+                    percent: 40,
+                    bytes: Some(4096),
+                },
+            ),
+            row(
+                "foxtrot",
+                RowState::Resolving {
+                    started: now,
+                    percent: 60,
+                    bytes: None,
+                },
+            ),
+            row(
+                "golf",
+                RowState::Snapshotting {
+                    started: now,
+                    bytes: None,
+                },
+            ),
+            row(
+                "hotel",
+                RowState::RunningHook {
+                    started: now,
+                    event: "atpull",
+                    bytes: None,
+                },
+            ),
+            row("india", RowState::Queued),
+        ]
+    }
+
+    #[test]
+    fn a_stopped_frame_leaves_nothing_in_progress_in_any_mode() {
+        let rows = every_state(Instant::now());
+        for look in looks() {
+            for frame in 0..4 {
+                let lines = render_frame(
+                    FetchAction::Sync,
+                    &rows,
+                    true,
+                    Duration::from_secs(1),
+                    frame,
+                    80,
+                    24,
+                    look,
+                );
+                assert!(strip_ansi(&lines[0]).starts_with("sync stopped  1 of 9 done "));
+                for line in lines.iter().skip(1).map(|line| strip_ansi(line)) {
+                    let mark = line.split(' ').next().unwrap_or_default();
+                    let settled: &[&str] = if look.utf8 {
+                        &["✓", "✗", "·"]
+                    } else {
+                        &["+", "x", "-"]
+                    };
+                    assert!(settled.contains(&mark), "{look:?}: {line:?}");
+                    for word in [
+                        "fetching",
+                        "resolving",
+                        "snapshotting",
+                        "running",
+                        "queued",
+                        "%",
+                    ] {
+                        assert!(!line.contains(word), "{look:?}: {line:?}");
+                    }
+                    assert!(
+                        line.ends_with("not run")
+                            || line.contains("  up to date")
+                            || line.contains("  fetched")
+                            || line.contains("  failed "),
+                        "{look:?}: {line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_motion_redraws_only_on_a_phase_or_percentage_change() {
+        let still = Look {
+            still: true,
+            ..PLAIN
+        };
+        let rows = every_state(Instant::now());
+        let frames: Vec<Vec<String>> = (0..12)
+            .map(|frame| {
+                render_frame(
+                    FetchAction::Update,
+                    &rows,
+                    false,
+                    Duration::from_millis(frame as u64 * 100),
+                    frame,
+                    80,
+                    24,
+                    still,
+                )
+            })
+            .collect();
+        assert!(frames.iter().all(|frame| *frame == frames[0]));
+        let text = frames[0].join("\n");
+        assert!(text.contains("▸ echo"), "{text}");
+        assert!(
+            !SPINNER_UTF8.iter().any(|spin| text.contains(spin)),
+            "{text}"
+        );
+        assert!(!text.contains('▚') && !text.contains('▞'), "{text}");
+        // The received size moves between percentages, so a still row leaves it out.
+        assert!(!text.contains("4 KiB"), "{text}");
+
+        let mut moved = rows.clone();
+        moved[4].state = RowState::Receiving {
+            started: Instant::now(),
+            percent: 41,
+            bytes: Some(4096),
+        };
+        let next = render_frame(
+            FetchAction::Update,
+            &moved,
+            false,
+            Duration::ZERO,
+            3,
+            80,
+            24,
+            still,
+        );
+        assert_ne!(next, frames[0]);
+
+        // Without reduced motion the spinner and the bar tip move every frame.
+        let first = render_frame(
+            FetchAction::Update,
+            &rows,
+            false,
+            Duration::ZERO,
+            0,
+            80,
+            24,
+            PLAIN,
+        );
+        let second = render_frame(
+            FetchAction::Update,
+            &rows,
+            false,
+            Duration::ZERO,
+            1,
+            80,
+            24,
+            PLAIN,
+        );
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn spinner_line_stands_still_and_falls_back_to_ascii() {
+        let activity = Some(Activity::Phase("checking files"));
+        let still = Look {
+            still: true,
+            ..PLAIN
+        };
+        let lines: Vec<String> = (0..6)
+            .map(|frame| spinner_line("installing", activity, frame, still, 80))
+            .collect();
+        assert!(
+            lines
+                .iter()
+                .all(|line| line == "▸ installing  checking files")
+        );
+        let ascii = Look {
+            utf8: false,
+            ..PLAIN
+        };
+        let frames: Vec<String> = (0..4)
+            .map(|frame| spinner_line("installing", None, frame, ascii, 80))
+            .collect();
+        assert_eq!(
+            frames,
+            [
+                "| installing",
+                "/ installing",
+                "- installing",
+                "\\ installing"
+            ]
+        );
+        assert_eq!(
+            spinner_line(
+                "installing",
+                None,
+                0,
+                Look {
+                    still: true,
+                    ..ascii
+                },
+                80
+            ),
+            "> installing"
+        );
+        assert_eq!(spinner_line("installing", None, 0, PLAIN, 4), "⠋ inst");
+    }
+
+    #[test]
+    fn a_c_locale_gets_ascii_rows() {
+        let ascii = Look {
+            utf8: false,
+            ..PLAIN
+        };
+        let mut rows = every_state(Instant::now());
+        rows.push(Row {
+            name: "a-plugin-name-longer-than-the-column".into(),
+            state: RowState::Queued,
+        });
+        for still in [false, true] {
+            for finished in [false, true] {
+                for frame in 0..4 {
+                    for line in render_frame(
+                        FetchAction::Update,
+                        &rows,
+                        finished,
+                        Duration::from_secs(1),
+                        frame,
+                        80,
+                        24,
+                        Look { still, ..ascii },
+                    ) {
+                        assert!(line.is_ascii(), "{line:?}");
+                    }
+                }
+            }
+        }
+        let live = render_frame(
+            FetchAction::Update,
+            &rows,
+            false,
+            Duration::ZERO,
+            1,
+            80,
+            24,
+            ascii,
+        );
+        assert!(
+            live.iter().any(|line| line.starts_with("/ echo ")),
+            "{live:?}"
+        );
+        assert!(
+            live.iter().any(|line| line.contains(" #########......")),
+            "{live:?}"
+        );
+        assert!(
+            live.iter().any(|line| line.starts_with("+ alpha ")),
+            "{live:?}"
+        );
+        assert!(
+            live.iter().any(|line| line.starts_with("x bravo ")),
+            "{live:?}"
+        );
+        assert!(
+            live.iter().any(|line| line.starts_with("- india ")),
+            "{live:?}"
+        );
+        assert!(
+            live.iter()
+                .any(|line| line.contains("a-plugin-name-longer-tha...")),
+            "{live:?}"
+        );
+        let stopped = render_frame(
+            FetchAction::Update,
+            &rows,
+            true,
+            Duration::ZERO,
+            0,
+            80,
+            24,
+            ascii,
+        );
+        assert!(
+            stopped[0].starts_with("update stopped  1 of 10 done - 1 failed"),
+            "{stopped:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_name_drops_the_size_before_the_bar() {
+        let rows = vec![Row {
+            name: "a".repeat(40),
+            state: RowState::Receiving {
+                started: Instant::now(),
+                percent: 50,
+                bytes: Some(3_250_585),
+            },
+        }];
+        let wide = render_frame(
+            FetchAction::Sync,
+            &rows,
+            false,
+            Duration::ZERO,
+            0,
+            80,
+            24,
+            PLAIN,
+        );
+        assert!(wide[1].contains('█'), "{:?}", wide[1]);
+        assert!(wide[1].ends_with(" 50%"), "{:?}", wide[1]);
+        let wider = render_frame(
+            FetchAction::Sync,
+            &rows,
+            false,
+            Duration::ZERO,
+            0,
+            100,
+            24,
+            PLAIN,
+        );
+        assert!(wider[1].ends_with(" 50%  3.1 MiB"), "{:?}", wider[1]);
+    }
+
+    #[test]
+    fn live_rows_need_a_terminal_that_moves_the_cursor() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        assert!(progress_enabled_from(
+            true,
+            env(&[("TERM", "xterm-256color")])
+        ));
+        // NO_COLOR keeps the rows and drops only their color.
+        assert!(progress_enabled_from(
+            true,
+            env(&[("TERM", "xterm"), ("NO_COLOR", "1")])
+        ));
+        assert!(!progress_enabled_from(true, env(&[("TERM", "dumb")])));
+        assert!(!progress_enabled_from(true, env(&[])));
+        assert!(!progress_enabled_from(false, env(&[("TERM", "xterm")])));
+        assert!(!progress_enabled_from(
+            true,
+            env(&[("TERM", "xterm"), ("BINIT_PROGRESS", "0")])
+        ));
+    }
+
+    #[test]
+    fn a_signal_replaces_the_live_frame_with_one_plain_line() {
+        let mut out = [0u8; 64];
+        let len = signal_frame(3, FetchAction::Sync.code(), &mut out);
+        assert_eq!(&out[..len], b"\x1b[3F\x1b[Jsync stopped\n\x1b[?25h");
+        let len = signal_frame(12, FetchAction::Check.code(), &mut out);
+        assert_eq!(&out[..len], b"\x1b[12F\x1b[Jcheck stopped\n\x1b[?25h");
+        // Nothing drawn yet: no cursor movement.
+        let len = signal_frame(0, FetchAction::Update.code(), &mut out);
+        assert_eq!(&out[..len], b"update stopped\n\x1b[?25h");
+        let len = signal_frame(usize::MAX, 0, &mut out);
+        assert!(out[..len].ends_with(b"F\x1b[J\n\x1b[?25h"));
     }
 }

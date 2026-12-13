@@ -582,16 +582,6 @@ static bool highlight_settled(void)
     return !highlight_wanted.size || same_highlight_request(&highlight_wanted, &highlight_resolved);
 }
 
-static bool highlight_input_waiting(void)
-{
-    if (rl_pending_input || RL_ISSTATE(RL_STATE_MACROINPUT) || !rl_instream) return true;
-    int saved_errno = errno;
-    struct pollfd input = {.fd = fileno(rl_instream), .events = POLLIN};
-    bool ready = poll(&input, 1, 0) > 0;
-    errno = saved_errno;
-    return ready;
-}
-
 /* A reply cancelled by a key press is dropped without resolving the request,
    so the request is sent again once typing pauses. */
 static void highlight_harvest(void)
@@ -620,7 +610,7 @@ static void highlight_harvest(void)
 
 static void highlight_dispatch(void)
 {
-    if (highlight_pending.size || highlight_settled() || binit_ed_active || highlight_input_waiting()) return;
+    if (highlight_pending.size || highlight_settled() || binit_ed_active || binit_ed_input_waiting()) return;
     const char *manager = get_string_value("__binit_manager");
     if (binit_path_worker_start(BINIT_PATH_HIGHLIGHT, manager, highlight_wanted.frame, highlight_wanted.size) < 0) {
         highlight_resolved = highlight_wanted;
@@ -858,9 +848,8 @@ void binit_ed_release_job_notices(void)
     }
 }
 
-void binit_ed_redisplay(void)
+static void redisplay_line(void)
 {
-    if (redisplay_running) {prepare_resize(); rl_redisplay(); return;}
     if (binit_ed_poll_removal_deferred() && !binit_ed_poll_running()) binit_ed_remove_poll_hook();
     binit_ed_history_scan_forget();
     line_snapshot_due = true;
@@ -908,9 +897,17 @@ void binit_ed_redisplay(void)
     else history_painted = false;
     binit_ed_move_to(&row, layout.cursor.row, layout.cursor.column);
     fflush(rl_outstream);
+}
+
+/* Lookups for the new line start once it is on screen, so typing never waits for them. */
+void binit_ed_redisplay(void)
+{
+    if (redisplay_running) {prepare_resize(); rl_redisplay(); return;}
+    redisplay_line();
 #ifdef BINIT_HIGHLIGHT
-    if (highlighting_poll && !redisplay_running) highlight_dispatch();
+    if (highlighting_poll) highlight_dispatch();
 #endif
+    if (binit_ed_suggestions_enabled()) binit_ed_dispatch_path_suggestion();
 }
 
 void binit_ed_take_line_snapshot(bool interrupted)

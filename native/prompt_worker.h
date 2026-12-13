@@ -15,7 +15,6 @@ enum binit_path_channel {
 };
 
 int binit_path_worker_start(enum binit_path_channel channel, const char *manager, const char *request, size_t size);
-void binit_path_worker_wait_brief(enum binit_path_channel channel, int ms);
 int binit_path_worker_take(enum binit_path_channel channel, char *result, size_t size, size_t *length);
 void binit_path_worker_close(enum binit_path_channel channel);
 int binit_path_worker_fd(enum binit_path_channel channel);

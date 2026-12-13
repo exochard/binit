@@ -179,6 +179,7 @@ int binit_ed_delegate_binding(struct binit_binding *owned, size_t count, int n, 
 void binit_ed_set_fast_poll_highlight(bool on);
 void binit_ed_set_fast_poll_suggestion(bool on);
 void binit_ed_update_fast_poll(void);
+bool binit_ed_input_waiting(void);
 rl_voidfunc_t **binit_ed_editor_display_slot(void);
 void binit_ed_install_editor_display(void);
 void binit_ed_remove_editor_display(void);
@@ -277,6 +278,7 @@ void binit_ed_disable_suggestions(void);
 void binit_ed_path_suggestion_reset(void);
 void binit_ed_refresh_completion_suggestion(void);
 void binit_ed_refresh_path_suggestion(void);
+void binit_ed_dispatch_path_suggestion(void);
 void binit_ed_suggestion_line_end(void);
 int binit_ed_accept_word_or_forward_word(int count, int key);
 int binit_ed_accept_or_forward_char(int count, int key);

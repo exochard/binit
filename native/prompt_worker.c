@@ -496,21 +496,6 @@ int binit_path_worker_start(enum binit_path_channel index, const char *manager, 
     return daemon_dispatch(index, manager, request + 2u, size - 2u);
 }
 
-void binit_path_worker_wait_brief(enum binit_path_channel index, int ms)
-{
-    struct path_channel *channel = &path_channels[index];
-    daemon_check_fork();
-    if (!channel->pending || channel->cancelled || channel->ready || daemon_fd < 0 || ms <= 0 || rl_pending_input)
-        return;
-    struct pollfd events[2] = {
-        {.fd = rl_instream ? fileno(rl_instream) : -1, .events = POLLIN},
-        {.fd = daemon_fd, .events = POLLIN},
-    };
-    if (poll(events, 2, ms) > 0 && !events[0].revents && events[1].revents) {
-        daemon_drain();
-    }
-}
-
 bool binit_path_worker_in_flight(enum binit_path_channel index)
 {
     const struct path_channel *channel = &path_channels[index];

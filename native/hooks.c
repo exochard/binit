@@ -135,6 +135,17 @@ void binit_ed_update_fast_poll(void)
     update_fast_poll();
 }
 
+/* True when a key is already waiting, so work for the current line would be stale at once. */
+bool binit_ed_input_waiting(void)
+{
+    if (rl_pending_input || RL_ISSTATE(RL_STATE_MACROINPUT) || !rl_instream) return true;
+    int saved_errno = errno;
+    struct pollfd input = {.fd = fileno(rl_instream), .events = POLLIN};
+    bool ready = poll(&input, 1, 0) > 0;
+    errno = saved_errno;
+    return ready;
+}
+
 void binit_ed_set_fast_poll_highlight(bool on)
 {
     fast_poll_highlight = on;

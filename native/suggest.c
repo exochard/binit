@@ -613,9 +613,8 @@ static void take_path_suggestion(void)
     if (rl_redisplay_function == binit_ed_redisplay) binit_ed_redisplay();
 }
 
-void binit_ed_refresh_path_suggestion(void)
+static void dispatch_path_suggestion(void)
 {
-    take_path_suggestion();
     if (!path_suggestion.enabled || path_suggestion.pending || !binit_ed_suggestion_eligible() ||
         RL_ISSTATE(RL_STATE_ISEARCH | RL_STATE_NSEARCH | RL_STATE_COMPLETING) ||
         rl_get_keymap() == vi_movement_keymap) return;
@@ -657,6 +656,17 @@ void binit_ed_refresh_path_suggestion(void)
     if (binit_path_worker_start(BINIT_PATH_SUGGESTION, manager, frame, size) < 0) return;
     path_suggestion.pending = true;
     binit_ed_set_fast_poll_suggestion(true);
-    binit_path_worker_wait_brief(BINIT_PATH_SUGGESTION, 2);
+}
+
+void binit_ed_refresh_path_suggestion(void)
+{
     take_path_suggestion();
+    dispatch_path_suggestion();
+}
+
+/* Sends the lookup as soon as the edit is drawn; the idle hook delivers the reply. */
+void binit_ed_dispatch_path_suggestion(void)
+{
+    if (!path_suggestion.enabled || path_suggestion.pending || binit_ed_active || binit_ed_input_waiting()) return;
+    dispatch_path_suggestion();
 }

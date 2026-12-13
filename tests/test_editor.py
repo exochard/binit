@@ -702,6 +702,32 @@ class EditorTests(unittest.TestCase):
                 session.wait(lambda: foreground(session, 9) == 'red')
                 self.assertEqual(session.capture()[1], 'echo x | | cat')
 
+    def test_path_suggestion_appears_without_waiting_for_the_idle_timer(self):
+        # Without highlighting nothing shortens Readline's 0.1 s idle timeout, so a lookup started from
+        # the idle hook showed its suggestion a tenth of a second after the key.
+        extra = (f"__binit_manager={shlex.quote(str(terminal.BINARY.resolve()))}\n"
+                 "BINIT_SUGGESTION_STRATEGIES=path\nbinit_complete editor suggestions on\n")
+        for mode in ('emacs', 'vi'):
+            with self.subTest(mode=mode), Session(extra=extra, mode=mode) as session:
+                for name in range(5):
+                    (session.directory / f'probe-target-{name}.txt').write_text('x')
+                settle(session)
+                delays = []
+                for name in range(5):
+                    session.send(f'cat ./probe-target-{name}')
+                    session.pump(.05)
+                    started = time.perf_counter()
+                    session.send('.')
+                    buffered = b''
+                    while b'txt' not in buffered and time.perf_counter() - started < 2:
+                        if select.select([session.terminal.fd], [], [], .5)[0]:
+                            buffered += os.read(session.terminal.fd, 65536)
+                    delays.append(time.perf_counter() - started)
+                    session.stream.feed(session.decoder.decode(buffered))
+                    session.send(b'\x03')
+                    session.pump(.05)
+                self.assertLess(sorted(delays)[2], .05, delays)
+
     def test_directory_suggestions_prefer_current_directory_then_fall_back(self):
         extra = ("HISTCONTROL=ignorespace; BINIT_HISTORY_CONTEXT=1; "
                  "BINIT_SUGGESTION_STRATEGIES=directory,history\n"

@@ -60,14 +60,26 @@ generation IDs and each plugin's current and next state as JSON.
 
 `binit sync`, `binit update`, and `binit update --check` show one row per
 declared plugin line (local, Git, or remote asset) in declaration order
-in a terminal. Git rows show a progress bar, percentage, and received
-size; local rows show snapshotting and status. A finished row shows its
-pin or `local`, its status, and the time when it took 0.1 seconds or
-more. A failed row shows the reason, and the header then reads
-`Update stopped` with the count done:
+in a terminal. A row names its phase as it moves through the work Binit
+does for that line:
+
+| Phase | Work |
+| --- | --- |
+| `queued` | Waiting its turn |
+| `fetching` | Git transfer, with a bar, percentage, and received size |
+| `resolving` | Git resolving deltas after the transfer |
+| `fetched` | Transfer done; the package is not built yet |
+| `snapshotting` | Building the plugin's files for the next snapshot |
+| `running atclone`, `running atpull` | The line's hook |
+
+Each row ends in one state: its pin or `local`, then a word such as
+`synced`, `unchanged`, `up to date`, `refreshed`, `pinned`, or
+`from 1a2b3c4`, and the time when it took 0.1 seconds or more. A failed
+row reads `failed` with the reason. The new snapshot is published once
+for the whole run, after the rows, and the last line names it:
 
 ```
-Updated 9 plugins  0.1s
+updated 9 plugins  0.1s
 ✓ git-prompt           local    unchanged
 ✓ git-completion       local    unchanged
 ✓ project-context      local    unchanged
@@ -80,16 +92,30 @@ Updated 9 plugins  0.1s
   snapshot cedca0e
 ```
 
+When a row fails, the header reads `update stopped` with the count done.
+Rows that never ran read `not run`, and a fetched row whose package was
+not built keeps `fetched`. Ctrl-C or `SIGTERM` replaces the live rows
+with one `sync stopped`, `update stopped`, or `check stopped` line and
+shows the cursor again.
+
 Plugins that `update` leaves in place get one note each after the rows,
 such as `7 local plugins refresh when binit update runs` under
 `update --check`, or the `binit sync` step that moves a pinned plugin.
 
-The bar is left out below 60 columns, and a short terminal shows the
-running rows and a count of the queued ones. Drawing pauses and clears
-while SSH asks for a password or host key, or while an `atclone` or
-`atpull` hook runs, and resumes afterwards. `BINIT_PROGRESS=0` turns the
-rows off and `NO_COLOR=1` removes their color. Pipes, files, and
-`TERM=dumb` get the plain output.
+The bar is left out below 60 columns or when the row would not fit, and a
+short terminal shows the running rows and a count of the queued ones.
+Drawing pauses and clears while SSH asks for a password or host key, or
+while an `atclone` or `atpull` hook runs, and resumes afterwards.
+
+| Setting | Effect |
+| --- | --- |
+| `BINIT_PROGRESS=0` | No rows; the plain output |
+| `BINIT_REDUCED_MOTION=1` | No spinner or moving bar: a fixed `▸` marks the working rows, and a row is drawn again only when its phase or percentage changes |
+| `NO_COLOR=1` | The same rows without color |
+| A locale that is not UTF-8 | ASCII marks: `+` done, `x` failed, `-` waiting, an ASCII spinner or `>` with reduced motion, and a `#` bar |
+
+Pipes, files, and `TERM=dumb` get the plain output. `BINIT_REDUCED_MOTION`
+also stills the one-line spinner of `binit install` and candidate checks.
 
 Set `BINIT_LOGS=1` before `binit init` to keep the last 256 lifecycle events
 in the current shell. `binit profile --timeline` and `binit logs` show the

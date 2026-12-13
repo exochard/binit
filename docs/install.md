@@ -8,8 +8,9 @@ prints the startup line. Pass `--rc-file ~/.bashrc` to add that line in a
 managed block.
 
 In a terminal, slower installs, removals and plugin fetches show progress.
-Set `BINIT_PROGRESS=0` to disable the animation or `NO_COLOR=1` for
-uncolored output. Output to pipes, files or `TERM=dumb` stays plain.
+Set `BINIT_PROGRESS=0` to disable the animation, `BINIT_REDUCED_MOTION=1`
+to replace the spinner with a fixed mark, or `NO_COLOR=1` for uncolored
+output. Output to pipes, files or `TERM=dumb` stays plain.
 
 ## Install the published 0.2.0 release
 

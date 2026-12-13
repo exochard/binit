@@ -288,13 +288,18 @@ def row_ends_with(text):
 
 
 def screen_styles(pairs):
-    """Pairs of (text anywhere on the screen, the foreground of its first cell), for wrapped lines."""
+    """Pairs of (text on the input rows, the foreground of its first cell), for wrapped lines.
+
+    The search starts after the last prompt marker: the directory row of a two-line prompt can hold
+    any text, such as `-l` in a temporary directory name."""
     def check(view):
         screen = view.session.screen
+        rows = [''.join(screen.buffer[y][x].data for x in range(screen.columns)) for y in range(screen.lines)]
+        top = max((y for y, row in enumerate(rows) if PROMPT in row), default=0)
         for word, want in pairs:
-            for y in range(screen.lines):
-                row = ''.join(screen.buffer[y][x].data for x in range(screen.columns))
-                at = row.find(word)
+            for y in range(top, screen.lines):
+                row = rows[y]
+                at = row.find(word, row.find(PROMPT) + len(PROMPT) if y == top and PROMPT in row else 0)
                 if at >= 0:
                     if screen.buffer[y][at].fg != want:
                         raise AssertionError(f'{word!r} is {screen.buffer[y][at].fg}, expected {want}\n{view.session.text}')

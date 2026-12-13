@@ -577,57 +577,70 @@ void binit_ed_disable_highlighting(void)
     binit_ed_deprep_release();
 }
 
-void binit_ed_refresh_highlighting(void)
+static bool highlight_settled(void)
 {
-    if (!highlighting_poll || binit_ed_active) return;
-    if (highlight_pending.size) {
-        char result[BINIT_HIGHLIGHT_TOKENS];
-        size_t length = 0;
-        int status = binit_path_worker_take(BINIT_PATH_HIGHLIGHT, result, highlight_pending.count, &length);
-        if (!status) return;
-        if (length != highlight_pending.count) status = -1;
-        if (same_highlight_request(&highlight_wanted, &highlight_pending)) {
-            highlight_resolved = highlight_pending;
-            if (status < 0) memset(highlight_result, '?', highlight_pending.count);
-            else {
-                memcpy(highlight_result, result, highlight_pending.count);
-                if (rl_redisplay_function == binit_ed_redisplay) binit_ed_redisplay();
-            }
-        }
+    return !highlight_wanted.size || same_highlight_request(&highlight_wanted, &highlight_resolved);
+}
+
+static bool highlight_input_waiting(void)
+{
+    if (rl_pending_input || RL_ISSTATE(RL_STATE_MACROINPUT) || !rl_instream) return true;
+    int saved_errno = errno;
+    struct pollfd input = {.fd = fileno(rl_instream), .events = POLLIN};
+    bool ready = poll(&input, 1, 0) > 0;
+    errno = saved_errno;
+    return ready;
+}
+
+/* A reply cancelled by a key press is dropped without resolving the request,
+   so the request is sent again once typing pauses. */
+static void highlight_harvest(void)
+{
+    if (!highlight_pending.size) return;
+    char result[BINIT_HIGHLIGHT_TOKENS];
+    size_t length = 0;
+    int status = binit_path_worker_take(BINIT_PATH_HIGHLIGHT, result, highlight_pending.count, &length);
+    if (!status) return;
+    if (status == -2) {
         highlight_pending.size = 0;
-    }
-    if (!highlight_wanted.size || same_highlight_request(&highlight_wanted, &highlight_resolved)) {
-        set_highlighting_poll(false);
-        binit_ed_maybe_remove_poll_hook();
         return;
     }
+    if (status > 0 && length != highlight_pending.count) status = -1;
+    bool current = same_highlight_request(&highlight_wanted, &highlight_pending);
+    highlight_pending.size = 0;
+    if (!current) return;
+    highlight_resolved = highlight_wanted;
+    if (status < 0) {
+        memset(highlight_result, '?', highlight_resolved.count);
+        return;
+    }
+    memcpy(highlight_result, result, highlight_resolved.count);
+    if (rl_redisplay_function == binit_ed_redisplay) binit_ed_redisplay();
+}
+
+static void highlight_dispatch(void)
+{
+    if (highlight_pending.size || highlight_settled() || binit_ed_active || highlight_input_waiting()) return;
     const char *manager = get_string_value("__binit_manager");
     if (binit_path_worker_start(BINIT_PATH_HIGHLIGHT, manager, highlight_wanted.frame, highlight_wanted.size) < 0) {
         highlight_resolved = highlight_wanted;
         memset(highlight_result, '?', highlight_wanted.count);
-    } else {
-        highlight_pending = highlight_wanted;
-        binit_path_worker_wait_brief(BINIT_PATH_HIGHLIGHT, 2);
-        char result[BINIT_HIGHLIGHT_TOKENS];
-        size_t length = 0;
-        int status = binit_path_worker_take(BINIT_PATH_HIGHLIGHT, result, highlight_pending.count, &length);
-        if (status) {
-            if (length != highlight_pending.count) status = -1;
-            if (same_highlight_request(&highlight_wanted, &highlight_pending)) {
-                highlight_resolved = highlight_pending;
-                if (status < 0) memset(highlight_result, '?', highlight_pending.count);
-                else {
-                    memcpy(highlight_result, result, highlight_pending.count);
-                    if (rl_redisplay_function == binit_ed_redisplay) binit_ed_redisplay();
-                }
-            }
-            highlight_pending.size = 0;
-            if (!highlight_wanted.size || same_highlight_request(&highlight_wanted, &highlight_resolved)) {
-                set_highlighting_poll(false);
-                binit_ed_maybe_remove_poll_hook();
-            }
-        }
+        return;
     }
+    highlight_pending = highlight_wanted;
+    binit_ed_update_fast_poll();
+}
+
+void binit_ed_refresh_highlighting(void)
+{
+    if (!highlighting_poll || binit_ed_active) return;
+    highlight_harvest();
+    if (highlight_settled()) {
+        set_highlighting_poll(false);
+        binit_ed_maybe_remove_poll_hook();
+        return;
+    }
+    highlight_dispatch();
 }
 
 void binit_ed_highlight_line_end(void)
@@ -895,6 +908,9 @@ void binit_ed_redisplay(void)
     else history_painted = false;
     binit_ed_move_to(&row, layout.cursor.row, layout.cursor.column);
     fflush(rl_outstream);
+#ifdef BINIT_HIGHLIGHT
+    if (highlighting_poll && !redisplay_running) highlight_dispatch();
+#endif
 }
 
 void binit_ed_take_line_snapshot(bool interrupted)

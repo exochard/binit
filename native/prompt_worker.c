@@ -511,6 +511,38 @@ void binit_path_worker_wait_brief(enum binit_path_channel index, int ms)
     }
 }
 
+bool binit_path_worker_in_flight(enum binit_path_channel index)
+{
+    const struct path_channel *channel = &path_channels[index];
+    return channel->pending && !channel->ready && !channel->cancelled && daemon_fd >= 0 &&
+           daemon_owner_pid == getpid();
+}
+
+/* Wait for keyboard input or a reply to an editor request, whichever comes first.
+   Readline's own wait watches only the terminal, so a reply would otherwise sit in
+   the socket until the next keyboard timeout. Returns 1 when a reply became ready. */
+int binit_path_worker_wait_reply(int ms)
+{
+    daemon_check_fork();
+    bool waiting = false;
+    for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i)
+        waiting |= i != BINIT_PATH_RPC && binit_path_worker_in_flight((enum binit_path_channel)i);
+    if (!waiting || ms <= 0 || rl_pending_input || !rl_instream) return 0;
+    int saved_errno = errno;
+    struct pollfd events[2] = {
+        {.fd = fileno(rl_instream), .events = POLLIN},
+        {.fd = daemon_fd, .events = POLLIN},
+    };
+    int ready = 0;
+    if (poll(events, 2, ms) > 0 && events[1].revents) {
+        daemon_drain();
+        for (size_t i = 0; i < sizeof path_channels / sizeof *path_channels; ++i)
+            ready |= path_channels[i].pending && path_channels[i].ready;
+    }
+    errno = saved_errno;
+    return ready;
+}
+
 int binit_path_worker_fd(enum binit_path_channel index)
 {
     (void)index;
@@ -525,7 +557,7 @@ int binit_path_worker_take(enum binit_path_channel index, char *result, size_t s
     daemon_drain();
     if (channel->cancelled) {
         binit_path_worker_close(index);
-        return -1;
+        return -2;
     }
     if (!channel->ready) {
         if (daemon_fd < 0) {

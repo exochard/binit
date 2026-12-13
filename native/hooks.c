@@ -111,15 +111,28 @@ int binit_ed_delegate_binding(struct binit_binding *owned, size_t count, int n, 
     return fallback(n, key);
 }
 
+static bool reply_in_flight(void)
+{
+    return binit_path_worker_in_flight(BINIT_PATH_HIGHLIGHT) || binit_path_worker_in_flight(BINIT_PATH_SUGGESTION);
+}
+
+/* While a reply is in flight Readline's select gets a zero timeout, so the poll
+   hook runs at once and waits on the terminal and the daemon together. */
 static void update_fast_poll(void)
 {
     bool on = fast_poll_highlight || fast_poll_suggestion;
-    if (on && saved_keyboard_timeout < 0) {
-        saved_keyboard_timeout = rl_set_keyboard_input_timeout(BINIT_FAST_POLL_US);
-    } else if (!on && saved_keyboard_timeout >= 0) {
+    if (on) {
+        int previous = rl_set_keyboard_input_timeout(reply_in_flight() ? 0 : BINIT_FAST_POLL_US);
+        if (saved_keyboard_timeout < 0) saved_keyboard_timeout = previous;
+    } else if (saved_keyboard_timeout >= 0) {
         rl_set_keyboard_input_timeout(saved_keyboard_timeout);
         saved_keyboard_timeout = -1;
     }
+}
+
+void binit_ed_update_fast_poll(void)
+{
+    update_fast_poll();
 }
 
 void binit_ed_set_fast_poll_highlight(bool on)
@@ -415,11 +428,14 @@ static int poll_hook(void)
     poll_running = true;
     if (previous_event_hook && previous_event_hook != poll_hook) previous_event_hook();
     if (!input) {
+        if (!binit_ed_active && !(interrupt_state || terminating_signal) && !RL_ISSTATE(RL_STATE_MACROINPUT))
+            binit_path_worker_wait_reply(BINIT_FAST_POLL_US / 1000);
         binit_ed_refresh_highlighting();
         binit_ed_refresh_completion_suggestion();
         if (binit_ed_suggestions_enabled()) binit_ed_refresh_path_suggestion();
     }
     poll_running = false;
+    update_fast_poll();
     if (!poll_installed || poll_removal_deferred || !interactive_shell || executing_builtin || running_trap ||
         parse_and_execute_level || get_current_prompt_level() != 1 || rl_end != 0) return 0;
     SHELL_VAR *pending = find_variable("__binit_dispatch_pending");

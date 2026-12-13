@@ -1,6 +1,7 @@
 import fcntl
 import os
 import re
+import select
 import shlex
 import signal
 import struct
@@ -526,6 +527,111 @@ class EditorTests(unittest.TestCase):
                     session.send(key)
                     session.wait(lambda: (session.directory / 'lookup-cancelled').exists())
                     self.assertEqual(session.capture()[1], expected)
+
+    @staticmethod
+    def scripted_daemon(session, behaviour):
+        """A stand-in editor daemon that logs each highlight request and answers as `behaviour` says."""
+        script = textwrap.dedent("""
+            import socket, sys, time
+            log = open("highlight-requests", "a", buffering=1)
+            connection = socket.socket(fileno=0)
+            source = connection.makefile("rb")
+            behaviour = sys.argv[-1]
+            held = None
+            def frame():
+                header = source.read(4)
+                if len(header) < 4:
+                    return None
+                body = source.read(int.from_bytes(header, "little"))
+                cwd = int.from_bytes(body[5:7], "little")
+                return int.from_bytes(body[:4], "little"), body[4], body[7 + cwd:]
+            def reply(request, channel, status, payload):
+                header = len(payload).to_bytes(4, "little") + request.to_bytes(4, "little")
+                connection.sendall(header + bytes([channel, status]) + payload)
+            while (item := frame()) is not None:
+                request, channel, payload = item
+                if channel == 0xff:
+                    log.write(f"cancel {request}\\n")
+                    continue
+                if channel != 0:
+                    reply(request, channel, 1, b"")
+                    continue
+                count = payload.count(b"\\0") - 3
+                log.write(f"request {request} {time.monotonic()}\\n")
+                if behaviour == "stale" and held is None:
+                    held = (request, count)
+                    continue
+                if held is not None:
+                    reply(held[0], 0, 0, b"e" * held[1])
+                    held = None
+                reply(request, 0, 0, b"m" * count)
+        """)
+        worker = session.directory / 'path-worker'
+        worker.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -c {shlex.quote(script)} {behaviour}\n')
+        worker.chmod(0o700)
+        return session.directory / 'highlight-requests'
+
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_extended_highlighting_sends_one_lookup_for_a_burst_of_typing(self):
+        # Keys that arrive together are drawn before any lookup starts, so a pasted word costs one request.
+        extra = ('__binit_manager="$PWD/path-worker"\nBINIT_HIGHLIGHT_EXTENDED=1\n'
+                 "BINIT_HIGHLIGHT_STYLES='missing=91'\nbinit_complete editor highlighting on\n")
+        for mode in ('emacs', 'vi'):
+            with self.subTest(mode=mode), Session(extra=extra, mode=mode) as session:
+                requests = self.scripted_daemon(session, 'answer')
+                settle(session)
+                word = 'binit-burst-' + 'x' * 40
+                session.send(word)
+                session.wait(lambda: b'\x1b[91m' + word.encode() in session.transcript)
+                session.pump(.1)
+                sent = [line for line in requests.read_text().splitlines() if line.startswith('request')]
+                self.assertLessEqual(len(sent), 2, sent)
+                self.assertEqual(session.capture()[1], word)
+
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_extended_highlighting_ignores_a_reply_for_an_earlier_word(self):
+        # The daemon holds its answer for the first word and sends it after the word changed;
+        # only the answer for the current word may color the line.
+        extra = ('__binit_manager="$PWD/path-worker"\nBINIT_HIGHLIGHT_EXTENDED=1\n'
+                 "BINIT_HIGHLIGHT_STYLES='external=92,missing=91'\nbinit_complete editor highlighting on\n")
+        for mode in ('emacs', 'vi'):
+            with self.subTest(mode=mode), Session(extra=extra, mode=mode) as session:
+                requests = self.scripted_daemon(session, 'stale')
+                settle(session)
+                session.send('binit-stale')
+                session.wait(lambda: requests.exists() and 'request' in requests.read_text())
+                session.transcript.clear()
+                session.send('-word')
+                session.wait(lambda: b'\x1b[91mbinit-stale-word' in session.transcript)
+                session.pump(.1)
+                self.assertNotIn(b'\x1b[92m', session.transcript)
+                self.assertIn('cancel', requests.read_text())
+                self.assertEqual(session.capture()[1], 'binit-stale-word')
+
+    @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
+    def test_extended_highlighting_paints_a_reply_without_waiting_for_the_poll_interval(self):
+        # The lookup starts while the key is drawn and its reply wakes the editor, so a missing command
+        # turns red sooner than Readline's 2 ms fast-poll interval would allow.
+        if os.getloadavg()[0] > (os.cpu_count() or 1) / 2:
+            self.skipTest('host too busy for a latency check')
+        extra = (f"__binit_manager={shlex.quote(str(terminal.BINARY.resolve()))}\nBINIT_HIGHLIGHT_EXTENDED=1\n"
+                 "BINIT_HIGHLIGHT_STYLES='missing=91'\nbinit_complete editor highlighting on\n")
+        with Session(extra=extra) as session:
+            settle(session)
+            delays = []
+            for attempt in range(15):
+                word = f'binit-no-such-{attempt}'.encode()
+                started = time.perf_counter()
+                session.send(word)
+                buffered = b''
+                while b'\x1b[91m' + word not in buffered and time.perf_counter() - started < 2:
+                    if select.select([session.terminal.fd], [], [], .5)[0]:
+                        buffered += os.read(session.terminal.fd, 65536)
+                delays.append(time.perf_counter() - started)
+                session.stream.feed(session.decoder.decode(buffered))
+                session.send(b'\x03')
+                session.pump(.05)
+            self.assertLess(sorted(delays)[len(delays) // 2], .002, delays)
 
     @unittest.skipUnless(os.environ.get('BINIT_EXPECT_HIGHLIGHT') == '1', 'grammar-enabled native build required')
     def test_extended_highlighting_matches_brackets_and_preserves_long_lines(self):

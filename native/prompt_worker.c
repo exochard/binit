@@ -288,6 +288,8 @@ static void cancel_requests(bool keep_notified)
             if (slot->connection >= 0) {
                 (void)shutdown(slot->connection, SHUT_WR);
                 slot->cancelled = true;
+            } else if (slot->daemon) {
+                close_slot(slot);
             }
         }
     }
@@ -319,11 +321,16 @@ void binit_prompt_worker_line_end(void)
     cancel_requests(false);
 }
 
+/* True while a notified request still runs. A daemon reply that has already arrived is collected
+   first: the event hook waits with a zero timeout while this holds, and nothing would wake it. */
 bool binit_prompt_worker_notify_pending(void)
 {
     ensure_slots_init();
-    for (size_t i = 0; i < PROMPT_SLOTS; ++i)
-        if (prompt_slots[i].notify && slot_running(&prompt_slots[i]) && !prompt_slots[i].cancelled) return true;
+    for (size_t i = 0; i < PROMPT_SLOTS; ++i) {
+        struct prompt_slot *slot = &prompt_slots[i];
+        if (slot->notify && slot->daemon && !slot->cancelled) collect_daemon_slot(slot);
+        if (slot->notify && slot_running(slot) && !slot->cancelled) return true;
+    }
     return false;
 }
 

@@ -5,6 +5,7 @@ import select
 import shlex
 import signal
 import struct
+import subprocess
 import sys
 import termios
 import textwrap
@@ -1895,6 +1896,43 @@ class PromptRefreshTests(unittest.TestCase):
             (session.directory / 'value').write_text('three')
             session.send(b'\n')
             session.wait(lambda: self.prompt_line(session).startswith('[three] READY>'), seconds=3)
+
+    def test_a_notified_status_scan_leaves_the_shell_idle(self):
+        # Waiting with a zero keyboard timeout is right only while a reply can still arrive.
+        def cpu(pid):
+            with open(f'/proc/{pid}/stat') as stat:
+                fields = stat.read().rsplit(')', 1)[1].split()
+            return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+
+        extra = ('__status_deliver() {\n'
+                 "    local __binit_status_value=''\n"
+                 '    binit_complete prompt-worker take __binit_status_value || return 0\n'
+                 '    binit_segment status "${__binit_status_value# }"\n'
+                 '}\n'
+                 '__status_prompt() {\n'
+                 '    binit_complete prompt-worker start --git-status "$__binit_manager" &&\n'
+                 '        binit_complete prompt-worker notify __status_deliver\n'
+                 '}\n'
+                 'binit_on prompt __status_prompt\n')
+        with Session(extra=extra, framework=True) as session:
+            subprocess.run(['git', 'init', '-q', '-b', 'trunk', str(session.directory)], check=True)
+            for i in range(50):
+                (session.directory / f'file-{i}').write_text('x')
+            # Each state is entered in the same write as the command, so the scan ends inside it.
+            for state, keys, leave in (('key prefix', b'\x18', b'\x07'), ('search', b'\x12', b'\x07'),
+                                       ('read -e', b'read -e reply\n', b'\n')):
+                with self.subTest(state=state):
+                    rows = session.text.count(PROMPT)
+                    session.send(b'cd .\n' + keys)
+                    session.wait(lambda: session.text.count(PROMPT) > rows or 'i-search' in session.text)
+                    session.pump(.4)
+                    before = cpu(session.terminal.pid)
+                    session.pump(1)
+                    self.assertLess(cpu(session.terminal.pid) - before, .3)
+                    session.send(leave)
+                    session.pump(.3)
+                    session.send(b'\x03')
+                    session.pump(.3)
 
     def test_notify_needs_a_plugin_callback_and_a_running_worker(self):
         with Session(framework=True) as session:

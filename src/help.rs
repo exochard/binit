@@ -1,6 +1,6 @@
 use super::{Result, command_catalog, terminal_ui};
 use std::ffi::OsString;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use terminal_ui::Style;
 
@@ -183,6 +183,13 @@ fn full_help(style: &Style) -> Vec<String> {
             .collect();
         lines.extend(terminal_ui::definitions(&rows, style));
     }
+    lines.push(String::new());
+    lines.push(terminal_ui::section("global options", style.color));
+    let globals: Vec<(String, String)> = command_catalog::GLOBAL_OPTIONS
+        .iter()
+        .map(|option| (option_term(option), option.summary.to_owned()))
+        .collect();
+    lines.extend(terminal_ui::definitions(&globals, style));
     lines.push(String::new());
     lines.extend(terminal_ui::kv_block(
         &[

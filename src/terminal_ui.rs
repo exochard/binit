@@ -80,10 +80,6 @@ pub(super) fn accent(text: &str, enabled: bool) -> String {
     styled(text, "36", enabled)
 }
 
-pub(super) fn accent_bold(text: &str, enabled: bool) -> String {
-    styled(text, "1;36", enabled)
-}
-
 pub(super) fn highlight(text: &str, enabled: bool) -> String {
     styled(text, "33", enabled)
 }
@@ -226,7 +222,6 @@ pub(super) enum Glyph {
     Ok,
     Fail,
     Dot,
-    Changed,
     Dash,
     Ellipsis,
     Branch,
@@ -239,7 +234,6 @@ pub(super) fn glyph(glyph: Glyph, utf8: bool) -> &'static str {
         Glyph::Ok => (OK, "+"),
         Glyph::Fail => (FAIL, "x"),
         Glyph::Dot => (DOT, "-"),
-        Glyph::Changed => (CHANGED, ">"),
         Glyph::Dash => ("\u{2014}", "-"),
         Glyph::Ellipsis => ("\u{2026}", "..."),
         Glyph::Branch => ("\u{251c}\u{2500}", "|-"),
@@ -258,12 +252,20 @@ pub(super) struct Style {
 }
 
 impl Style {
+    /// Output to a pipe or file keeps whole lines for grep and friends, unless `COLUMNS` asks
+    /// for a width.
     pub(super) fn stdout() -> Self {
+        const UNBOUNDED: usize = 1 << 20;
         let terminal = io::stdout().is_terminal();
+        let sized = terminal || std::env::var_os("COLUMNS").is_some_and(|value| !value.is_empty());
         Self {
             color: color(terminal),
             utf8: utf8_locale(),
-            width: width(terminal, libc::STDOUT_FILENO),
+            width: if sized {
+                width(terminal, libc::STDOUT_FILENO)
+            } else {
+                UNBOUNDED
+            },
         }
     }
 
@@ -361,12 +363,21 @@ fn pad(text: &str, width: usize) -> String {
     format!("{text}{}", " ".repeat(fill))
 }
 
-/// Word wrap for plain text; a word longer than the width gets a line of its own.
+/// Word wrap for plain text; a word longer than the width, such as a path, is split across lines.
 pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut line = String::new();
+    let mut words = Vec::new();
     for word in text.split(' ').filter(|word| !word.is_empty()) {
+        let chars: Vec<char> = word.chars().collect();
+        words.extend(
+            chars
+                .chunks(width)
+                .map(|chunk| chunk.iter().collect::<String>()),
+        );
+    }
+    for word in &words {
         if !line.is_empty() && columns(&line) + 1 + columns(word) > width {
             lines.push(std::mem::take(&mut line));
         }
@@ -516,15 +527,25 @@ impl Table {
 /// Aligned `label  value` rows in the `kv` layout, with long plain values wrapped under their
 /// column.
 pub(super) fn kv_block(rows: &[(&str, String)], style: &Style) -> Vec<String> {
+    kv_block_at(rows, 0, style)
+}
+
+/// [`kv_block`] with labels at least `label_width` wide.
+pub(super) fn kv_block_at(
+    rows: &[(&str, String)],
+    label_width: usize,
+    style: &Style,
+) -> Vec<String> {
     let label_width = rows
         .iter()
         .map(|(label, _)| columns(label))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(label_width);
     let value_width = style.width.saturating_sub(label_width + 4).max(12);
     let mut lines = Vec::new();
     for (label, value) in rows {
-        let parts = if value.contains('\x1b') {
+        let parts = if value.contains('\x1b') || columns(value) <= value_width {
             vec![value.clone()]
         } else {
             wrap(value, value_width)
@@ -796,7 +817,6 @@ mod tests {
             Glyph::Ok,
             Glyph::Fail,
             Glyph::Dot,
-            Glyph::Changed,
             Glyph::Dash,
             Glyph::Ellipsis,
             Glyph::Branch,
@@ -908,6 +928,7 @@ mod tests {
         assert_eq!(shorten("abcdef", 4, true), "abc…");
         assert_eq!(shorten("abcdef", 2, false), "ab");
         assert_eq!(wrap("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap("/usr/local/bin x", 6), ["/usr/l", "ocal/b", "in x"]);
         let block = kv_block(
             &[("source", "a b c d".into()), ("pin", "x".into())],
             &style(17, false, true),

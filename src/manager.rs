@@ -1227,47 +1227,123 @@ fn update_catalog(
     Ok(())
 }
 
-pub(super) fn list(state: &Path) -> Result<()> {
-    let plan = current(state)?;
-    let color = terminal_ui::stdout_color();
-    if plan.catalog.is_empty() {
-        println!("{}", terminal_ui::dim("no plugins", color));
-        return Ok(());
-    }
-    println!(
-        "{}",
-        terminal_ui::heading(
-            "plugins",
-            &terminal_ui::plural(plan.catalog.len(), "plugin", "plugins"),
-            color
-        )
-    );
-    println!(
-        "{}",
-        terminal_ui::dim(
-            &format!("  {:<20}  {:<10}  trigger", "plugin", "next shell"),
-            color
-        )
-    );
-    for entry in plan.catalog {
-        let (mark, status) = if entry.enabled {
-            (
-                terminal_ui::ok(terminal_ui::OK, color),
-                terminal_ui::ok(&format!("{:<10}", "enabled"), color),
-            )
-        } else {
-            (
-                terminal_ui::dim(terminal_ui::DOT, color),
-                terminal_ui::dim(&format!("{:<10}", "disabled"), color),
-            )
+/// `binit plugins`. From a shell, its live state per plugin; otherwise the selected snapshot,
+/// labelled as such.
+pub(super) fn list(state: &Path, live: bool) -> Result<()> {
+    let style = terminal_ui::Style::stdout();
+    let lines = if live {
+        let live = Live::read()?;
+        let selected = candidate::selected_id(state)?;
+        live_plugins(&live, selected.as_deref(), &style)
+    } else {
+        let selected = candidate::selected_id(state)?;
+        let installed = match &selected {
+            Some(id) => catalog(&verify_generation(state, id)?),
+            None => Vec::new(),
         };
-        println!(
-            "{mark} {:<20}  {status}  {}",
-            entry.plugin.id,
-            terminal_ui::dim(terminal_ui::load_label(&entry.plugin.load), color)
-        );
+        static_plugins(&installed, selected.as_deref(), &style)
+    };
+    for line in lines {
+        println!("{line}");
     }
     Ok(())
+}
+
+fn live_plugins(live: &Live, selected: Option<&str>, style: &terminal_ui::Style) -> Vec<String> {
+    use terminal_ui::{Cell, Paint};
+
+    if live.plugins.is_empty() {
+        return vec![style.paint("no plugins", Paint::Dim)];
+    }
+    let mut meta = format!(
+        "{} {} snapshot {}",
+        terminal_ui::plural(live.plugins.len(), "plugin", "plugins"),
+        style.dot(),
+        terminal_ui::short_id(&live.generation)
+    );
+    if let Some(next) = selected.filter(|next| *next != live.generation) {
+        meta.push_str(&format!(
+            " {} next {}",
+            style.dot(),
+            terminal_ui::short_id(next)
+        ));
+    }
+    let reasons = live
+        .plugins
+        .iter()
+        .any(|plugin| shown_reason(plugin).is_some());
+    let headers: &[&str] = if reasons {
+        &["plugin", "state", "load", "time", "reason"]
+    } else {
+        &["plugin", "state", "load", "time"]
+    };
+    let mut table = terminal_ui::Table::new(headers).align_right(3);
+    for plugin in &live.plugins {
+        let label = state_label(&plugin.state);
+        let mut cells = vec![
+            Cell::plain(&plugin.id),
+            Cell::new(label, terminal_ui::state_paint(label)),
+            Cell::new(
+                terminal_ui::load_label(&crate::releases::plain_text(&plugin.kind)),
+                Paint::Dim,
+            ),
+            Cell::new(terminal_ui::format_micros(plugin.load_us), Paint::Accent),
+        ];
+        if reasons {
+            cells.push(Cell::new(
+                shown_reason(plugin).unwrap_or_default(),
+                Paint::Err,
+            ));
+        }
+        table.row(Some(terminal_ui::state_mark(label, style.utf8)), cells);
+    }
+    let mut lines = vec![terminal_ui::heading("plugins", &meta, style.color)];
+    lines.extend(table.render(style));
+    lines
+}
+
+/// A recorded reason worth a column. Unloaded and undeclared plugins carry the same note on
+/// every row; the state already says it.
+fn shown_reason(plugin: &LivePlugin) -> Option<String> {
+    if plugin.reason.is_empty() || matches!(plugin.state.as_str(), "unloaded" | "undeclared") {
+        None
+    } else {
+        Some(crate::releases::plain_text(&plugin.reason))
+    }
+}
+
+fn static_plugins(
+    installed: &[Installed],
+    selected: Option<&str>,
+    style: &terminal_ui::Style,
+) -> Vec<String> {
+    use terminal_ui::{Cell, Paint};
+
+    if installed.is_empty() {
+        return vec![style.paint("no plugins", Paint::Dim)];
+    }
+    let meta = format!(
+        "{} {} snapshot {} {} outside shell",
+        terminal_ui::plural(installed.len(), "plugin", "plugins"),
+        style.dot(),
+        terminal_ui::short_id(selected.unwrap_or_default()),
+        style.dot(),
+    );
+    let mut table = terminal_ui::Table::new(&["plugin", "state", "load"]);
+    for entry in installed {
+        let label = if entry.enabled { "enabled" } else { "disabled" };
+        table.row(
+            Some(terminal_ui::state_mark(label, style.utf8)),
+            vec![
+                Cell::plain(&entry.plugin.id),
+                Cell::new(label, terminal_ui::state_paint(label)),
+                Cell::new(terminal_ui::load_label(&entry.plugin.load), Paint::Dim),
+            ],
+        );
+    }
+    let mut lines = vec![terminal_ui::heading("plugins", &meta, style.color)];
+    lines.extend(table.render(style));
+    lines
 }
 
 pub(super) fn plugin_session(state: &Path, json: bool) -> Result<()> {
@@ -1308,7 +1384,10 @@ pub(super) fn plugin_session(state: &Path, json: bool) -> Result<()> {
     )
 }
 
-pub(super) fn inspect(state: &Path, id: &str) -> Result<()> {
+/// `binit inspect ID`: where the plugin comes from, then how it loads, what it needs and, from a
+/// shell, the names it owns there.
+pub(super) fn inspect(state: &Path, id: &str, live: bool) -> Result<()> {
+    let live = if live { Some(Live::read()?) } else { None };
     let generation = pointer(state, "current")?;
     let lock = verify_generation(state, &generation)?;
     let catalog = catalog(&lock);
@@ -1316,65 +1395,67 @@ pub(super) fn inspect(state: &Path, id: &str) -> Result<()> {
         .iter()
         .find(|entry| entry.plugin.id == id)
         .ok_or_else(|| format!("plugin not installed: {id}"))?;
+    let style = terminal_ui::Style::stdout();
+    for line in inspect_lines(entry, &lock, live.as_ref(), &style)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn inspect_lines(
+    entry: &Installed,
+    lock: &Lock,
+    live: Option<&Live>,
+    style: &terminal_ui::Style,
+) -> Result<Vec<String>> {
+    use terminal_ui::{Node, Paint};
+
+    let id = entry.plugin.id.as_str();
     let file = format!("plugins/{id}/{}", entry.plugin.entry);
     let digest = lock
         .files
         .get(&file)
         .ok_or("plugin entry is missing from the lock")?;
-    let color = terminal_ui::stdout_color();
-    let state_word = if entry.enabled {
-        terminal_ui::ok("enabled", color)
-    } else {
-        terminal_ui::dim("disabled", color)
+    let color = style.color;
+    let shell_state = live.map(|live| live.plugin(id).map_or("", |plugin| plugin.state.as_str()));
+    let state_word = match shell_state {
+        Some(state) => terminal_ui::badge(state_label(state), color),
+        None if entry.enabled => terminal_ui::ok("enabled", color),
+        None => terminal_ui::dim("disabled", color),
     };
-    println!(
+    let mut lines = vec![format!(
         "{}  {} {} {}",
         terminal_ui::bold(id, color),
         state_word,
-        terminal_ui::dim(terminal_ui::DOT, color),
+        terminal_ui::dim(style.dot(), color),
         terminal_ui::dim(terminal_ui::load_label(&entry.plugin.load), color)
-    );
+    )];
+    let mut rows: Vec<(&str, String)> = Vec::new();
     let source = match (&entry.origin, entry.source.as_deref()) {
         (Some(origin), _) => origin.url.clone(),
         (None, Some(path)) => crate::releases::plain_text(&path.to_string_lossy()),
         (None, None) => "local snapshot".to_owned(),
     };
-    println!("{}", terminal_ui::kv("source", &source, 8, color));
-    println!(
-        "{}",
-        terminal_ui::kv(
-            "entry",
-            &format!(
-                "{}  {}",
-                entry.plugin.entry,
-                terminal_ui::dim(terminal_ui::short_id(digest), color)
-            ),
-            8,
-            color
-        )
-    );
+    rows.push(("source", source));
+    rows.push((
+        "entry",
+        format!(
+            "{}  {}",
+            entry.plugin.entry,
+            terminal_ui::dim(terminal_ui::short_id(digest), color)
+        ),
+    ));
     if !entry.plugin.commands.is_empty() {
-        println!(
-            "{}",
-            terminal_ui::kv("commands", &entry.plugin.commands.join(", "), 8, color)
-        );
+        rows.push(("commands", entry.plugin.commands.join(", ")));
     }
     if !entry.plugin.requires.is_empty() {
-        println!(
-            "{}",
-            terminal_ui::kv(
-                "requires",
-                &terminal_ui::accent(&entry.plugin.requires.join(", "), color),
-                8,
-                color
-            )
-        );
+        rows.push((
+            "requires",
+            terminal_ui::accent(&entry.plugin.requires.join(", "), color),
+        ));
     }
     if !entry.plugin.depends.is_empty() {
-        println!(
-            "{}",
-            terminal_ui::kv("depends", &entry.plugin.depends.join(", "), 8, color)
-        );
+        rows.push(("depends", entry.plugin.depends.join(", ")));
     }
     if !entry.plugin.bin.is_empty() {
         let programs = entry
@@ -1389,54 +1470,244 @@ pub(super) fn inspect(state: &Path, id: &str) -> Result<()> {
                 ))
             })
             .collect::<Vec<_>>();
-        println!(
-            "{}",
-            terminal_ui::kv(
-                "programs",
-                &format!(
-                    "{}{}",
-                    programs.join(", "),
-                    if entry.enabled { "" } else { " (disabled)" }
-                ),
-                8,
-                color
-            )
-        );
+        rows.push((
+            "programs",
+            format!(
+                "{}{}",
+                programs.join(", "),
+                if entry.enabled { "" } else { " (disabled)" }
+            ),
+        ));
     }
     if let Some(origin) = &entry.origin {
-        println!(
-            "{}",
-            terminal_ui::kv(
-                "branch",
-                &crate::releases::plain_text(origin.ver.as_deref().unwrap_or("default")),
-                8,
-                color
-            )
-        );
-        println!(
-            "{}",
-            terminal_ui::kv(
-                "pin",
-                &terminal_ui::accent(terminal_ui::short_id(&origin.commit), color),
-                8,
-                color
-            )
-        );
+        rows.push((
+            "branch",
+            crate::releases::plain_text(origin.ver.as_deref().unwrap_or("default")),
+        ));
+        rows.push((
+            "pin",
+            terminal_ui::accent(terminal_ui::short_id(&origin.commit), color),
+        ));
     }
     if let Some(asset) = &entry.asset {
-        println!("{}", terminal_ui::kv("remote", &asset.url, 8, color));
-        println!(
-            "{}",
-            terminal_ui::kv(
-                "digest",
-                &terminal_ui::accent(terminal_ui::short_id(&asset.sha256), color),
-                8,
-                color
-            )
-        );
-        println!("{}", terminal_ui::kv("format", &asset.format, 8, color));
+        rows.push(("remote", asset.url.clone()));
+        rows.push((
+            "digest",
+            terminal_ui::accent(terminal_ui::short_id(&asset.sha256), color),
+        ));
+        rows.push(("format", asset.format.clone()));
     }
-    Ok(())
+    lines.extend(terminal_ui::kv_block_at(&rows, 8, style));
+
+    let outside = style.paint("outside shell", Paint::Dim);
+    let mut load = vec![Node::leaf(
+        "mode",
+        terminal_ui::load_label(&entry.plugin.load),
+        Paint::Plain,
+    )];
+    if let Some(trigger) = trigger(&entry.plugin) {
+        load.push(Node::leaf("trigger", trigger, Paint::Plain));
+    }
+    match (live, live.and_then(|live| live.plugin(id))) {
+        (Some(live), Some(plugin)) => {
+            let label = state_label(&plugin.state);
+            load.push(Node::leaf("state", label, terminal_ui::state_paint(label)));
+            if let Some(reason) = shown_reason(plugin) {
+                load.push(Node::leaf("reason", reason, Paint::Err));
+            }
+            load.push(Node::leaf(
+                "time",
+                terminal_ui::format_micros(plugin.load_us),
+                Paint::Accent,
+            ));
+            let calls: u64 = live.detail("calls").parse().unwrap_or(0);
+            if calls > 0 {
+                let hook_us = live.detail("hook_us").parse().unwrap_or(0);
+                load.push(Node::leaf(
+                    "hooks",
+                    format!(
+                        "{} in {}",
+                        terminal_ui::format_micros(hook_us),
+                        terminal_ui::plural(calls as usize, "call", "calls")
+                    ),
+                    Paint::Accent,
+                ));
+            }
+            if let Some(schedule) = schedule(live) {
+                load.push(Node::leaf("schedule", schedule, Paint::Warn));
+            }
+        }
+        (Some(_), None) => load.push(Node::leaf("state", "not in this shell", Paint::Dim)),
+        (None, _) => load.push(Node::leaf("state", outside.clone(), Paint::Plain)),
+    }
+    push_tree(&mut lines, "load", &load, style);
+
+    let mut needs = Vec::new();
+    let requires: Vec<Node> = entry
+        .plugin
+        .requires
+        .iter()
+        .map(|name| {
+            let found = resolve(name, live);
+            let (shown, paint) = if found.is_empty() {
+                ("missing".to_owned(), Paint::Err)
+            } else {
+                (found, Paint::Plain)
+            };
+            Node::leaf(crate::releases::plain_text(name), shown, paint)
+        })
+        .collect();
+    if !requires.is_empty() {
+        needs.push(Node {
+            label: "requires".into(),
+            children: requires,
+            ..Node::default()
+        });
+    }
+    let depends: Vec<Node> = entry
+        .plugin
+        .depends
+        .iter()
+        .map(|name| {
+            let state = dependency_state(name, live, lock);
+            Node::leaf(name.clone(), state, terminal_ui::state_paint(state))
+        })
+        .collect();
+    if !depends.is_empty() {
+        needs.push(Node {
+            label: "depends".into(),
+            children: depends,
+            ..Node::default()
+        });
+    }
+    if !needs.is_empty() {
+        push_tree(&mut lines, "needs", &needs, style);
+    }
+
+    let mut owns = Vec::new();
+    let mut owned = |label: &str, names: Vec<String>| {
+        if !names.is_empty() {
+            owns.push(Node::leaf(
+                format!("{label} {}", names.len()),
+                names.join(", "),
+                Paint::Plain,
+            ));
+        }
+    };
+    match live {
+        Some(live) if live.plugin(id).is_some() => {
+            owned("functions", live.all("function"));
+            owned("aliases", live.all("alias"));
+            owned("completions", live.all("completion"));
+            owned("providers", live.all("provider"));
+            owned("segments", live.all("segment"));
+            owned("hooks", live.all("hook"));
+            let mut callbacks = live.all("before");
+            callbacks.extend(live.all("after"));
+            owned(
+                "callbacks",
+                callbacks
+                    .iter()
+                    .flat_map(|list| list.split(','))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        _ => {
+            owned("completions", entry.plugin.completions.clone());
+            owns.push(Node::leaf("names", outside, Paint::Plain));
+        }
+    }
+    if owns.is_empty() {
+        owns.push(Node::leaf("names", "none", Paint::Dim));
+    }
+    push_tree(&mut lines, "owns", &owns, style);
+    Ok(lines)
+}
+
+fn push_tree(
+    lines: &mut Vec<String>,
+    title: &str,
+    nodes: &[terminal_ui::Node],
+    style: &terminal_ui::Style,
+) {
+    lines.push(terminal_ui::section(title, style.color));
+    lines.extend(terminal_ui::tree(nodes, style));
+}
+
+/// What starts a plugin's load beyond its mode: an event, a delay, a condition, watched files.
+fn trigger(plugin: &Plugin) -> Option<String> {
+    let mut parts = Vec::new();
+    if !plugin.event.is_empty() {
+        parts.push(format!("event {}", plugin.event));
+    }
+    if plugin.load == "timed" || plugin.delay_ms > 0 {
+        parts.push(format!("after {} ms", plugin.delay_ms));
+    }
+    if !plugin.when.is_empty() {
+        parts.push(format!("when {}", plugin.when));
+    }
+    if !plugin.watch.is_empty() {
+        parts.push(format!("watch {}", plugin.watch.join(", ")));
+    }
+    if !plugin.commands.is_empty() && plugin.load == "command" {
+        parts.push(format!("command {}", plugin.commands.join(", ")));
+    }
+    if !plugin.completions.is_empty() && plugin.load == "completion" {
+        parts.push(format!("completion {}", plugin.completions.join(", ")));
+    }
+    (!parts.is_empty()).then(|| crate::releases::plain_text(&parts.join(", ")))
+}
+
+/// Where a waiting plugin stands in the shell's scheduler.
+fn schedule(live: &Live) -> Option<String> {
+    if !live.detail("queued").is_empty() {
+        Some("queued for the next idle prompt".to_owned())
+    } else if let Ok(due) = live.detail("due_ms").parse::<i64>() {
+        Some(if due > 0 {
+            format!("due in {due} ms")
+        } else {
+            "due at the next prompt".to_owned()
+        })
+    } else if !live.detail("watch_changed").is_empty() {
+        Some("watched file changed".to_owned())
+    } else {
+        None
+    }
+}
+
+/// A required command as the shell resolves it, or as `PATH` resolves it outside a shell.
+fn resolve(name: &str, live: Option<&Live>) -> String {
+    if let Some(live) = live {
+        if let Some((_, found)) = live.resolved.iter().find(|(word, _)| word == name) {
+            return crate::releases::plain_text(found);
+        }
+    }
+    std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(name))
+                .find(|candidate| crate::process::accessible_executable(candidate))
+                .map(|found| crate::releases::plain_text(&found.to_string_lossy()))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// A dependency's state in the shell, or whether the snapshot has it enabled.
+fn dependency_state<'a>(name: &str, live: Option<&'a Live>, lock: &Lock) -> &'static str {
+    match live {
+        Some(live) => live
+            .plugin(name)
+            .map_or("absent", |plugin| state_label(&plugin.state)),
+        None => match catalog(lock).iter().find(|entry| entry.plugin.id == name) {
+            Some(entry) if entry.enabled => "enabled",
+            Some(_) => "disabled",
+            None => "not installed",
+        },
+    }
 }
 
 pub(super) fn shell(state: &Path) -> Result<()> {

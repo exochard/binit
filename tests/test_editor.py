@@ -1873,6 +1873,29 @@ class PromptRefreshTests(unittest.TestCase):
             session.send(b'trap -p DEBUG\n')
             session.wait(lambda: "trap -- 'printf" in session.text)
 
+    def test_an_interrupted_refresh_leaves_later_refreshes_working(self):
+        # Ctrl-C during a slow callback jumps to the top level; the next prompt still updates in place.
+        slow = ('__probe_deliver() {\n'
+                "    local __binit_probe_value=''\n"
+                '    binit_complete prompt-worker take __binit_probe_value || return 0\n'
+                '    [[ ! -f slow ]] || sleep 3\n'
+                '    binit_segment probe "$__binit_probe_value"\n'
+                '}\n')
+        with Session(extra=probe_plugin(.2) + slow, framework=True) as session:
+            session.wait(lambda: self.prompt_line(session).startswith('[none] READY>'))
+            (session.directory / 'slow').touch()
+            (session.directory / 'value').write_text('two')
+            rows = session.text.count(PROMPT)
+            session.send(b'\n')
+            session.wait(lambda: session.text.count(PROMPT) == rows + 1)
+            session.pump(.6)
+            session.send(b'\x03')
+            session.wait(lambda: session.text.count(PROMPT) >= rows + 2)
+            (session.directory / 'slow').unlink()
+            (session.directory / 'value').write_text('three')
+            session.send(b'\n')
+            session.wait(lambda: self.prompt_line(session).startswith('[three] READY>'), seconds=3)
+
     def test_notify_needs_a_plugin_callback_and_a_running_worker(self):
         with Session(framework=True) as session:
             session.send(b'binit_complete prompt-worker notify "bad name"; echo "usage=$?"\n')

@@ -973,13 +973,15 @@ void binit_ed_refresh_prompt(void)
     if (!prompt_can_change() || binit_ed_input_waiting()) return;
     char command[160];
     if (!binit_prompt_worker_take_notice(command, sizeof command)) return;
+    /* Kept until the next refresh: Ctrl-C can leave the callback without returning here. */
+    static char *old;
     const char *before = get_string_value("BINIT_PROMPT_TEXT");
-    char *old = strdup(before ? before : "");
+    free(old);
+    old = strdup(before ? before : "");
     if (!old) return;
     binit_ed_run_wait_dispatch(command, WAIT_REDRAW_NONE, true);
     const char *after = get_string_value("BINIT_PROMPT_TEXT");
     if (after && strcmp(old, after) != 0 && prompt_can_change()) repaint_prompt(old, after);
-    free(old);
 }
 
 /* Lookups for the new line start once it is on screen, so typing never waits for them. */

@@ -271,7 +271,8 @@ static void restore_wait_line(void *state)
 /* Commands Binit runs between keys are not commands the user ran, so the DEBUG trap (the
    preexec hook of shell integrations and history tools) must not see them. The trap is
    ignored through Bash's own trap functions, as `trap '' DEBUG` would, and set again
-   afterwards unless the dispatched code installed or removed a DEBUG trap of its own. */
+   afterwards unless the dispatched code installed or removed a DEBUG trap of its own. A
+   `trap '' DEBUG` from the dispatched code looks the same as the hold and is not kept. */
 extern int signal_is_trapped(int);
 extern int signal_is_ignored(int);
 extern void ignore_signal(int);
@@ -485,9 +486,11 @@ static int poll_hook(void)
         binit_ed_refresh_highlighting();
         binit_ed_refresh_completion_suggestion();
         if (binit_ed_suggestions_enabled()) binit_ed_refresh_path_suggestion();
-        binit_ed_refresh_prompt();
     }
     poll_running = false;
+    /* The prompt callback is shell code, and Ctrl-C can leave it by a jump to the top level;
+       like the event dispatch below, it runs after the running mark is cleared. */
+    if (!input) binit_ed_refresh_prompt();
     update_fast_poll();
     if (!poll_installed || poll_removal_deferred || !interactive_shell || executing_builtin || running_trap ||
         parse_and_execute_level || get_current_prompt_level() != 1 || rl_end != 0) return 0;

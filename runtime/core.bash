@@ -54,7 +54,7 @@ __binit_capture_plugin_completions() {
         if [[ ${__binit_state[$__binit_comp_id]} == loaded ]] &&
            builtin test "$__binit_comp_current" = "complete -F __binit_complete $__binit_comp_name" &&
            builtin complete -r -- "$__binit_comp_name"; then
-            unset '__binit_completion_spec[$__binit_comp_name]'
+            __binit_forget "$__binit_comp_name" __binit_completion_spec
             continue
         fi
         __binit_completion_spec[$__binit_comp_name]=$__binit_comp_current
@@ -255,7 +255,7 @@ __binit_unload() {
     __binit_unload_keep=()
     for __binit_unload_name in "${__binit_segments[@]}"; do
         if [[ ${__binit_segment_owner[$__binit_unload_name]-} == "$__binit_unload_id" ]]; then
-            unset '__binit_segment_value[$__binit_unload_name]' '__binit_segment_owner[$__binit_unload_name]' '__binit_owned_segment_value[$__binit_unload_name]' '__binit_segment_style[$__binit_unload_name]'
+            __binit_forget "$__binit_unload_name" __binit_segment_value __binit_segment_owner __binit_owned_segment_value __binit_segment_style
         else
             __binit_unload_keep+=("$__binit_unload_name")
         fi
@@ -265,17 +265,17 @@ __binit_unload() {
     for __binit_unload_key in "${!__binit_owned_functions[@]}"; do
         [[ $__binit_unload_key == "$__binit_unload_id:"* ]] || continue
         unset -f -- "${__binit_unload_key#*:}" || return 1
-        unset '__binit_owned_functions[$__binit_unload_key]'
+        __binit_forget "$__binit_unload_key" __binit_owned_functions
     done
     for __binit_unload_key in "${!__binit_owned_aliases[@]}"; do
         [[ $__binit_unload_key == "$__binit_unload_id:"* ]] || continue
         builtin unalias -- "${__binit_unload_key#*:}" 2>/dev/null || :
-        unset '__binit_owned_aliases[$__binit_unload_key]'
+        __binit_forget "$__binit_unload_key" __binit_owned_aliases
     done
     for __binit_unload_name in "${__binit_unload_names[@]}"; do
         builtin complete -r -- "$__binit_unload_name" 2>/dev/null || :
         __binit_provider_forget "$__binit_unload_name"
-        unset '__binit_completion_spec[$__binit_unload_name]' '__binit_completion_disabled[$__binit_unload_name]'
+        __binit_forget "$__binit_unload_name" __binit_completion_spec __binit_completion_disabled
     done
     for __binit_unload_name in "${__binit_prompt_hooks[@]}"; do
         [[ ${__binit_hook_owner[$__binit_unload_name]-} == "$__binit_unload_id" ]] || __binit_unload_keep+=("$__binit_unload_name")
@@ -287,7 +287,7 @@ __binit_unload() {
     done
     __binit_directory_hooks=("${__binit_unload_keep[@]}")
     for __binit_unload_key in "${!__binit_hook_owner[@]}"; do
-        [[ ${__binit_hook_owner[$__binit_unload_key]} == "$__binit_unload_id" ]] && unset '__binit_hook_owner[$__binit_unload_key]'
+        [[ ${__binit_hook_owner[$__binit_unload_key]} == "$__binit_unload_id" ]] && __binit_forget "$__binit_unload_key" __binit_hook_owner
     done
     __binit_state[$__binit_unload_id]=unloaded
     __binit_reason[$__binit_unload_id]='explicitly unloaded; use binit load to reload'
@@ -315,6 +315,19 @@ binit_on() {
     __binit_hook_owner[$callback]=$__binit_loading
 }
 
+# Removes the element KEY from each named associative array. Bash expands the subscript of an
+# unset once more by default and takes it literally under assoc_expand_once.
+__binit_forget() {
+    local __binit_forget_key=$1 __binit_forget_name __binit_forget_literal=0
+    shift
+    if builtin shopt -q assoc_expand_once; then
+        __binit_forget_literal=1
+        builtin shopt -u assoc_expand_once
+    fi
+    for __binit_forget_name in "$@"; do builtin unset "${__binit_forget_name}[\$__binit_forget_key]"; done
+    if (( __binit_forget_literal )); then builtin shopt -s assoc_expand_once; fi
+}
+
 binit_segment() {
     local id=${1-} value=${2-} style=${3-} has_style=$(( $# >= 3 )) LC_ALL=C owner=${__binit_loading:-$__binit_callback_owner}
     [[ -n $id ]] || return 1
@@ -334,12 +347,18 @@ binit_segment() {
         value=${value//$'\xe2\x81'[$'\xa6'-$'\xa9']/}
         [[ ${#value} != "$1" ]]
     do :; done
-    __binit_segment_value[$id]=${value:0:80}
+    # 80 bytes, less the part of a UTF-8 character that would be cut.
+    if (( ${#value} > 80 )); then
+        builtin set -- 80
+        while (( $1 > 77 )) && [[ ${value:$1:1} == [$'\x80'-$'\xbf'] ]]; do builtin set -- "$(( $1 - 1 ))"; done
+        value=${value:0:$1}
+    fi
+    __binit_segment_value[$id]=$value
     if (( has_style )); then
         if [[ $style =~ ^[0-9]+(\;[0-9]+)*$ && ${#style} -le 24 ]]; then
             __binit_segment_style[$id]=$style
         else
-            unset '__binit_segment_style[$id]'
+            __binit_forget "$id" __binit_segment_style
         fi
     fi
     if [[ -n $owner && ${__binit_segment_owner[$id]-} == "$owner" ]]; then
@@ -488,7 +507,7 @@ __binit_drop_commands() {
         fi
     done
     for __binit_drop_name in "${__binit_drop_names[@]}"; do
-        unset '__binit_stub[$__binit_drop_name]'
+        __binit_forget "$__binit_drop_name" __binit_stub
     done
 }
 
@@ -717,9 +736,9 @@ __binit_load_completion() {
 __binit_provider_forget() {
     local __binit_provider_name=$1 __binit_provider_index
     for ((__binit_provider_index=0; __binit_provider_index<${__binit_provider_count[$__binit_provider_name]:-0}; __binit_provider_index++)); do
-        unset '__binit_provider_args[$__binit_provider_name:$__binit_provider_index]'
+        __binit_forget "$__binit_provider_name:$__binit_provider_index" __binit_provider_args
     done
-    unset '__binit_provider_count[$__binit_provider_name]' '__binit_provider_owner[$__binit_provider_name]' '__binit_provider_spec[$__binit_provider_name]'
+    __binit_forget "$__binit_provider_name" __binit_provider_count __binit_provider_owner __binit_provider_spec
 }
 
 __binit_provider_complete() {
@@ -802,9 +821,9 @@ __binit_provider_unregister() {
         return 1
     fi
     [[ -z $__binit_provider_current ]] || builtin complete -r -- "$__binit_provider_name" || return 1
-    if [[ -n ${__binit_provider_owner[$__binit_provider_name]} ]]; then unset '__binit_completion_spec[$__binit_provider_name]'; fi
+    if [[ -n ${__binit_provider_owner[$__binit_provider_name]} ]]; then __binit_forget "$__binit_provider_name" __binit_completion_spec; fi
     __binit_provider_forget "$__binit_provider_name"
-    unset '__binit_completion_disabled[$__binit_provider_name]'
+    __binit_forget "$__binit_provider_name" __binit_completion_disabled
     builtin binit_complete editor suggestions providers 2>/dev/null || :
 }
 

@@ -642,6 +642,29 @@ if declare -F shared_command >/dev/null; then exit 47; fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.splitlines().count('segment sample'), 1)
 
+    def test_long_prompt_segment_is_cut_between_characters(self):
+        self.plugin('sample', "refresh_sample() { binit_segment sample \"$LONG\"; }\nbinit_on prompt refresh_sample\n", 'load=startup')
+        self.sync()
+        for text, kept in (('\u03bb' * 39 + 'x\u65e5\u672c', '\u03bb' * 39 + 'x'), ('a' * 78 + '\U0001f600b', 'a' * 78),
+                           ('\u03bb' * 41, '\u03bb' * 40), ('a' * 81, 'a' * 80)):
+            # Readline echoes the input wrapped, so the text is typed as escapes.
+            escaped = ''.join(f'\\x{byte:02x}' for byte in text.encode())
+            result = self.shell(f"LONG=$'{escaped}'; __binit_prompt_dispatch; printf 'KEPT:%s\\n' \"${{__binit_segment_value[sample]}}\"; LONG=''")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f'KEPT:{kept}\n', result.stdout)
+
+    def test_unload_leaves_no_records_with_assoc_expand_once(self):
+        self.plugin('sample', "binit_segment 'a]b$x' READY; sample_fn() { :; }; alias sample_alias=true\n", 'load=startup')
+        self.sync()
+        for option in ('-u', '-s'):
+            with self.subTest(option=option):
+                result = self.shell(f'shopt {option} assoc_expand_once; binit unload sample || exit 9; '
+                                    'printf "LEFT:%s%s%s%s\\n" "${#__binit_segment_value[@]}" "${#__binit_segment_owner[@]}" '
+                                    '"${#__binit_owned_functions[@]}" "${#__binit_owned_aliases[@]}"; shopt assoc_expand_once; :')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('LEFT:0000\n', result.stdout)
+                self.assertIn('on' if option == '-s' else 'off', result.stdout.splitlines()[-1])
+
     def test_styled_prompt_segments_and_custom_format_keep_sanitization(self):
         self.plugin('sample', "refresh_sample() { binit_segment sample $'ok\\x1b[2J' '1;32'; }\nbinit_on prompt refresh_sample\n", 'load=startup')
         self.sync()

@@ -12,6 +12,7 @@ const EAGER: &[&str] = &[
     "binit",
     "binit_on",
     "binit_segment",
+    "__binit_forget",
     "__binit_declare_line",
     "__binit_load_direct",
     "__binit_activate_plugins",
@@ -101,7 +102,7 @@ __binit_runtime_load() {
     [[ -z ${__binit_runtime_loaded[$1]-} ]] || return 1
     __binit_runtime_loaded[$1]=loading
     if ! source "$__binit_runtime_dir/runtime-$1.bash"; then
-        unset '__binit_runtime_loaded[$1]'
+        __binit_runtime_loaded[$1]=''
         return 1
     fi
     __binit_runtime_loaded[$1]=1

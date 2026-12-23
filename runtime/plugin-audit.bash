@@ -50,9 +50,9 @@ __binit_audit_clear() {
     local __binit_audit_id=$1 __binit_audit_index
     for __binit_audit_index in "${!__binit_audit_before[@]}"; do
         [[ $__binit_audit_index == "$__binit_audit_id:"* ]] || continue
-        unset '__binit_audit_before[$__binit_audit_index]' '__binit_audit_after[$__binit_audit_index]' '__binit_audit_attributes[$__binit_audit_index]'
+        __binit_forget "$__binit_audit_index" __binit_audit_before __binit_audit_after __binit_audit_attributes
     done
-    unset '__binit_audit_status[$__binit_audit_id]' '__binit_audit_nested[$__binit_audit_id]'
+    __binit_forget "$__binit_audit_id" __binit_audit_status __binit_audit_nested
 }
 
 __binit_audit_begin() {

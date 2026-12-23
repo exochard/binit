@@ -306,7 +306,14 @@ fn main() {
             terminal_ui::err_bold("binit:", color),
             plain_error(&error.to_string())
         );
-        std::process::exit(1);
+        // The Git prompt must tell a lookup that Ctrl-C ended from a manager that cannot do one.
+        let interrupted = std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "__git-prompt-branch")
+            && error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::Interrupted);
+        std::process::exit(if interrupted { 130 } else { 1 });
     }
 }
 

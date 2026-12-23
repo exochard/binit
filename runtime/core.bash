@@ -524,6 +524,7 @@ __binit_call() {
 __binit_prompt_dispatch() {
     local __binit_prompt_dispatch_status=$? __binit_prompt_dispatch_id __binit_prompt_dispatch_callback __binit_prompt_dispatch_value
     BINIT_LAST_STATUS=$__binit_prompt_dispatch_status
+    builtin binit_complete background hold 2>/dev/null || :
     # No load runs while the prompt is prepared, so a load still marked here
     # was interrupted (for example by Ctrl-C) and may have partial effects.
     if (( __binit_load_active )); then
@@ -566,6 +567,7 @@ __binit_prompt_dispatch() {
         for __binit_prompt_dispatch_callback in "${__binit_directory_hooks[@]}"; do __binit_call "$__binit_prompt_dispatch_callback"; done
     fi
     for __binit_prompt_dispatch_callback in "${__binit_prompt_hooks[@]}"; do __binit_call "$__binit_prompt_dispatch_callback"; done
+    builtin binit_complete background release 2>/dev/null || :
     __binit_prompt_render
     return "$__binit_prompt_dispatch_status"
 }

@@ -144,6 +144,15 @@ class WaitTests(unittest.TestCase):
             session.send("type -t waited_fn\n")
             session.wait(lambda: "function" in session.text)
 
+    def test_an_idle_load_leaves_the_background_pid_alone(self):
+        body = "exec {fd}< <(:); exec {fd}<&-; unset fd\ntouch MARKS/done\n"
+        with Session(body, startup_body="sleep 5 & printf -v WANT %s $!\n") as session:
+            session.wait(lambda: session.mark("done"))
+            session.settle()
+            session.send('[[ $! == "$WANT" ]] && echo pid-kept-$((1+1)) || echo pid-lost-$((1+1)); kill "$WANT"\n')
+            session.wait(lambda: "-2" in session.text)
+            self.assertIn("pid-kept-2", session.text)
+
     def test_keys_typed_during_the_load_are_kept(self):
         with Session(SLOW) as session:
             session.wait(lambda: PROMPT in session.text)

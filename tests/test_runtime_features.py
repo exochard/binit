@@ -215,7 +215,7 @@ class RuntimeFeatures(unittest.TestCase):
             provider = int(marker.read_text())
             worker.send_signal(signal.SIGINT)
             stdout, stderr = worker.communicate(timeout=3)
-            self.assertEqual(worker.returncode, 1, stderr)
+            self.assertEqual(worker.returncode, 130, stderr)
             self.assertEqual(stdout, b'')
             self.assertFalse(Path(f'/proc/{provider}').exists())
 

@@ -600,7 +600,8 @@ static int daemon_dispatch(enum binit_path_channel index, const char *manager,
             ch->cancelled = false;
             ch->status = 0;
             ch->used = 0;
-            set_input_hook(true);
+            /* An RPC is answered before control returns, possibly inside a picker with its own reader. */
+            if (index != BINIT_PATH_RPC) set_input_hook(true);
             return 0;
         }
         daemon_close_fd();

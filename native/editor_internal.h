@@ -112,8 +112,6 @@ struct binit_context {
     bool history_truncated;
     char history_basis[BINIT_QUERY_SIZE];
     char *delete_text;
-    const HIST_ENTRY *delete_entry;
-    time_t delete_time;
     char word[64];
     unsigned char *kinds;
     char *typed_line;
@@ -155,6 +153,8 @@ extern int volatile _rl_handling_signal __attribute__((weak));
 extern int history_lines_this_session;
 extern int asynchronous_notification;
 extern void notify_and_cleanup(int);
+/* jobs.h declares notify_and_cleanup differently across Bash versions. */
+extern volatile pid_t last_asynchronous_pid;
 extern int count_all_jobs(void);
 extern int bash_delete_histent(int);
 extern char *trap_list[];

@@ -9,6 +9,26 @@
 
 extern struct builtin binit_complete_struct;
 
+/* A plugin hook that starts a process, even as <(...), replaces $!, which belongs to the user's
+   last background command. The dispatcher holds the value while hooks run. */
+static int background_pid(WORD_LIST *args)
+{
+    static pid_t held;
+    static bool holding;
+    if (!args || args->next) return EX_USAGE;
+    if (strcmp(args->word->word, "hold") == 0) {
+        held = last_asynchronous_pid;
+        holding = true;
+    } else if (strcmp(args->word->word, "release") == 0) {
+        /* The module can load between the two calls, with nothing held yet. */
+        if (holding) last_asynchronous_pid = held;
+        holding = false;
+    } else {
+        return EX_USAGE;
+    }
+    return EXECUTION_SUCCESS;
+}
+
 static int print_capabilities(WORD_LIST *args)
 {
     static const char *const list[] = {
@@ -69,6 +89,7 @@ BINIT_EXPORT int binit_complete_builtin(WORD_LIST *arguments)
 {
     const char *action = arguments ? arguments->word->word : "status";
     if (strcmp(action, "capabilities") == 0) return print_capabilities(arguments->next);
+    if (strcmp(action, "background") == 0) return background_pid(arguments->next);
     if (strcmp(action, "request") == 0) return binit_worker_request(arguments->next);
     if (strcmp(action, "history") == 0) return binit_ed_history_action(arguments->next);
     if (strcmp(action, "prompt-worker") == 0) return binit_prompt_worker(arguments->next);

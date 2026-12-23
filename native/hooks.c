@@ -302,6 +302,7 @@ void binit_ed_run_wait_dispatch(const char *command, enum binit_wait_redraw redr
     sh_input_line_state_t line;
     char *debug_trap = NULL;
     int status = last_command_exit_value;
+    pid_t background = last_asynchronous_pid;
     char *last = get_string_value("_");
     char *saved = last ? strdup(last) : NULL;
     begin_unwind_frame("binit-wait");
@@ -335,6 +336,7 @@ void binit_ed_run_wait_dispatch(const char *command, enum binit_wait_redraw redr
     }
     free(saved);
     last_command_exit_value = status;
+    last_asynchronous_pid = background;
     const char *changed = redraw == WAIT_REDRAW_EVENT ? get_string_value("__binit_event_changed") : NULL;
     if (redraw == WAIT_REDRAW_ALWAYS || (changed && strcmp(changed, "1") == 0)) {
         rl_clear_visible_line();

@@ -170,44 +170,105 @@ time_t binit_ed_history_time_for(const char *line)
     return 0;
 }
 
+/* The helper replaces control characters with spaces in the commands it returns, so two commands
+   that differ only there share one picker row and are deleted together. */
+static bool same_command(const char *line, const char *other)
+{
+    for (; *line && *other; ++line, ++other) {
+        unsigned char a = (unsigned char)*line, b = (unsigned char)*other;
+        if ((a < ' ' || a == 0x7f ? ' ' : a) != (b < ' ' || b == 0x7f ? ' ' : b)) return false;
+    }
+    return *line == *other;
+}
+
+/* Deletes a command from the context every shell shares: this shell's copy and the file. */
+static void forget_persisted_line(const char *line)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < persisted_context_count; ++i) {
+        if (persisted_context[i].line && same_command(persisted_context[i].line, line)) {
+            free(persisted_context[i].line);
+            free(persisted_context[i].directory);
+        } else {
+            persisted_context[kept++] = persisted_context[i];
+        }
+    }
+    for (size_t i = kept; i < persisted_context_count; ++i)
+        persisted_context[i] = (struct binit_history_context_entry){0};
+    persisted_context_count = kept;
+    const char *manager = get_string_value("__binit_manager"), *home = get_string_value("HOME");
+    const char *state = get_string_value("XDG_STATE_HOME");
+    if (!manager || manager[0] != '/' || !home || home[0] != '/') return;
+    const char *fields[] = {"hdel", state ? state : "", home, line};
+    static char request[16384];
+    size_t size = 0;
+    for (size_t i = 0; i < sizeof fields / sizeof *fields; ++i) {
+        size_t length = strlen(fields[i]) + 1u;
+        if (length > sizeof request - size) return;
+        memcpy(request + size, fields[i], length);
+        size += length;
+    }
+    char reply[32];
+    size_t reply_length = 0;
+    /* The user is waiting for this one, and a record left behind is a deletion that failed. */
+    if (binit_daemon_rpc(manager, request, size, reply, sizeof reply, &reply_length, 1000) != 0) rl_ding();
+}
+
 void binit_ed_select_history_delete(struct binit_context *ctx)
 {
     size_t choice = binit_menu_choice(&ctx->menu);
     HIST_ENTRY **entries = history_list();
-    if (!choice || !entries) return;
+    if (!choice) return;
     const char *line = ctx->menu.values[choice - 1];
-    for (int i = history_length - 1; i >= 0; --i) {
+    for (int i = history_length - 1; entries && i >= 0; --i) {
         if (entries[i]->line != line) continue;
         free(ctx->delete_text);
         ctx->delete_text = strdup(line);
-        ctx->delete_entry = entries[i];
-        ctx->delete_time = history_get_time(entries[i]);
+        ctx->delete_pending = ctx->delete_text != NULL;
+        return;
+    }
+    for (size_t i = 0; i < persisted_context_count; ++i) {
+        if (persisted_context[i].line != line) continue;
+        free(ctx->delete_text);
+        ctx->delete_text = strdup(line);
         ctx->delete_pending = ctx->delete_text != NULL;
         return;
     }
 }
 
+static void drop_context_slot(int offset)
+{
+    struct binit_history_context_entry carry = {0};
+    int first = history_length - 1000 > offset ? history_length - 1000 : offset;
+    for (int j = history_length; j >= first; --j) {
+        struct binit_history_context_entry *slot = history_context_slot(j);
+        struct binit_history_context_entry saved = *slot;
+        *slot = carry;
+        carry = saved;
+    }
+    free(carry.line);
+    free(carry.directory);
+}
+
+/* The picker shows a repeated command once, so deleting its row deletes every copy: a command
+   removed because it held a secret must not come back with the Up key. */
 void binit_ed_delete_history_line(const struct binit_context *ctx)
 {
-    HIST_ENTRY **entries = history_list();
-    if (!entries) return;
-    for (int i = history_length - 1; i >= 0; --i)
-        if (entries[i] == ctx->delete_entry && history_get_time(entries[i]) == ctx->delete_time &&
-            strcmp(entries[i]->line, ctx->delete_text) == 0) {
-            if (bash_delete_histent(i) && history_context_enabled) {
-                struct binit_history_context_entry carry = {0};
-                int first = history_length - 1000 > i ? history_length - 1000 : i;
-                for (int j = history_length; j >= first; --j) {
-                    struct binit_history_context_entry *slot = history_context_slot(j);
-                    struct binit_history_context_entry saved = *slot;
-                    *slot = carry;
-                    carry = saved;
-                }
-                free(carry.line);
-                free(carry.directory);
-            }
-            return;
-        }
+    if (history_context_enabled) forget_persisted_line(ctx->delete_text);
+    /* Bash appends this many lines to HISTFILE on exit, and counts every deletion against them,
+       a line loaded from the file included. Only lines of this session may lower it. */
+    int session = history_lines_this_session, loaded = history_length - session;
+    for (int i = history_length - 1; i >= 0; --i) {
+        HIST_ENTRY **entries = history_list();
+        if (!entries || i >= history_length || !entries[i]->line || !same_command(entries[i]->line, ctx->delete_text)) continue;
+        if (!bash_delete_histent(i)) continue;
+        if (i >= loaded) --session;
+        if (history_context_enabled) drop_context_slot(i);
+    }
+    history_lines_this_session = session > 0 ? session : 0;
+    /* The entry that is last now was recorded when it ran. */
+    HIST_ENTRY **left = history_list();
+    history_last_entry = left && history_length > 0 ? left[history_length - 1] : NULL;
 }
 
 void binit_ed_clear_history_context(void)

@@ -76,8 +76,8 @@ Ctrl-F or End accepts it and Ctrl-Right takes one word. Ctrl-R searches
 in-memory, cross-shell and persisted directory history, and Enter inserts the
 match without running it. Ctrl-Backspace deletes the previous word. Entries in
 `BINIT_ABBREVIATIONS` and `BINIT_ABBREVIATIONS_ANYWHERE` expand as you type,
-with `%` cursor placement: `gcmsg` and Space become `git commit -m ""` with the
-cursor inside the quotes.
+and with `BINIT_ABBREVIATION_CURSOR=%` a `%` marks where the cursor lands:
+`gcmsg` and Space become `git commit -m ""` with the cursor inside the quotes.
 
 Configure editor toggles, highlighting styles, custom patterns, abbreviations,
 and prompt segments declaratively in `~/.config/binit/config.toml` and apply

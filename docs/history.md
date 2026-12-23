@@ -54,6 +54,15 @@ exit status for new history entries. Set `BINIT_HISTORY_SCOPE=directory`
 or `session` to filter the picker. These scopes use captured context from
 the most recent 1,000 entries. Imported entries have no session context.
 
+The captured commands are also written to `binit/history-context.jsonl` in
+`XDG_STATE_HOME` (default `~/.local/state`), readable only by you, so the
+directory scope covers earlier shells. Commands that `HISTCONTROL` or
+`HISTIGNORE` keep out of history are not written. `history -c` and
+`history -d` do not touch this file.
+
 With `BINIT_HISTORY_DELETE=1`, press `x` while browsing, then `y` to remove
-the selected live history entry. Esc cancels the confirmation. Deletion
-closes the picker and leaves the input line intact.
+the selected command. Esc cancels the confirmation. Deletion closes the picker
+and leaves the input line intact. Every copy goes from this shell's history,
+and with `BINIT_HISTORY_CONTEXT=1` from `history-context.jsonl` too. `HISTFILE`
+follows Bash's own rules: a copy already saved there stays until you run
+`history -w`. A command that only another shell saved cannot be deleted here.

@@ -1616,7 +1616,7 @@ class DaemonAndPromptWorkerTests(unittest.TestCase):
         extra = (
             "declare -gA BINIT_ABBREVIATIONS=([gco]='git checkout' [gcmsg]='git commit -m \"%\"' [pct]='printf \"%%s\"')\n"
             "declare -gA BINIT_ABBREVIATIONS_ANYWHERE=([L]='| less')\n"
-            "binit_complete editor abbreviations on\n"
+            "BINIT_ABBREVIATION_CURSOR=%\nbinit_complete editor abbreviations on\n"
         )
         with Session(extra=extra, framework=True) as session:
             # Expansion after precommand
@@ -1641,6 +1641,59 @@ class DaemonAndPromptWorkerTests(unittest.TestCase):
             session.send('pct ')
             session.pump(.15)
             self.assertEqual(session.capture()[1], 'printf "%s" ')
+
+    def test_abbreviations_keep_percent_signs_and_refuse_a_cut_expansion(self):
+        extra = ("declare -A BINIT_ABBREVIATIONS=([today]='date +%F' [long]=\"echo $(printf '%05000d' 0)\")\n"
+                 "HISTCONTROL=\nbinit_complete editor abbreviations on\n")
+        with Session(extra=extra, values=0) as session:
+            session.send('today ')
+            self.assertEqual(session.capture(), (9, 'date +%F '))
+            session.send(b'\x15')
+            session.pump(.05)
+            session.send('long ')
+            self.assertEqual(session.capture()[1], 'long ')
+
+    def test_path_suggestions_inside_quotes_are_plain_names(self):
+        extra = 'BINIT_SUGGESTION_STRATEGIES=path\nbinit_complete editor suggestions on\n'
+        with Session(extra=extra, values=0, framework=True) as session:
+            for name in ('My Documents', "it's here", 'cost $5'):
+                (session.directory / name).mkdir()
+            for typed, accepted in (('ls "My', 'ls "My Documents/'), ("ls 'My", "ls 'My Documents/"),
+                                    ('ls "it', 'ls "it\'s here/'), ("ls 'it", "ls 'it"),
+                                    ("ls 'cost", "ls 'cost $5/"), ('ls "cost', 'ls "cost')):
+                with self.subTest(typed=typed):
+                    session.send(typed)
+                    if accepted != typed:
+                        session.wait(lambda: accepted in session.text)
+                    else:
+                        session.pump(.4)
+                    session.send(b'\x1b[C')
+                    self.assertEqual(session.capture()[1], accepted)
+                    session.send(b'\x15')
+                    session.pump(.05)
+
+    def test_a_path_strategy_does_not_let_history_silence_completion(self):
+        python = shlex.quote(sys.executable)
+        provider = shlex.quote("import sys; sys.stdout.buffer.write(b'answer\\0')")
+        extra = ("BINIT_SUGGESTION_STRATEGIES=path,completion\nHISTCONTROL=\n"
+                 "history -s 'suggest_demo another'\nbinit_complete editor suggestions on\n")
+        with Session(extra=extra, framework=True) as session:
+            session.send(f"binit completions register suggest_demo {python} -c {provider}\n")
+            session.pump(.15)
+            session.send('suggest_demo an')
+            session.wait(lambda: 'suggest_demo answer' in session.text)
+
+    def test_plugin_hooks_leave_the_background_pid_alone(self):
+        extra = ("spawn_hook() { local fd; exec {fd}< <(:); exec {fd}<&-; }\n"
+                 "binit_on prompt spawn_hook; binit_on directory spawn_hook\n")
+        with Session(extra=extra, framework=True, values=0) as session:
+            session.send('sleep 3 & want=$!\n')
+            session.pump(.2)
+            session.send('cd /; cd - >/dev/null\n')
+            session.pump(.2)
+            session.send('[[ $! == "$want" ]] && printf "pid-%s\\n" kept || printf "pid-%s\\n" lost; kill $want\n')
+            session.wait(lambda: 'pid-kept' in session.text or 'pid-lost' in session.text)
+            self.assertIn('pid-kept', session.text)
 
     def test_context_aware_path_suggestions_dirs_flags_and_quotes(self):
         extra = (

@@ -1,4 +1,5 @@
 """Default history interaction: completion owns Tab; search owns Ctrl-R."""
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -128,6 +129,78 @@ class HistoryContractTests(unittest.TestCase):
             self.assertFalse((session.directory / 'delete-witness').exists())
             session.send("history | grep -c '^ *[0-9]*  touch delete-witness$'\n")
             session.wait(lambda: '\n0' in session.text)
+
+    def test_deleting_an_entry_removes_it_from_the_shared_context_file(self):
+        extra = ("HISTCONTROL=ignorespace; BINIT_HISTORY_CONTEXT=1; BINIT_HISTORY_DELETE=1\n"
+                 "binit_complete editor history on\n")
+        with Session(extra=extra, framework=True) as session:
+            for command in ('echo keep-this', 'echo delete-this', ' :'):
+                session.send(command + '\n')
+                session.pump(.2)
+            stored = next(session.directory.rglob('history-context.jsonl'))
+            self.assertIn('delete-this', stored.read_text())
+            session.send(b'\x12delete-this\x1b')
+            session.wait(lambda: '1/1' in session.text and '▏' not in session.text)
+            session.send(b'x')
+            session.wait(lambda: 'delete entry?' in session.text)
+            session.send(b'y')
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], '')
+            self.assertNotIn('delete-this', stored.read_text())
+            self.assertIn('keep-this', stored.read_text())
+
+    def test_an_entry_from_an_earlier_shell_can_be_deleted(self):
+        extra = ("HISTCONTROL=ignorespace; BINIT_HISTORY_CONTEXT=1; BINIT_HISTORY_DELETE=1\n"
+                 "BINIT_HISTORY_SCOPE=directory\n")
+        with Session(extra=extra, framework=True) as session:
+            stored = session.directory / '.xdg-state/binit/history-context.jsonl'
+            stored.parent.mkdir(parents=True, exist_ok=True)
+            stored.write_text(json.dumps({'t': 1700000000, 's': 0, 'd': 1, 'c': str(session.directory),
+                                          'x': 'echo from-before'}) + '\n')
+            # The same command is also in this shell's own history, as HISTFILE would load it.
+            session.send(" binit_complete editor history on; history -s 'echo from-before'\n")
+            session.pump(.1)
+            session.send(b'\x12from-before\x1b')
+            session.wait(lambda: '1/1' in session.text and '▏' not in session.text)
+            session.send(b'x')
+            session.wait(lambda: 'delete entry?' in session.text)
+            session.send(b'y')
+            session.wait(lambda: not session.panel)
+            self.assertEqual(session.capture()[1], '')
+            self.assertNotIn('from-before', stored.read_text())
+            session.send(" history | grep -c 'echo from-befor[e]'; printf 'counted-%s\\n' done\n")
+            session.wait(lambda: 'counted-done' in session.text)
+            self.assertRegex(session.text, r'(?m)^0 *$')
+
+    def test_deleting_a_repeated_command_still_saves_the_session(self):
+        for context in ('0', '1'):
+            with self.subTest(context=context), Session(framework=True, values=0, extra=(
+                    f"HISTCONTROL=; BINIT_HISTORY_CONTEXT={context}; BINIT_HISTORY_DELETE=1\n"
+                    "binit_complete editor history on\n")) as session:
+                saved = session.directory / 'saved'
+                saved.write_text('echo dup-old\n' * 40)
+                session.send('HISTFILE=$PWD/saved; history -c; history -r; shopt -s histappend\n')
+                session.pump(.2)
+                for command in ('echo new-one', 'echo dup-old', 'echo new-two'):
+                    session.send(command + '\n')
+                    session.pump(.1)
+                session.send(b'\x12dup-old\x1b')
+                session.wait(lambda: '1/1' in session.text and '▏' not in session.text)
+                session.send(b'x')
+                session.wait(lambda: 'delete entry?' in session.text)
+                session.send(b'y')
+                session.wait(lambda: not session.panel)
+                session.send('\n')
+                session.pump(.1)
+                if context == '1':
+                    stored = next(session.directory.rglob('history-context.jsonl')).read_text()
+                    self.assertEqual(stored.count('echo new-two'), 1)
+                session.send('echo new-three\nhistory -a; echo appended-$((1+1))\n')
+                session.wait(lambda: 'appended-2' in session.text)
+                lines = saved.read_text().splitlines()[40:]
+                self.assertEqual([line for line in lines if line.startswith('echo new')],
+                                 ['echo new-one', 'echo new-two', 'echo new-three'])
+                self.assertNotIn('echo dup-old', lines)
 
     def test_context_records_status_before_reading_the_next_command(self):
         extra = "BINIT_HISTORY_CONTEXT=1\nbinit_complete editor history on\n"

@@ -72,7 +72,7 @@ TMUX_RC = r'''
 if [[ -z ${TMUX-} ]]; then
     printf '%s\n' 'set -g default-terminal tmux-256color' 'set -s escape-time 10' 'set -g status off' > tmux.conf
     export TMUX_TMPDIR=$PWD
-    exec tmux -f "$PWD/tmux.conf" new-session "bash --noprofile --rcfile '$PWD/rc' -i"
+    exec tmux -f "$PWD/tmux.conf" new-session "$BASH --noprofile --rcfile '$PWD/rc' -i"
 fi
 '''
 

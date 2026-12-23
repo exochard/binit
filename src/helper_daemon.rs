@@ -1,7 +1,7 @@
 //! Persistent per-shell sandboxed editor helper daemon (`binit __editor-daemon`).
 //!
 //! Communicates over a single length-prefixed Unix `SOCK_STREAM` socketpair (stdin/stdout).
-//! Keeps an mtime-invalidated `$PATH` executable index and an in-memory + XDG disk cache for
+//! Keeps an mtime-invalidated index of the names in `$PATH` directories and an in-memory + XDG disk cache for
 //! manual-page options and `whatis` summaries, eliminating per-keystroke process spawns.
 
 use crate::Result;
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{FromRawFd, OwnedFd};
@@ -66,10 +66,21 @@ impl DirStamp {
 
 struct CachedDir {
     stamp: DirStamp,
-    /// Sorted list of executable entry names in this PATH directory.
+    /// Every entry name in this PATH directory, sorted. A mode change leaves the directory's own
+    /// timestamps alone, so whether a name is executable is asked of the file at each lookup.
     sorted: Vec<Vec<u8>>,
-    /// Fast exact membership set.
-    exact: HashSet<Vec<u8>>,
+}
+
+/// The directories of a `PATH` value, with an empty or relative part read against `cwd`.
+fn path_directories<'a>(path_env: &'a [u8], cwd: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+    path_env
+        .split(|&b| b == b':')
+        .map(move |part| cwd.join(OsStr::from_bytes(part)))
+}
+
+pub(crate) fn executable_on_path(path_env: &[u8], cwd: &Path, name: &[u8]) -> bool {
+    path_directories(path_env, cwd)
+        .any(|dir| process::accessible_executable(&dir.join(OsStr::from_bytes(name))))
 }
 
 /// Mtime-invalidated cache of `$PATH` directories so highlight and path-suggestion lookups never
@@ -98,81 +109,44 @@ impl PathCache {
                 self.dirs.remove(dir);
                 return None;
             };
-            let mut sorted = Vec::new();
-            let mut exact = HashSet::new();
-            for entry in entries.take(ENTRY_LIMIT).flatten() {
-                let name = entry.file_name();
-                let full = dir.join(&name);
-                if process::accessible_executable(&full) {
-                    let bytes = name.as_bytes().to_vec();
-                    if exact.insert(bytes.clone()) {
-                        sorted.push(bytes);
-                    }
-                }
-            }
+            let mut sorted: Vec<Vec<u8>> = entries
+                .flatten()
+                .map(|entry| entry.file_name().into_vec())
+                .collect();
             sorted.sort();
-            self.dirs.insert(
-                dir.to_path_buf(),
-                CachedDir {
-                    stamp,
-                    sorted,
-                    exact,
-                },
-            );
+            self.dirs
+                .insert(dir.to_path_buf(), CachedDir { stamp, sorted });
         }
         self.dirs.get(dir)
     }
 
-    pub(crate) fn has_exact(&mut self, path_env: &[u8], cwd: &Path, name: &[u8]) -> bool {
-        for part in path_env.split(|&b| b == b':') {
-            if part.is_empty() {
-                if process::accessible_executable(&cwd.join(OsStr::from_bytes(name))) {
-                    return true;
-                }
-                continue;
-            }
-            let dir = if part.starts_with(b"/") {
-                Path::new(OsStr::from_bytes(part)).to_path_buf()
-            } else {
-                cwd.join(OsStr::from_bytes(part))
-            };
-            if let Some(cached) = self.refresh(&dir)
-                && cached.exact.contains(name)
-            {
-                return true;
-            }
-        }
-        false
+    /// The entries of `dir` whose names begin with `prefix`, in name order.
+    fn matching<'a>(
+        &'a mut self,
+        dir: &'a Path,
+        prefix: &'a [u8],
+    ) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let names = self
+            .refresh(dir)
+            .map_or(&[][..], |cached| cached.sorted.as_slice());
+        let first = names.partition_point(|name| name.as_slice() < prefix);
+        names[first..]
+            .iter()
+            .map(Vec::as_slice)
+            .take_while(move |name| name.starts_with(prefix))
     }
 
     pub(crate) fn has_prefix(&mut self, path_env: &[u8], cwd: &Path, prefix: &[u8]) -> bool {
-        if prefix.is_empty() {
-            return false;
-        }
-        for part in path_env.split(|&b| b == b':') {
-            if part.is_empty() {
-                if begins_a_name_in(cwd, prefix) {
-                    return true;
+        !prefix.is_empty()
+            && path_env.split(|&b| b == b':').any(|part| {
+                let dir = cwd.join(OsStr::from_bytes(part));
+                // Relative parts name a new directory after each cd, which is not worth an index.
+                if !part.starts_with(b"/") {
+                    return begins_a_name_in(&dir, prefix);
                 }
-                continue;
-            }
-            let dir = if part.starts_with(b"/") {
-                Path::new(OsStr::from_bytes(part)).to_path_buf()
-            } else {
-                cwd.join(OsStr::from_bytes(part))
-            };
-            if let Some(cached) = self.refresh(&dir) {
-                let idx = cached.sorted.partition_point(|e| e.as_slice() < prefix);
-                if cached
-                    .sorted
-                    .get(idx)
-                    .is_some_and(|e| e.starts_with(prefix))
-                {
-                    return true;
-                }
-            }
-        }
-        false
+                self.matching(&dir, prefix)
+                    .any(|name| process::accessible_executable(&dir.join(OsStr::from_bytes(name))))
+            })
     }
 
     pub(crate) fn suggest_command(&mut self, path_env: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
@@ -185,26 +159,16 @@ impl PathCache {
             if part.is_empty() || !part.starts_with(b"/") {
                 continue;
             }
-            let dir = Path::new(OsStr::from_bytes(part)).to_path_buf();
-            let Some(cached) = self.refresh(&dir) else {
-                continue;
-            };
-            if cached.exact.contains(prefix) {
+            let dir = Path::new(OsStr::from_bytes(part));
+            if process::accessible_executable(&dir.join(OsStr::from_bytes(prefix))) {
                 return None;
             }
-            let idx = cached.sorted.partition_point(|e| e.as_slice() < prefix);
-            for entry in &cached.sorted[idx..] {
-                if !entry.starts_with(prefix) {
-                    break;
-                }
-                let better = match &best {
-                    None => true,
-                    Some(current) => {
-                        (entry.len(), entry.as_slice()) < (current.len(), current.as_slice())
-                    }
-                };
-                if better {
-                    best = Some(entry.clone());
+            for name in self.matching(dir, prefix) {
+                let better = best
+                    .as_ref()
+                    .is_none_or(|current| (name.len(), name) < (current.len(), current.as_slice()));
+                if better && process::accessible_executable(&dir.join(OsStr::from_bytes(name))) {
+                    best = Some(name.to_vec());
                 }
             }
         }
@@ -277,15 +241,9 @@ pub(crate) fn resolve_highlight(
                 let cmd = std::str::from_utf8(&name[..sep]).ok();
                 let sub = std::str::from_utf8(&name[sep + 1..]).ok();
                 match (cmd, sub) {
-                    (Some(c), Some(s)) if search == b"1" => command_meta::has_dynamic_subcommand(
-                        cache,
-                        git_aliases,
-                        path_env,
-                        cwd,
-                        home,
-                        c,
-                        s,
-                    ),
+                    (Some(c), Some(s)) if search == b"1" => {
+                        command_meta::has_dynamic_subcommand(git_aliases, path_env, cwd, home, c, s)
+                    }
                     _ => false,
                 }
             } else {
@@ -317,7 +275,7 @@ pub(crate) fn resolve_highlight(
                     } else {
                         b'm'
                     }
-                } else if search == b"1" && cache.has_exact(path_env, cwd, name) {
+                } else if search == b"1" && executable_on_path(path_env, cwd, name) {
                     b'e'
                 } else {
                     b'm'
@@ -333,7 +291,7 @@ pub(crate) fn resolve_highlight(
                     } else {
                         b'm'
                     }
-                } else if search == b"1" && cache.has_exact(path_env, cwd, name) {
+                } else if search == b"1" && executable_on_path(path_env, cwd, name) {
                     b'e'
                 } else if search == b"1" && cache.has_prefix(path_env, cwd, name) {
                     b'r'
@@ -849,6 +807,81 @@ fn clean_tsv_field(text: &str) -> String {
         .collect()
 }
 
+/// Shells share the context file, and compacting or deleting replaces it. Every writer holds this
+/// lock, so no record is appended to a file that is about to disappear.
+fn lock_history(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let lock = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Writes the records that stay; the caller holds the lock.
+fn replace_history(path: &Path, lines: &[&str]) -> io::Result<()> {
+    // Follow a symlink, so the records are replaced where they are. The name is fixed: a rewrite
+    // that was killed leaves its file for the next one to replace.
+    let path = fs::canonicalize(path)?;
+    let tmp = path.with_extension("jsonl.tmp");
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    let written = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(body.as_bytes()))
+        .and_then(|()| fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Removes every record of a command the user deleted in the history picker.
+fn delete_history_context(fields: &[&[u8]]) -> Vec<u8> {
+    // fields: [state_home, home, cmd]
+    let [state_home, home, command] = fields else {
+        return Vec::new();
+    };
+    let state_home = Path::new(OsStr::from_bytes(state_home));
+    let Some(path) = history_state_path(state_home, Path::new(OsStr::from_bytes(home))) else {
+        return Vec::new();
+    };
+    let deleted = || -> io::Result<()> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let _lock = lock_history(&path)?;
+        let raw = fs::read(&path)?;
+        let text = String::from_utf8_lossy(&raw);
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                serde_json::from_str::<HistoryRecord>(line).is_ok_and(|record| {
+                    clean_tsv_field(&record.x).as_bytes() != *command
+                        && record.x.as_bytes() != *command
+                })
+            })
+            .collect();
+        replace_history(&path, &kept)
+    };
+    if deleted().is_ok() {
+        b"ok".to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
 fn record_history_context(fields: &[&[u8]]) -> Vec<u8> {
     // fields: [state_home, home, cwd, status, duration_ms, ts, cmd]
     if fields.len() < 7 {
@@ -878,12 +911,6 @@ fn record_history_context(fields: &[&[u8]]) -> Vec<u8> {
     if cmd.is_empty() || cmd.len() > 4096 || cwd.len() > 4096 {
         return Vec::new();
     }
-    if let Some(parent) = path.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return Vec::new();
-        }
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
     let record = HistoryRecord {
         t: ts,
         s: status,
@@ -895,6 +922,9 @@ fn record_history_context(fields: &[&[u8]]) -> Vec<u8> {
         return Vec::new();
     };
     line.push('\n');
+    let Ok(_lock) = lock_history(&path) else {
+        return Vec::new();
+    };
     let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
@@ -908,20 +938,22 @@ fn record_history_context(fields: &[&[u8]]) -> Vec<u8> {
     }
     if let Ok(meta) = file.metadata()
         && meta.len() > 1024 * 1024
-        && let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(raw) = fs::read(&path)
     {
+        let raw = String::from_utf8_lossy(&raw);
         let lines: Vec<&str> = raw.lines().collect();
-        if lines.len() > HISTORY_COMPACT_THRESHOLD {
-            let tail = &lines[lines.len() - HISTORY_KEEP_ENTRIES..];
-            let tmp = path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
-            let mut body = tail.join("\n");
-            body.push('\n');
-            if fs::write(&tmp, body).is_ok() {
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-                let _ = fs::rename(&tmp, &path);
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
+        if lines.len() > HISTORY_COMPACT_THRESHOLD || meta.len() > HISTORY_FILE_LIMIT {
+            let mut size = 0;
+            let kept = lines
+                .iter()
+                .rev()
+                .take(HISTORY_KEEP_ENTRIES)
+                .take_while(|line| {
+                    size += line.len() as u64 + 1;
+                    size <= HISTORY_FILE_LIMIT / 2
+                })
+                .count();
+            let _ = replace_history(&path, &lines[lines.len() - kept..]);
         }
     }
     b"ok".to_vec()
@@ -942,9 +974,18 @@ fn load_history_context(fields: &[&[u8]]) -> Vec<u8> {
     let Some(path) = history_state_path(state_home, home) else {
         return b"\n".to_vec();
     };
-    let Ok(file) = fs::File::open(&path) else {
+    let Ok(mut file) = fs::File::open(&path) else {
         return b"\n".to_vec();
     };
+    // The newest records are at the end; a line cut at the start does not parse and is skipped.
+    if let Ok(meta) = file.metadata()
+        && meta.len() > HISTORY_FILE_LIMIT
+        && file
+            .seek(io::SeekFrom::End(-(HISTORY_FILE_LIMIT as i64)))
+            .is_err()
+    {
+        return b"\n".to_vec();
+    }
     let mut buf = Vec::new();
     if file.take(HISTORY_FILE_LIMIT).read_to_end(&mut buf).is_err() {
         return b"\n".to_vec();
@@ -990,6 +1031,7 @@ pub(crate) fn handle_rpc(payload: &[u8]) -> Vec<u8> {
     let parts: Vec<&[u8]> = trimmed.split(|&b| b == 0).collect();
     match parts.first().copied() {
         Some(b"hrec") => record_history_context(&parts[1..]),
+        Some(b"hdel") => delete_history_context(&parts[1..]),
         Some(b"hload") => load_history_context(&parts[1..]),
         _ => Vec::new(),
     }
@@ -1587,8 +1629,8 @@ mod tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let path_bytes = dir.path().as_os_str().as_bytes();
         let mut cache = PathCache::new();
-        assert!(cache.has_exact(path_bytes, dir.path(), b"mytool"));
-        assert!(!cache.has_exact(path_bytes, dir.path(), b"other"));
+        assert!(executable_on_path(path_bytes, dir.path(), b"mytool"));
+        assert!(!executable_on_path(path_bytes, dir.path(), b"other"));
         assert!(cache.has_prefix(path_bytes, dir.path(), b"myt"));
         assert_eq!(
             cache.suggest_command(path_bytes, b"myt"),
@@ -1596,6 +1638,32 @@ mod tests {
         );
         // Exact match returns None for command suggestion.
         assert_eq!(cache.suggest_command(path_bytes, b"mytool"), None);
+        // A mode change does not touch the directory's timestamps, yet it decides the answer.
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!executable_on_path(path_bytes, dir.path(), b"mytool"));
+        assert!(!cache.has_prefix(path_bytes, dir.path(), b"myt"));
+        assert_eq!(cache.suggest_command(path_bytes, b"myt"), None);
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(executable_on_path(path_bytes, dir.path(), b"mytool"));
+        assert!(cache.has_prefix(path_bytes, dir.path(), b"myt"));
+    }
+
+    #[test]
+    fn a_path_directory_has_no_entry_limit() {
+        let dir = crate::private_tempdir();
+        for index in 0..9000 {
+            std::os::unix::fs::symlink("/bin/sh", dir.path().join(format!("c{index:04}"))).unwrap();
+        }
+        let path = dir.path().as_os_str().as_bytes();
+        let mut cache = PathCache::new();
+        for index in 0..9000 {
+            let name = format!("c{index:04}");
+            assert!(executable_on_path(path, dir.path(), name.as_bytes()));
+            assert!(
+                cache.has_prefix(path, dir.path(), name.as_bytes()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1693,5 +1761,69 @@ mod tests {
         }
         let reply = String::from_utf8(handle_rpc(&load)).unwrap();
         assert_eq!(reply, "1700000001\t0\t42\t/work/repo\tcargo test\n");
+    }
+
+    fn history_request(parts: &[&[u8]]) -> Vec<u8> {
+        let mut request = Vec::new();
+        for part in parts {
+            request.extend_from_slice(part);
+            request.push(0);
+        }
+        handle_rpc(&request)
+    }
+
+    #[test]
+    fn rpc_deletes_every_record_of_a_command() {
+        let dir = crate::private_tempdir();
+        let home = dir.path().as_os_str().as_bytes();
+        for (cwd, command) in [
+            (&b"/a"[..], &b"login --token x"[..]),
+            (b"/a", b"make"),
+            (b"/b", b"login --token x"),
+        ] {
+            let record: [&[u8]; 8] = [b"hrec", b"", home, cwd, b"0", b"1", b"1700000001", command];
+            assert_eq!(history_request(&record), b"ok");
+        }
+        assert_eq!(
+            history_request(&[b"hdel", b"", home, b"login --token x"]),
+            b"ok"
+        );
+        let file = dir.path().join(".local/state/binit/history-context.jsonl");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("login") && text.contains("make"));
+        // A linked file is rewritten in place, not replaced beside a copy that keeps the command.
+        let real = dir.path().join("elsewhere.jsonl");
+        fs::rename(&file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        assert_eq!(history_request(&[b"hdel", b"", home, b"make"]), b"ok");
+        assert!(fs::symlink_metadata(&file).unwrap().is_symlink());
+        assert_eq!(fs::read(&real).unwrap(), b"");
+    }
+
+    #[test]
+    fn history_load_reads_the_newest_records_of_an_oversized_file() {
+        let dir = crate::private_tempdir();
+        let home = dir.path().as_os_str().as_bytes();
+        let state = dir.path().join(".local/state/binit");
+        fs::create_dir_all(&state).unwrap();
+        let old = format!(
+            "{{\"t\":1,\"s\":0,\"d\":0,\"c\":\"/\",\"x\":\"{}\"}}\n",
+            "o".repeat(4000)
+        );
+        let mut body = old
+            .repeat(HISTORY_FILE_LIMIT as usize / old.len() + 2)
+            .into_bytes();
+        body.extend_from_slice(b"\xff\n"); // One bad byte must not stop compaction.
+        body.extend_from_slice(
+            "{\"t\":2,\"s\":0,\"d\":0,\"c\":\"/\",\"x\":\"newest\"}\n".as_bytes(),
+        );
+        let file = state.join("history-context.jsonl");
+        fs::write(&file, body).unwrap();
+        let reply = history_request(&[b"hload", b"", home, b"1"]);
+        assert_eq!(reply, b"2\t0\t0\t/\tnewest\n");
+        let record: [&[u8]; 8] = [b"hrec", b"", home, b"/", b"0", b"1", b"3", b"after"];
+        assert_eq!(history_request(&record), b"ok");
+        assert!(fs::metadata(&file).unwrap().len() <= HISTORY_FILE_LIMIT / 2);
+        assert!(fs::read_to_string(&file).unwrap().contains("after"));
     }
 }

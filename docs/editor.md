@@ -71,6 +71,18 @@ take effect at once; `binit_complete editor abbreviations on` enables the
 keys in a shell that declared the table after startup, and `off` restores
 them.
 
+Entries of `BINIT_ABBREVIATIONS_ANYWHERE` expand in argument position too, such
+as `[L]='| less'`. To place the cursor inside an expansion, name a marker:
+
+```bash
+BINIT_ABBREVIATION_CURSOR=%
+BINIT_ABBREVIATIONS[gcmsg]='git commit -m "%"'
+```
+
+The first marker is where the cursor lands, and a doubled one is a literal
+character. Without the setting every expansion is inserted as written, so
+`date +%F` needs no escaping.
+
 ## Editing keys
 
 Readline already gives Home, End, Delete, Ctrl-Delete, Ctrl-Left and
@@ -141,8 +153,9 @@ The autosuggestions plugin accepts an ordered
 The default is `history,path`. `path` reads the directory of the last word,
 or the `PATH` directories for a word in command position, in a separate
 process once the editor is idle; typing cancels the lookup. A single match is
-suggested whole, otherwise the shortest name. Special characters are escaped,
-a directory ends in `/`, and hidden names need a typed dot.
+suggested whole, otherwise the shortest name. Special characters are escaped
+outside quotes; inside them the plain name is offered, or nothing when the quote
+would change it. A directory ends in `/`, and hidden names need a typed dot.
 Use `directory,history` with `BINIT_HISTORY_CONTEXT=1` and history enabled to
 prefer commands recorded in the current directory, then fall back to history.
 Completion previews use registered isolated providers for unquoted input.

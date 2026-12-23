@@ -528,6 +528,7 @@ void binit_ed_refresh_completion_suggestion(void)
     for (size_t i = 0; i < suggestion_strategy_count; ++i) {
         enum binit_suggestion_strategy strategy = suggestion_strategies[i];
         if (strategy == SUGGEST_COMPLETION) break;
+        if (strategy == SUGGEST_PATH) continue;
         if (history_prefix(strategy == SUGGEST_PREVIOUS, strategy == SUGGEST_DIRECTORY)) return;
     }
     memcpy(suggestion_preview_line, rl_line_buffer, (size_t)rl_end + 1);
@@ -569,10 +570,11 @@ static bool suggestion_word(const char *line, size_t end, size_t *start, char *k
         if (cmd.command_position || (line[i] != '"' && line[i] != '\'')) return false;
         *quote = line[i];
         ++i;
-        if (i >= end) return false;
+        /* A quoted tilde is a file name, which the helper would read as the home directory. */
+        if (i >= end || line[i] == '~') return false;
         for (size_t j = i; j < end; ++j) {
             if ((unsigned char)line[j] < ' ' || line[j] == *quote) return false;
-            if (*quote == '"' && strchr("$`\\", line[j])) return false;
+            if (strchr(*quote == '"' ? "$`\\" : "\\", line[j])) return false;
         }
         *start = i;
         *kind = is_directory_command(cmd.command) ? 'd' : 'f';
@@ -592,6 +594,20 @@ static bool suggestion_word(const char *line, size_t end, size_t *start, char *k
     return true;
 }
 
+/* The helper escapes names for an unquoted word. Inside quotes a backslash would become part of
+   the name, so the plain name is shown, unless the quotes give one of its characters a meaning. */
+static bool unescape_for_quote(char *text, size_t *length, char quote)
+{
+    size_t used = 0;
+    for (size_t i = 0; i < *length; ++i) {
+        if (text[i] == '\\' && i + 1u < *length) ++i;
+        if (strchr(quote == '"' ? "\"$`\\!" : "'", text[i])) return false;
+        text[used++] = text[i];
+    }
+    *length = used;
+    return true;
+}
+
 static void take_path_suggestion(void)
 {
     if (!path_suggestion.pending) return;
@@ -604,6 +620,7 @@ static void take_path_suggestion(void)
     const char *cwd = get_string_value("PWD");
     if (status < 0 || !length || !cwd || strcmp(path_suggestion.directory, cwd) != 0 ||
         strcmp(path_suggestion.line, rl_line_buffer) != 0) return;
+    if (path_suggestion.quote && !unescape_for_quote(reply, &length, path_suggestion.quote)) return;
     if (path_suggestion.quote && reply[length - 1] != '/' && length + 1u < sizeof reply) {
         reply[length++] = path_suggestion.quote;
     }

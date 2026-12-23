@@ -3,7 +3,7 @@
 //! - External `<cmd>-<subcommand>` executable discovery via `$PATH` cache
 //! - Opt-in sandboxed `--help` option parser for commands without manual pages
 
-use crate::helper_daemon::PathCache;
+use crate::helper_daemon::executable_on_path;
 use crate::process;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -152,7 +152,6 @@ fn valid_token(text: &str) -> bool {
 }
 
 pub(crate) fn has_dynamic_subcommand(
-    path_cache: &mut PathCache,
     git_aliases: &mut GitAliasCache,
     path_env: &[u8],
     cwd: &Path,
@@ -167,7 +166,7 @@ pub(crate) fn has_dynamic_subcommand(
         return true;
     }
     let composite = format!("{cmd}-{sub}");
-    path_cache.has_exact(path_env, cwd, composite.as_bytes())
+    executable_on_path(path_env, cwd, composite.as_bytes())
 }
 
 pub(crate) fn resolve_command_stamp(abs_path: &OsStr, cmd: &str) -> Option<(PathBuf, String)> {

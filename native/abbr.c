@@ -26,7 +26,9 @@ const char *binit_ed_abbreviation_value(const char *name)
 
 /* Replaces the word ending at `end` with its abbreviation, as fish does: `gco` becomes
    `git checkout`, anywhere entries in BINIT_ABBREVIATIONS_ANYWHERE expand in argument position
-   (e.g. `L` -> `| less`), and a cursor token (default `%`, `%%` for literal) positions rl_point. */
+   (e.g. `L` -> `| less`). When BINIT_ABBREVIATION_CURSOR names a token, that token positions
+   rl_point and a doubled one is literal; unset, every expansion is inserted as written, so
+   `date +%F` keeps its format. */
 static bool expand_abbreviation(int end, bool *placed_cursor)
 {
     if (placed_cursor) *placed_cursor = false;
@@ -52,19 +54,19 @@ static bool expand_abbreviation(int end, bool *placed_cursor)
     if (!value) return false;
 
     const char *cursor_tok = get_string_value("BINIT_ABBREVIATION_CURSOR");
-    if (!cursor_tok) cursor_tok = "%";
+    if (!cursor_tok) cursor_tok = "";
     size_t tok_len = strlen(cursor_tok);
 
     char expanded[4097];
     size_t out_len = 0, cursor_offset = 0;
     bool has_cursor = false;
-    for (const char *p = value; *p && out_len < sizeof expanded - 1u;) {
+    /* An expansion cut short could still run on Enter, so one that does not fit is not made. */
+    if (strlen(value) >= sizeof expanded) return false;
+    for (const char *p = value; *p;) {
         if (tok_len > 0 && strncmp(p, cursor_tok, tok_len) == 0) {
             if (strncmp(p + tok_len, cursor_tok, tok_len) == 0) {
-                if (out_len + tok_len < sizeof expanded) {
-                    memcpy(expanded + out_len, cursor_tok, tok_len);
-                    out_len += tok_len;
-                }
+                memcpy(expanded + out_len, cursor_tok, tok_len);
+                out_len += tok_len;
                 p += 2u * tok_len;
                 continue;
             }

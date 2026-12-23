@@ -6,12 +6,12 @@
 use crate::Result;
 use crate::store::{atomic_write, private_dir};
 use std::fs;
-use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ENTRIES: usize = 2048;
-const MAX_DB_BYTES: u64 = 512 * 1024;
+const MAX_DB_BYTES: usize = 512 * 1024;
 const HALF_LIFE_SECS: f64 = 30.0 * 86_400.0;
 
 #[derive(Clone, Debug)]
@@ -39,11 +39,13 @@ fn decayed_score(entry: &Entry, now: u64) -> f64 {
 
 fn load_entries(state: &Path) -> Result<Vec<Entry>> {
     let path = db_path(state);
-    let Ok(file) = fs::File::open(&path) else {
-        return Ok(Vec::new());
+    // Only a missing file means an empty database: saving after any other failure would replace it.
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     };
-    let mut raw = String::new();
-    file.take(MAX_DB_BYTES).read_to_string(&mut raw)?;
+    let raw = String::from_utf8_lossy(&raw);
     let mut entries = Vec::new();
     for line in raw.lines() {
         let mut parts = line.splitn(3, '\t');
@@ -67,19 +69,28 @@ fn load_entries(state: &Path) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn save_entries(state: &Path, entries: &mut Vec<Entry>, now: u64) -> Result<()> {
+/// Shells record visits at the same time. The lock spans reading and replacing the database, so
+/// no visit is lost between the two.
+fn lock(state: &Path) -> Result<fs::File> {
     private_dir(state)?;
-    if entries.len() > MAX_ENTRIES {
-        entries.sort_by(|a, b| {
-            decayed_score(b, now)
-                .partial_cmp(&decayed_score(a, now))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        entries.truncate(MAX_ENTRIES);
-    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(state.join("jump-frecency.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn save_entries(state: &Path, entries: &mut [Entry], now: u64) -> Result<()> {
+    entries.sort_by(|a, b| decayed_score(b, now).total_cmp(&decayed_score(a, now)));
     let mut out = String::new();
-    for e in entries.iter() {
-        out.push_str(&format!("{:.4}\t{}\t{}\n", e.score, e.last_seen, e.path));
+    for e in entries.iter().take(MAX_ENTRIES) {
+        let line = format!("{:.4}\t{}\t{}\n", e.score, e.last_seen, e.path);
+        if out.len() + line.len() > MAX_DB_BYTES {
+            break;
+        }
+        out.push_str(&line);
     }
     atomic_write(&db_path(state), out.as_bytes())
 }
@@ -126,6 +137,7 @@ pub(crate) fn add(state: &Path, dir: &Path) -> Result<()> {
     if text.contains(['\0', '\n', '\r', '\t']) {
         return Err("directory path contains unsupported control characters".into());
     }
+    let _lock = lock(state)?;
     let now = now_secs();
     let mut entries = load_entries(state)?;
     if let Some(existing) = entries.iter_mut().find(|e| e.path == text) {
@@ -188,12 +200,14 @@ pub(crate) fn command(state: &Path, args: &[String]) -> Result<()> {
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_owned))
                 .unwrap_or_else(|| target.clone());
+            let _lock = lock(state)?;
             let now = now_secs();
             let mut entries = load_entries(state)?;
             entries.retain(|e| e.path != target_str && e.path != *target);
             save_entries(state, &mut entries, now)
         }
         "prune" => {
+            let _lock = lock(state)?;
             let now = now_secs();
             let mut entries = load_entries(state)?;
             entries.retain(|e| Path::new(&e.path).is_dir());
@@ -209,6 +223,7 @@ pub(crate) fn command(state: &Path, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn ranks_directories_by_frecency_and_basename_match() {
@@ -243,5 +258,35 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn parallel_visits_are_all_kept() {
+        let state = crate::private_tempdir();
+        let root = crate::private_tempdir();
+        std::thread::scope(|scope| {
+            for index in 0..24 {
+                let (state, dir) = (state.path(), root.path().join(format!("d{index}")));
+                fs::create_dir(&dir).unwrap();
+                scope.spawn(move || add(state, &dir).unwrap());
+            }
+        });
+        assert_eq!(ranked_matches(state.path(), &[]).unwrap().len(), 24);
+    }
+
+    #[test]
+    fn an_unreadable_database_is_not_replaced() {
+        let state = crate::private_tempdir();
+        add(state.path(), state.path()).unwrap();
+        let database = db_path(state.path());
+        let before = fs::read(&database).unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&database).is_ok() {
+            return; // Root reads any file.
+        }
+        let root = crate::private_tempdir();
+        assert!(add(state.path(), root.path()).is_err());
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&database).unwrap(), before);
     }
 }

@@ -187,7 +187,13 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::DirBuilder::new().mode(0o700).create(path)?;
+        match fs::DirBuilder::new().mode(0o700).create(path) {
+            // Another shell created it first; the check below still applies to it.
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.into());
+            }
+            _ => {}
+        }
     }
     check_private_dir(path)
 }
@@ -233,14 +239,20 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32, sync: bool) -> 
         .create_new(true)
         .mode(mode)
         .open(&temp)?;
-    file.write_all(bytes)?;
-    // The umask must not change the mode that verification expects.
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
-    if sync {
-        file.sync_all()?;
+    let written = (|| {
+        file.write_all(bytes)?;
+        // The umask must not change the mode that verification expects.
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        if sync {
+            file.sync_all()?;
+        }
+        fs::rename(&temp, path)
+    })();
+    // A full disk must not collect partial files.
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    fs::rename(temp, path)?;
-    Ok(())
+    Ok(written?)
 }
 
 pub(crate) fn unique() -> u128 {
@@ -840,4 +852,18 @@ pub(crate) fn verify_generation_checks(state: &Path, id: &str) -> Result<Lock> {
         Err(error) => return Err(error.into()),
     }
     Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_no_partial_file() {
+        let state = private_tempdir();
+        // A directory in place of the target makes the final rename fail.
+        fs::create_dir(state.path().join("current")).unwrap();
+        assert!(atomic_write(&state.path().join("current"), b"text").is_err());
+        assert_eq!(fs::read_dir(state.path()).unwrap().count(), 1);
+    }
 }

@@ -25,7 +25,7 @@ declare -gA __binit_audit_before=() __binit_audit_after=() __binit_audit_attribu
 declare -ga __binit_line_counts=() __binit_line_args=()
 declare -g __binit_loading='' __binit_callback_owner='' __binit_last_directory='' BINIT_LAST_STATUS=0 BINIT_PROMPT_TEXT=''
 declare -g __binit_line_text='' __binit_first_prompt=0 __binit_lines_total=0 __binit_lines_matched=0
-declare -g __binit_git_prompt_branch_available=1
+declare -g __binit_git_prompt_branch_available=1 __binit_visit_database=1
 declare -gi __binit_wait_pending=0 __binit_wait_armed=0 __binit_wait_yielded=0 __binit_dispatch_pending=0 __binit_load_active=0 __binit_event_changed=0
 declare -ga __binit_wait_queue=()
 
@@ -1080,6 +1080,9 @@ binit() {
         __binit_plugin_session "${@:3}"
     elif [[ $# == 1 && $1 == plugins ]] || [[ $# == 2 && ( $1 == inspect || $1 == why ) ]]; then
         command "$__binit_manager" "$@" --stdin --state "$BINIT_STATE_DIR" < <(__binit_live_stream "${2-}")
+    elif [[ ${1-} == jump ]]; then
+        # Words after `--` are terms and directories, so the option goes before them.
+        command "$__binit_manager" jump --state "$BINIT_STATE_DIR" "${@:2}"
     else
         if command "$__binit_manager" "$@" --state "$BINIT_STATE_DIR"; then
             if [[ ${1-} == trust ]]; then __binit_last_directory=''; fi

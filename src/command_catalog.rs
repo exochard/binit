@@ -754,12 +754,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         subcommands(
             manager(
                 form("jump", "frecent directories"),
-                &["binit jump add DIR | query [TERM...] | list [TERM...] | remove DIR | prune"],
+                &[
+                    "binit jump add DIR... | query [TERM...] | list [TERM...] | remove DIR | prune | import FILE",
+                ],
             ),
             &[
                 with(
-                    form("add", "record a visit"),
-                    &[required("DIR", Arg::Directory)],
+                    form("add", "record visits"),
+                    &[repeated("DIR", Arg::Directory)],
                     &[],
                 ),
                 with(
@@ -778,6 +780,11 @@ pub(crate) const COMMANDS: &[Command] = &[
                     &[],
                 ),
                 form("prune", "forget missing directories"),
+                with(
+                    form("import", "take over a visit list"),
+                    &[required("FILE", Arg::File)],
+                    &[],
+                ),
             ],
         ),
         &["binit jump query src app", "binit jump list"],
@@ -1242,10 +1249,11 @@ editor|status,report,enable,disable,reload
 editor enable|menu,highlighting,suggestions,history,abbreviations,keys
 editor disable|menu,highlighting,suggestions,history,abbreviations,keys
 config|path,check,emit
-jump|add,query,list,remove,prune
+jump|add,query,list,remove,prune,import
 jump add|@directories
 jump remove|@directories
 jump query|
+jump import|@files
 on|before-load,after-load
 off|before-load,after-load
 on before-load|@live

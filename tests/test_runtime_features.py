@@ -653,6 +653,20 @@ if declare -F shared_command >/dev/null; then exit 47; fi
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(f'KEPT:{kept}\n', result.stdout)
 
+    def test_jump_words_after_two_dashes_reach_the_database_of_this_shell(self):
+        self.sync()
+        result = self.shell('mkdir -p work/proj "work/--state"; cd work; ln -s proj link; '
+                            'binit jump add -- proj ./--state $\'caf\\xe9\'; echo "ADD:$?"; binit jump list -- proj; '
+                            'binit jump query -- proj; cd link; binit jump add .; binit jump remove .; echo "REMOVE:$?"; '
+                            'binit jump remove -- "$OLDPWD/proj"; echo "REMOVE:$?"; '
+                            'binit jump add $\'caf\\xe9\'; echo "ADD:$?"')
+        self.assertIn('ADD:0\n', result.stdout)
+        self.assertEqual(result.stdout.count('/work/proj\n'), 2, result.stdout)
+        self.assertEqual(result.stdout.count('REMOVE:0\n'), 2, result.stdout + result.stderr)
+        self.assertIn('ADD:1\n', result.stdout)
+        self.assertNotIn('panicked', result.stderr)
+        self.assertEqual((self.state / 'jump-frecency.tsv').read_text().count('\n'), 1)
+
     def test_unload_leaves_no_records_with_assoc_expand_once(self):
         self.plugin('sample', "binit_segment 'a]b$x' READY; sample_fn() { :; }; alias sample_alias=true\n", 'load=startup')
         self.sync()

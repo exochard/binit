@@ -93,6 +93,12 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
         });
     }
 
+    // Words after `--` are the command's own, even when they look like an option of the manager.
+    let rest = args
+        .iter()
+        .position(|s| s == "--")
+        .map_or_else(Vec::new, |at| args.split_off(at));
+
     let mut jobs = 4usize;
     if let Some(position) = args.iter().position(|s| s == "--jobs") {
         if !args.first().is_some_and(|s| s == "sync" || s == "update") {
@@ -146,6 +152,7 @@ pub(crate) fn parse(mut args: Vec<String>) -> Result<ParsedCli> {
         from_shell = true;
     }
 
+    args.extend(rest);
     if args.is_empty() {
         return Ok(ParsedCli {
             state,

@@ -193,7 +193,11 @@ fn run() -> Result<()> {
         return installer::command(command == "uninstall", &raw_args[1..]);
     }
 
-    let parsed = cli::parse(std::env::args().skip(1).collect())?;
+    // A name that is not UTF-8 then names nothing, and the command says so.
+    let words = raw_args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned());
+    let parsed = cli::parse(words.collect())?;
     if let cli::Command::Overview { live } = parsed.command {
         // The overview never fails for want of a state directory; it says what it could not read.
         let state = parsed.state.map_or_else(default_state, Ok).ok();

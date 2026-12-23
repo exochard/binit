@@ -31,8 +31,8 @@ Run `binit sync` and open a new shell.
 
 The editor plugins require compatible native capabilities. Highlighting is
 experimental; see [editing](editor.md). History search uses the native module. Directory
-navigation keeps a bounded session history rather than writing visited paths to
-disk.
+navigation keeps a bounded history in the session. With `BINIT_JUMP_PERSIST=1`
+it records visits in the database `binit jump` reads, under the state directory.
 
 To package a plugin source tree, run from a clean committed repository:
 

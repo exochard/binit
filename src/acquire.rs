@@ -150,6 +150,10 @@ fn unpack_tar(reader: impl Read) -> Result<BTreeMap<String, Vec<u8>>> {
             return Err("archive has too many entries".into());
         }
         let kind = entry.header().entry_type();
+        // `git archive` notes the commit in one; entries keep the names in their own headers.
+        if kind.is_pax_global_extensions() {
+            continue;
+        }
         if !kind.is_file() && !kind.is_dir() {
             return Err("archive contains a link or unsupported entry".into());
         }
@@ -395,5 +399,27 @@ mod tests {
         assert!(unpack(&bytes[..bytes.len() / 2], "zip").is_err());
         assert!(unpack(b"not an archive", "zip").is_err());
         assert!(unpack(b"", "rar").is_err());
+    }
+
+    #[test]
+    fn the_commit_note_of_git_archive_is_skipped() {
+        let archive = |kind| {
+            let mut builder = tar::Builder::new(Vec::new());
+            for (kind, name, body) in [
+                (kind, "pax_global_header", &b"18 comment=abcdef\n"[..]),
+                (tar::EntryType::Regular, "tool", b"program"),
+            ] {
+                let mut header = tar::Header::new_ustar();
+                header.set_entry_type(kind);
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                builder.append_data(&mut header, name, body).unwrap();
+            }
+            unpack(&builder.into_inner().unwrap(), "tar")
+        };
+        let files = archive(tar::EntryType::XGlobalHeader).unwrap();
+        assert_eq!(files.keys().collect::<Vec<_>>(), ["tool"]);
+        // A header that renames the next entry is still refused.
+        assert!(archive(tar::EntryType::XHeader).is_err());
     }
 }

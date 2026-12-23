@@ -16,10 +16,11 @@ enum binit_highlight_color {
 /* What a looked-up word is: a command, a file the command reads (missing is an error), an argument
    (underlined only when it exists), the argument under the cursor (also underlined while it is the
    start of an existing name), a file the command writes (missing is fine while its directory exists),
-   or a potential dynamic subcommand (Git alias or <cmd>-<sub> on PATH). */
+   a potential dynamic subcommand (Git alias or <cmd>-<sub> on PATH), or a pattern (underlined when it
+   matches something). */
 enum binit_highlight_role {
     HL_COMMAND_NAME, HL_PATH_NAME, HL_ARGUMENT_NAME, HL_PARTIAL_NAME,
-    HL_OUTPUT_NAME, HL_SUBCOMMAND_NAME
+    HL_OUTPUT_NAME, HL_SUBCOMMAND_NAME, HL_PATTERN_NAME
 };
 
 struct binit_highlight_token {

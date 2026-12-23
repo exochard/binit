@@ -218,17 +218,182 @@ static void retry_by_substring(struct binit_context *ctx, int key)
     binit_ed_restore_typed_line(ctx);
 }
 
-static void insert_files(int start, int end, char *const *files, size_t count)
+/* Whether completion ends the name with a slash. A link gets one only when `mark-symlinked-directories`
+   is on: `rm -r link/` empties the directory the link leads to. */
+static bool takes_slash(const char *path)
 {
+    struct stat status;
+    size_t length = strlen(path);
+    return length && path[length - 1] != '/' && binit_ed_rl_option("mark-directories") &&
+           lstat(path, &status) == 0 &&
+           (S_ISDIR(status.st_mode) ||
+            (S_ISLNK(status.st_mode) && binit_ed_rl_option("mark-symlinked-directories") &&
+             stat(path, &status) == 0 && S_ISDIR(status.st_mode)));
+}
+
+static bool is_directory(const char *path)
+{
+    struct stat status;
+    return stat(path, &status) == 0 && S_ISDIR(status.st_mode);
+}
+
+/* A pattern word split at the directory it names outright: a pattern under `~/"My Docs"/`
+   keeps that text as typed, and the files under it begin with `directory`. */
+struct glob_word {
+    char pattern[8193], directory[8193];
+    size_t pattern_length, literal_length, directory_length;
+    size_t kept; /* bytes of the word that spell `directory` */
+    bool special; /* a pattern character has been read */
+    bool bracket; /* and it may have opened a bracket expression */
+};
+
+static bool glob_literal(struct glob_word *out, const char *text, size_t length)
+{
+    for (size_t i = 0; i < length; ++i) {
+        /* Room for two bytes here, and for the `*` that a pattern without a match is tried with. */
+        if (out->pattern_length + 3u >= sizeof out->pattern) return false;
+        if (text[i] == '/') out->bracket = false;
+        if (strchr("\\*?[]+@!()|", text[i]) || (out->bracket && strchr("-^:.=", text[i]))) out->pattern[out->pattern_length++] = '\\';
+        out->pattern[out->pattern_length++] = text[i];
+        if (!out->special) out->directory[out->literal_length++] = text[i];
+    }
+    return true;
+}
+
+/* The directory read so far ends here, at a slash that the rest of the word may follow unquoted. */
+static void glob_directory(struct glob_word *out, size_t at)
+{
+    if (out->special || !out->literal_length || out->directory[out->literal_length - 1u] != '/') return;
+    out->directory_length = out->literal_length;
+    out->kept = at;
+}
+
+/* Reads `$NAME` or `${NAME}`; only a set variable without anything Bash would split or expand is taken. */
+static size_t glob_variable(struct glob_word *out, const char *text, bool quoted)
+{
+    bool braced = text[1] == '{';
+    const char *start = text + 1 + braced, *end = start;
+    while (*end == '_' || (*end >= 'a' && *end <= 'z') || (*end >= 'A' && *end <= 'Z') ||
+           (end > start && *end >= '0' && *end <= '9')) ++end;
+    char name[128];
+    size_t length = (size_t)(end - start);
+    if (!length || length >= sizeof name || (braced && *end != '}')) return 0;
+    memcpy(name, start, length);
+    name[length] = '\0';
+    const char *value = get_string_value(name);
+    if (!value || !*value) return 0;
+    const char *separators = get_string_value("IFS");
+    if (!quoted && (strpbrk(value, "*?[\\") || strpbrk(value, separators ? separators : " \t\n"))) return 0;
+    if (!glob_literal(out, value, strlen(value))) return 0;
+    return (size_t)(end - text) + braced;
+}
+
+/* Reads a word as Bash would before it expands the pattern. False when the word needs more than quotes,
+   a tilde and plain variables, as a command substitution does. */
+static bool read_glob_word(const char *word, struct glob_word *out)
+{
+    *out = (struct glob_word){.pattern_length = 0};
+    size_t i = 0;
+    if (word[0] == '~') {
+        char user[256];
+        size_t length = strcspn(word, "/");
+        if (length >= sizeof user) return false;
+        if (strcspn(word, "\\'\"$`*?[") >= length) {
+            memcpy(user, word, length);
+            user[length] = '\0';
+            char *home = tilde_expand(user);
+            bool fits = home && glob_literal(out, home, strlen(home));
+            free(home);
+            if (!fits) return false;
+            i = length;
+        }
+    }
+    char quote = '\0';
+    while (word[i]) {
+        char c = word[i];
+        if (c == '`') return false;
+        if (quote == '\'' ? c == '\'' : c == '"' && quote) {
+            quote = '\0';
+            glob_directory(out, ++i);
+        } else if (quote == '\'') {
+            if (!glob_literal(out, &c, 1)) return false;
+            ++i;
+        } else if (!quote && (c == '\'' || c == '"')) {
+            quote = c;
+            ++i;
+        } else if (c == '$') {
+            size_t used = glob_variable(out, word + i, quote != '\0');
+            if (!used) return false;
+            i += used;
+        } else if (c == '\\' && word[i + 1] && (!quote || strchr("$`\"\\", word[i + 1]))) {
+            if (!glob_literal(out, word + i + 1, 1)) return false;
+            i += 2;
+        } else if (!quote && strchr("*?[]+@!|", c)) {
+            if (out->pattern_length + 3u >= sizeof out->pattern) return false;
+            if (c == '[') out->bracket = true;
+            if (strchr("*?[", c)) out->special = true;
+            else if (!out->special) out->directory[out->literal_length++] = c;
+            out->pattern[out->pattern_length++] = c;
+            ++i;
+        } else {
+            if (!glob_literal(out, &c, 1)) return false;
+            ++i;
+            if (c == '/' && !quote) glob_directory(out, i);
+        }
+    }
+    out->pattern[out->pattern_length] = '\0';
+    return !quote;
+}
+
+/* The start of the text before `start` that belongs to the same shell word, as `--file=` does in `--file=*.c`. */
+static int attached_start(char *line, int start)
+{
+    while (start > 0 && strchr("=:", line[start - 1])) {
+        int before = word_start(line, start - 1);
+        if (before == start) break;
+        start = before;
+    }
+    return start;
+}
+
+/* Quotes a file name so that Bash reads it back as that name wherever it stands in a word. */
+static char *quote_name(const char *name)
+{
+    /* A backslash before a newline would join the lines. */
+    if (ansic_shouldquote(name)) return ansic_quote((char *)name, 0, NULL);
+    return sh_backslash_quote((char *)name, NULL, 1);
+}
+
+/* Puts the files in place of the word, each as one word. The directory and any text attached before the
+   word keep the spelling they were typed with; a single directory gets the slash that completion gives it. */
+static void insert_files(int start, int end, const char *word, const struct glob_word *typed,
+                         char *const *files, size_t count)
+{
+    size_t kept = typed->kept, skipped = typed->directory_length;
+    for (size_t i = 0; i < count && skipped; ++i)
+        if (strncmp(files[i], typed->directory, skipped) != 0) kept = skipped = 0;
+    char directory[4096];
+    memcpy(directory, word, kept);
+    directory[kept] = '\0';
+    int before = count > 1 ? attached_start(rl_line_buffer, start) : start;
+    char *attached = savestring(rl_line_buffer + before);
+    attached[start - before] = '\0';
     rl_begin_undo_group();
     rl_delete_text(start, end);
     rl_point = start;
     for (size_t i = 0; i < count; ++i) {
-        char *quoted = sh_backslash_quote(files[i], NULL, 0);
-        if (i) rl_insert_text(" ");
-        rl_insert_text(quoted ? quoted : files[i]);
+        const char *rest = files[i] + skipped;
+        char *quoted = *rest ? quote_name(rest) : NULL;
+        if (i) {
+            rl_insert_text(" ");
+            rl_insert_text(attached);
+        }
+        rl_insert_text(directory);
+        rl_insert_text(quoted ? quoted : rest);
         free(quoted);
     }
+    free(attached);
+    if (count == 1 && takes_slash(files[0])) rl_insert_text("/");
     rl_end_undo_group();
 }
 
@@ -273,6 +438,12 @@ static bool matches_completion_trigger(const char *word)
     return false;
 }
 
+/* Commands whose operands can only be directories. */
+static bool takes_directories(const char *command)
+{
+    return !strcmp(command, "cd") || !strcmp(command, "pushd") || !strcmp(command, "rmdir");
+}
+
 static bool glob_menu(struct binit_context *ctx)
 {
     if (disallow_filename_globbing) return false;
@@ -281,19 +452,25 @@ static bool glob_menu(struct binit_context *ctx)
     char word[4096];
     memcpy(word, ctx->line + start, (size_t)(end - start));
     word[end - start] = '\0';
-    if (strpbrk(word, "'\"$`") || !unquoted_glob_pattern_p(word)) return false;
-    if (matches_completion_trigger(word)) return false;
+    if (!strpbrk(word, "*?[") || matches_completion_trigger(word)) return false;
+    struct glob_word typed;
+    if (!read_glob_word(word, &typed) || !unquoted_glob_pattern_p(typed.pattern)) return false;
+    struct binit_command_context words;
+    bool directories = binit_analyze_command(ctx->line, strlen(ctx->line), (size_t)start, binit_ed_alias_lookup,
+                                             binit_ed_extra_precommands(), &words) &&
+                       !words.after_redirect && takes_directories(words.command);
     char **matches = NULL;
     size_t count = 0;
     for (int attempt = 0; attempt < 2 && !count; ++attempt) {
-        char pattern[4097];
-        snprintf(pattern, sizeof pattern, "%s%s", word, attempt ? "*" : "");
-        char *expanded = pattern[0] == '~' ? tilde_expand(pattern) : NULL;
+        if (attempt) memcpy(typed.pattern + typed.pattern_length, "*", 2);
         if (matches) strvec_dispose(matches);
-        matches = shell_glob_filename(expanded ? expanded : pattern, 0);
-        free(expanded);
+        matches = shell_glob_filename(typed.pattern, 0);
         if (matches == &glob_error_return) matches = NULL;
-        while (matches && matches[count]) ++count;
+        for (size_t i = 0; matches && matches[i]; ++i) {
+            if (directories && !is_directory(matches[i])) free(matches[i]);
+            else matches[count++] = matches[i];
+        }
+        if (matches) matches[count] = NULL;
     }
     if (!count || count > BINIT_MENU_LIMIT) {
         if (matches) strvec_dispose(matches);
@@ -301,7 +478,7 @@ static bool glob_menu(struct binit_context *ctx)
     }
     ctx->glob_matches = matches;
     if (count == 1) {
-        insert_files(start, end, matches, 1);
+        insert_files(start, end, word, &typed, matches, 1);
         return true;
     }
     if (binit_menu_init(&ctx->menu, (const char *const *)matches, count) != 0) return false;
@@ -313,9 +490,9 @@ static bool glob_menu(struct binit_context *ctx)
     int selected = enabled ? binit_ed_picker(ctx) : 0;
     rl_point = ctx->point;
     if (ctx->insert_all) {
-        insert_files(start, end, matches, count);
+        insert_files(start, end, word, &typed, matches, count);
     } else if (selected > 0) {
-        insert_files(start, end, matches + selected - 1, 1);
+        insert_files(start, end, word, &typed, matches + selected - 1, 1);
     }
     return true;
 }

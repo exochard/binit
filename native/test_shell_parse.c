@@ -45,6 +45,35 @@ int main(void)
     check_cmd("pacup --noconfirm", 17, false, "pacman", "");
     check_cmd("ls -la", 6, false, "ls", "");
 
+    /* A closed substitution is one word of the command around it */
+    check_cmd("echo $(date) fo", 15, false, "echo", "");
+    check_cmd("vim $(git ls-files) --cl", 24, false, "vim", "");
+    check_cmd("git -C $(pwd)/x commit --am", 27, false, "git", "/x");
+    check_cmd("diff <(sort a) <(sort b) --br", 29, false, "diff", "");
+    check_cmd("x=$(date) gi", 12, true, "", "");
+    check_cmd("cat > $(tty) fi", 15, false, "cat", "");
+    check_cmd("echo $(git commit --am", 22, false, "git", "commit");
+    check_cmd("echo a$(git commit --am", 23, false, "git", "commit");
+    check_cmd("echo $(cat $(ls x) y", 20, false, "cat", "");
+    check_cmd("echo $((1 + 2)) fo", 18, false, "echo", "");
+    check_cmd("(cd x; ls) && gi", 16, true, "", "");
+    check_cmd("$(printf /usr)/bin/git commit --am", 34, false, "git", "commit");
+    check_cmd("vim $(ls)#x --cl", 16, false, "vim", "");
+    check_cmd("echo $(case x in a) git commit --am", 35, false, "git", "commit");
+    check_cmd("echo $(case x in a|b) ls;; c) git commit --am", 45, false, "git", "commit");
+    check_cmd("echo $(case x in (a) ls;; esac) --fl", 36, false, "echo", "");
+    check_cmd("echo $(case x in a) ls;; esac; ls) --fl", 39, false, "echo", "");
+    char many[1024] = "git add";
+    for (int i = 0; i < 80; ++i) strcat(many, " file");
+    size_t plain = strlen(many);
+    strcat(many, " $(date) --in");
+    check_cmd(many, strlen(many), false, "git", "add");
+    strcpy(many + plain, " --in");
+    check_cmd(many, strlen(many), false, "git", "add");
+    check_cmd("f() { gi", 8, true, "", "");
+    check_cmd("case x in a) gi", 15, true, "", "");
+    check_cmd("echo $(date; gi", 15, true, "", "");
+
     /* Redirections & arithmetic */
     struct binit_command_context ctx;
     assert(binit_analyze_command("echo x >&gco", 12, 12, NULL, NULL, &ctx));

@@ -209,7 +209,8 @@ function, builtin, keyword or program in `PATH` begins with it: `gre` is not
 marked, while `gre ` and `qqq` are red.
 An argument that names an existing file is underlined and any other argument
 stays plain, so a URL or `origin/main` is never marked. The word being typed
-is also underlined while it begins an existing name. A file read by `<` is
+is also underlined while it begins an existing name, and an unquoted pattern
+such as `*.log` while it matches a file. A file read by `<` is
 red when it is missing; a file written by `>` is red only when its directory
 is missing. Input cancels the request. Results are style codes for the
 matching words, with no shell evaluation.

@@ -167,6 +167,46 @@ static bool safe_command_char(char c)
            c == '.' || c == '_' || c == '+' || c == '-';
 }
 
+/* A `(`, `$(`, `<(` or `>(` that is still open. The words before it stay in the token array below the
+   nested command's, and count again once it closes. */
+struct open_group {
+    size_t base, start;
+    bool substitution, redirect_target, clause;
+};
+
+/* Whether a `case` pattern may follow the separator that ends these words: after `case WORD in`, and
+   after `;;` until `esac`. The `)` of such a pattern closes nothing. */
+static bool clause_follows(const struct raw_token *words, size_t count, bool clause)
+{
+    if (!count) return clause;
+    if (!strcmp(words[0].text, "case")) return true;
+    return clause && strcmp(words[0].text, "esac") != 0;
+}
+
+/* Adds a word, or grows the previous one when it is the substitution this text continues. */
+static void add_token(struct raw_token *tokens, size_t base, size_t *count, size_t max_tokens, struct raw_token token)
+{
+    struct raw_token *last = *count > base ? &tokens[*count - 1] : NULL;
+    if (last && last->end == token.start && (last->has_expansion || token.has_expansion)) {
+        last->end = token.end;
+        last->quoted |= token.quoted;
+        last->has_expansion = true;
+        /* An assignment is still read as one; any other text is unknown until the command runs. */
+        if (!binit_assignment_name(last->text, strlen(last->text))) {
+            /* `$(prefix)/bin/git` still ends in the name of the command. */
+            const char *name = strrchr(token.text, '/');
+            size_t length = name ? strlen(name) : 0;
+            if (length) memcpy(last->text, name, length);
+            last->text[length] = '\0';
+        }
+    } else if (*count < max_tokens) {
+        tokens[(*count)++] = token;
+    } else if (last) {
+        /* A long command keeps its first words and the one being typed. */
+        *last = token;
+    }
+}
+
 static bool tokenize_slice(const char *text, size_t start_offset, size_t end_offset,
                            struct raw_token *tokens, size_t *count, size_t max_tokens,
                            bool *out_in_quote, char *out_quote_char,
@@ -175,6 +215,9 @@ static bool tokenize_slice(const char *text, size_t start_offset, size_t end_off
     size_t i = start_offset;
     bool expect_redirect_target = false;
     int arith_depth = 0;
+    struct open_group groups[16];
+    size_t depth = 0, base = 0;
+    bool clause = false;
     *count = 0;
     *out_in_quote = false;
     *out_quote_char = '\0';
@@ -200,14 +243,16 @@ static bool tokenize_slice(const char *text, size_t start_offset, size_t end_off
         if (i >= end_offset) break;
 
         /* Comments run to newline. */
-        if (text[i] == '#') {
+        if (text[i] == '#' && !(*count > base && tokens[*count - 1].end == i)) {
             while (i < end_offset && text[i] != '\n') ++i;
             continue;
         }
 
         /* Command separators reset the active simple command. */
         if (text[i] == '\n' || text[i] == ';' || text[i] == '|') {
-            *count = 0;
+            clause = clause_follows(tokens + base, *count - base, clause);
+            if (text[i] == ';' && i + 1 < end_offset && (text[i + 1] == ';' || text[i + 1] == '&')) clause = true;
+            *count = base;
             expect_redirect_target = false;
             if (i + 1 < end_offset && ((text[i] == '|' && (text[i + 1] == '|' || text[i + 1] == '&')) ||
                                        (text[i] == ';' && (text[i + 1] == ';' || text[i + 1] == '&'))))
@@ -222,50 +267,57 @@ static bool tokenize_slice(const char *text, size_t start_offset, size_t end_off
                 i += (i + 2 < end_offset && text[i + 2] == '>') ? 3 : 2;
                 continue;
             }
-            *count = 0;
+            *count = base;
             expect_redirect_target = false;
             i += (i + 1 < end_offset && text[i + 1] == '&') ? 2 : 1;
             continue;
         }
-        if (text[i] == '(') {
-            if (i + 1 < end_offset && text[i + 1] == '(') {
-                ++arith_depth;
-                *count = 0;
-                expect_redirect_target = false;
-                i += 2;
-                continue;
-            }
-            *count = 0;
-            expect_redirect_target = false;
-            ++i;
-            continue;
-        }
-        if (text[i] == ')') {
-            *count = 0;
-            expect_redirect_target = false;
-            ++i;
-            continue;
-        }
-        if (text[i] == '$' && i + 1 < end_offset && text[i + 1] == '(') {
-            if (i + 2 < end_offset && text[i + 2] == '(') {
-                ++arith_depth;
-                i += 3;
-                continue;
-            }
-            *count = 0;
+        if (text[i] == '(' && i + 1 < end_offset && text[i + 1] == '(') {
+            ++arith_depth;
+            *count = base;
             expect_redirect_target = false;
             i += 2;
             continue;
         }
+        if (text[i] == ')') {
+            bool pattern = *count > base && clause_follows(tokens + base, *count - base, clause);
+            *count = base;
+            expect_redirect_target = clause = false;
+            ++i;
+            if (depth && !pattern) {
+                const struct open_group group = groups[--depth];
+                base = group.base;
+                clause = group.substitution && group.clause;
+                if (group.substitution)
+                    add_token(tokens, base, count, max_tokens,
+                              (struct raw_token){.start = group.start, .end = i, .has_expansion = true,
+                                                 .is_redirect_target = group.redirect_target});
+                else *count = base;
+            }
+            continue;
+        }
+        if (text[i] == '$' && i + 2 < end_offset && text[i + 1] == '(' && text[i + 2] == '(') {
+            ++arith_depth;
+            i += 3;
+            continue;
+        }
+        if (text[i] == '(' || (i + 1 < end_offset && text[i + 1] == '(' && strchr("$<>", text[i]))) {
+            bool substitution = text[i] != '(';
+            /* Half of the free places stay for the nested command. */
+            size_t room = (max_tokens - base) / 2;
+            if (depth < sizeof groups / sizeof *groups && room) {
+                if (*count - base > room) *count = base + room;
+                groups[depth++] = (struct open_group){base, i, substitution, expect_redirect_target, clause};
+                base = *count;
+            } else {
+                depth = base = *count = 0;
+            }
+            expect_redirect_target = clause = false;
+            i += substitution ? 2 : 1;
+            continue;
+        }
         if (text[i] == '<' || text[i] == '>') {
             char op = text[i];
-            if (i + 1 < end_offset && text[i + 1] == '(') {
-                /* Process substitution `<(` / `>(` starts an inner command. */
-                *count = 0;
-                expect_redirect_target = false;
-                i += 2;
-                continue;
-            }
             expect_redirect_target = true;
             ++i;
             if (i < end_offset && (text[i] == op || text[i] == '&' || text[i] == '|' ||
@@ -361,9 +413,7 @@ static bool tokenize_slice(const char *text, size_t start_offset, size_t end_off
                     i += 3;
                     break;
                 }
-                *count = 0;
-                expect_redirect_target = false;
-                i += 2;
+                has_expansion = true;
                 break;
             }
             if (c == '$' || c == '`') has_expansion = true;
@@ -385,24 +435,17 @@ static bool tokenize_slice(const char *text, size_t start_offset, size_t end_off
         }
 
         if (word_start < i) {
-            if (*count < max_tokens) {
-                struct raw_token *tok = &tokens[(*count)++];
-                tok->start = word_start;
-                tok->end = i;
-                tok->quoted = quoted;
-                tok->has_expansion = has_expansion;
-                tok->is_redirect_target = expect_redirect_target;
-                tok->literal = false;
-                if (overflow) tok->text[0] = '\0';
-                else {
-                    memcpy(tok->text, buf, used);
-                    tok->text[used] = '\0';
-                }
-            }
+            struct raw_token token = {.start = word_start, .end = i, .quoted = quoted, .has_expansion = has_expansion,
+                                      .is_redirect_target = expect_redirect_target};
+            if (!overflow) memcpy(token.text, buf, used);
+            add_token(tokens, base, count, max_tokens, token);
             expect_redirect_target = false;
         }
     }
 
+    /* The words of the innermost open command are the ones the caller asked about. */
+    if (base) memmove(tokens, tokens + base, (*count - base) * sizeof *tokens);
+    *count -= base;
     *out_in_arith = arith_depth > 0;
     *out_after_redirect = expect_redirect_target;
     return true;

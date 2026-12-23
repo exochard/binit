@@ -261,6 +261,25 @@ static bool highlight_literal(struct binit_highlight_token scope, char *name, bo
                                   name, BINIT_HIGHLIGHT_LIMIT + 1u, quoted);
 }
 
+/* A pattern of `*`, `?` and brackets without quotes or expansions, sent as typed. A backslash quotes one
+   character. */
+static bool highlight_pattern_word(struct binit_highlight_token *scope, char *name)
+{
+    if (scope->role != HL_ARGUMENT_NAME && scope->role != HL_PARTIAL_NAME && scope->role != HL_PATH_NAME) return false;
+    size_t length = (size_t)(scope->end - scope->start);
+    memcpy(name, rl_line_buffer + scope->start, length);
+    name[length] = '\0';
+    bool pattern = false;
+    for (const char *p = name; *p; ++p) {
+        if (*p == '\\' && p[1] && p[1] != '\n') ++p;
+        else if (strchr("*?[", *p)) pattern = true;
+        else if (strchr(" \t\r\n'\"`${}<>()|&;!", *p)) return false;
+    }
+    if (!pattern || (name[0] == '~' && name[1] != '/')) return false;
+    scope->role = HL_PATTERN_NAME;
+    return true;
+}
+
 static uint8_t highlight_command(char *name, bool quoted)
 {
     if (!quoted && find_reserved_word(name) >= 0) return HL_KEYWORD;
@@ -304,10 +323,16 @@ static bool local_command_begins(const char *prefix)
     return begins;
 }
 
+/* Bash's pathexp.h is not installed with its headers. */
+extern int glob_dot_filenames, glob_ignore_case, glob_star;
+
 static char highlight_kind(enum binit_highlight_role role)
 {
     static const char kinds[] = {[HL_COMMAND_NAME] = 'c', [HL_PATH_NAME] = 'p', [HL_ARGUMENT_NAME] = 'a',
                                  [HL_PARTIAL_NAME] = 'q', [HL_OUTPUT_NAME] = 'o', [HL_SUBCOMMAND_NAME] = 's'};
+    /* The digit tells the daemon which shell options change what a pattern matches. */
+    if (role == HL_PATTERN_NAME)
+        return (char)('0' + (glob_dot_filenames ? 1 : 0) + (glob_ignore_case ? 2 : 0) + (glob_star ? 4 : 0));
     return kinds[role];
 }
 
@@ -342,7 +367,7 @@ static void highlight_live(uint8_t *colors, const struct binit_highlight_tokens 
         struct binit_highlight_token scope = tokens->items[i];
         char name[BINIT_HIGHLIGHT_LIMIT + 1u];
         bool quoted;
-        if (!highlight_literal(scope, name, &quoted)) continue;
+        if (!highlight_literal(scope, name, &quoted) && !highlight_pattern_word(&scope, name)) continue;
         bool command = scope.role == HL_COMMAND_NAME;
         char kind = highlight_kind(scope.role);
         uint8_t color = command ? highlight_command(name, quoted) : HL_PLAIN;

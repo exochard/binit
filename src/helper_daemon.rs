@@ -212,6 +212,193 @@ fn begins_a_name_rel(target: &Path) -> bool {
     begins_a_name_in(directory, prefix)
 }
 
+/// Whether a file name matches one component of a shell pattern: `*`, `?`, brackets and backslash
+/// escapes, as Bash reads them without `extglob`.
+fn component_matches(pattern: &[u8], name: &[u8]) -> bool {
+    fn literal(pattern: &[u8]) -> (u8, usize) {
+        match pattern {
+            [b'\\', next, ..] => (*next, 2),
+            [byte, ..] => (*byte, 1),
+            [] => (0, 0),
+        }
+    }
+    /// The verdict on `character` and the length of the bracket, or `None` when it never closes.
+    fn bracket(pattern: &[u8], character: &str) -> Option<(bool, usize)> {
+        let text = std::str::from_utf8(pattern).ok()?;
+        let wanted = character.chars().next()?;
+        let mut rest = text.char_indices().skip(1).peekable();
+        let negated = rest.next_if(|(_, c)| matches!(c, '!' | '^')).is_some();
+        let (mut found, mut first) = (false, true);
+        while let Some((at, mut low)) = rest.next() {
+            if low == ']' && !first {
+                return Some((found != negated, at + 1));
+            }
+            first = false;
+            if low == '\\' {
+                low = rest.next()?.1;
+            }
+            let mut high = low;
+            let mut ahead = rest.clone();
+            if ahead.next().is_some_and(|(_, c)| c == '-')
+                && ahead.peek().is_some_and(|(_, c)| *c != ']')
+            {
+                rest.next();
+                high = rest.next()?.1;
+                if high == '\\' {
+                    high = rest.next()?.1;
+                }
+            }
+            found |= (low..=high).contains(&wanted);
+        }
+        None
+    }
+    let (mut p, mut n) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        let width = name[n..]
+            .utf8_chunks()
+            .next()
+            .and_then(|chunk| chunk.valid().chars().next())
+            .map_or(1, char::len_utf8);
+        let step = match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p, n));
+                p += 1;
+                continue;
+            }
+            Some(b'?') => Some(1),
+            Some(b'[') => {
+                let verdict = std::str::from_utf8(&name[n..n + width])
+                    .ok()
+                    .and_then(|character| bracket(&pattern[p..], character));
+                match verdict {
+                    Some((true, used)) => Some(used),
+                    Some((false, _)) => None,
+                    None => (name[n] == b'[').then_some(1),
+                }
+            }
+            Some(_) => {
+                let (byte, used) = literal(&pattern[p..]);
+                if byte == name[n] {
+                    p += used;
+                    n += 1;
+                    continue;
+                }
+                None
+            }
+            None => None,
+        };
+        if let Some(used) = step {
+            p += used;
+            n += width;
+        } else if let Some((at, from)) = star {
+            p = at + 1;
+            n = from + 1;
+            star = Some((at, from + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|&byte| byte == b'*')
+}
+
+/// Shell options that change what a pattern matches, as the editor sends them.
+const DOTGLOB: u8 = 1;
+const NOCASEGLOB: u8 = 2;
+const GLOBSTAR: u8 = 4;
+
+fn lowercase(name: &[u8]) -> Vec<u8> {
+    std::str::from_utf8(name).map_or_else(
+        |_| name.to_ascii_lowercase(),
+        |text| text.to_lowercase().into(),
+    )
+}
+
+/// Whether a pattern matches a path: `p`, `n`, or `?` when it uses a character class or would take
+/// reading more than `left` entries.
+fn pattern_existence(pattern: &[u8], options: u8, cwd: &Path, home: &Path, left: &mut usize) -> u8 {
+    fn search(
+        at: &Path,
+        parts: &[&[u8]],
+        folder: bool,
+        options: u8,
+        left: &mut usize,
+    ) -> Option<bool> {
+        let Some((part, rest)) = parts.split_first() else {
+            return Some(if folder {
+                at.is_dir()
+            } else {
+                at.symlink_metadata().is_ok()
+            });
+        };
+        if !part.iter().any(|byte| b"*?[".contains(byte)) {
+            let mut name = Vec::with_capacity(part.len());
+            let mut bytes = part.iter();
+            while let Some(&byte) = bytes.next() {
+                name.push(if byte == b'\\' {
+                    *bytes.next().unwrap_or(&byte)
+                } else {
+                    byte
+                });
+            }
+            let next = at.join(OsStr::from_bytes(&name));
+            return search(&next, rest, folder, options, left);
+        }
+        // `**` stands for any number of directories, none included.
+        let any_depth = options & GLOBSTAR != 0 && *part == b"**" && !rest.is_empty();
+        if any_depth && search(at, rest, folder, options, left)? {
+            return Some(true);
+        }
+        let Ok(entries) = fs::read_dir(at) else {
+            return Some(false);
+        };
+        for entry in entries.flatten() {
+            *left = left.checked_sub(1)?;
+            let name = entry.file_name();
+            let name = name.as_bytes();
+            if name.starts_with(b".") && !part.starts_with(b".") && options & DOTGLOB == 0 {
+                continue;
+            }
+            let found = if any_depth {
+                entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && search(&entry.path(), parts, folder, options, left)?
+            } else {
+                let matches = if options & NOCASEGLOB != 0 {
+                    component_matches(&lowercase(part), &lowercase(name))
+                } else {
+                    component_matches(part, name)
+                };
+                matches && search(&entry.path(), rest, folder, options, left)?
+            };
+            if found {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    if pattern
+        .windows(2)
+        .any(|pair| matches!(pair, b"[:" | b"[." | b"[="))
+    {
+        return b'?';
+    }
+    let (root, rest) = match pattern {
+        [b'~', b'/', rest @ ..] if home.is_absolute() => (home, rest),
+        [b'~', b'/', ..] => return b'?',
+        [b'/', rest @ ..] => (Path::new("/"), rest),
+        _ => (cwd, pattern),
+    };
+    let parts: Vec<&[u8]> = rest
+        .split(|&byte| byte == b'/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    match search(root, &parts, pattern.ends_with(b"/"), options, left) {
+        Some(true) => b'p',
+        Some(false) => b'n',
+        None => b'?',
+    }
+}
+
 pub(crate) fn resolve_highlight(
     cache: &mut PathCache,
     git_aliases: &mut GitAliasCache,
@@ -229,6 +416,7 @@ pub(crate) fn resolve_highlight(
     };
     let home = Path::new(OsStr::from_bytes(home_bytes));
     let mut results = Vec::new();
+    let mut entries_left = ENTRY_LIMIT;
     for item in fields {
         let Some((&kind, name)) = item.split_first() else {
             return Vec::new();
@@ -250,6 +438,16 @@ pub(crate) fn resolve_highlight(
                 false
             };
             results.push(if found { b's' } else { b'n' });
+            continue;
+        }
+        if matches!(kind, b'0'..=b'7') {
+            results.push(pattern_existence(
+                name,
+                kind - b'0',
+                cwd,
+                home,
+                &mut entries_left,
+            ));
             continue;
         }
         let has_slash = name.contains(&b'/');
@@ -1523,6 +1721,67 @@ pub(super) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patterns_match_as_the_shell_reads_them() {
+        for (pattern, name, expected) in [
+            ("*.txt", "a.txt", true),
+            ("*.txt", "a.txt~", false),
+            ("a*b*c", "aXbYbZc", true),
+            ("a*b*c", "aXbY", false),
+            ("?.pdf", "λ.pdf", true),
+            ("?.pdf", "ab.pdf", false),
+            ("[a-c]x", "bx", true),
+            ("[!a-c]x", "bx", false),
+            ("[]a]", "]", true),
+            ("[λμ]*", "μs", true),
+            ("[ab", "[ab", true),
+            (r"a\**", "a*b", true),
+            (r"a\**", "ab", false),
+            ("**", "", true),
+        ] {
+            assert_eq!(
+                component_matches(pattern.as_bytes(), name.as_bytes()),
+                expected,
+                "{pattern} against {name}"
+            );
+        }
+        assert!(component_matches(b"*x", b"\xff\xfex"));
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("My Docs/sub")).unwrap();
+        fs::write(root.path().join("My Docs/a.pdf"), "").unwrap();
+        fs::write(root.path().join(".hidden"), "").unwrap();
+        for (pattern, options, expected) in [
+            (r"My\ Docs/*.pdf", 0, b'p'),
+            ("~/My*/a.pdf", 0, b'p'),
+            ("*/*/", 0, b'p'),
+            ("*/*.txt", 0, b'n'),
+            ("*.pdf/", 0, b'n'),
+            ("*idden", 0, b'n'),
+            ("*idden", DOTGLOB, b'p'),
+            (".h*", 0, b'p'),
+            ("my*", 0, b'n'),
+            ("my*", NOCASEGLOB, b'p'),
+            ("**/*.pdf", GLOBSTAR, b'p'),
+            ("**/s*", GLOBSTAR, b'p'),
+            ("**/My*", GLOBSTAR, b'p'),
+            ("**/My*", 0, b'n'),
+            ("[[:alpha:]]*", 0, b'?'),
+        ] {
+            let mut left = ENTRY_LIMIT;
+            assert_eq!(
+                pattern_existence(
+                    pattern.as_bytes(),
+                    options,
+                    root.path(),
+                    root.path(),
+                    &mut left
+                ),
+                expected,
+                "{pattern} {options}"
+            );
+        }
+    }
 
     #[test]
     fn status_counts_follow_the_shell_worker_format() {

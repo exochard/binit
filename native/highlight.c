@@ -599,7 +599,9 @@ static void enter_command(struct command_state *state, const char *word, size_t 
 static bool is_path(TSNode node)
 {
     const char *type = ts_node_type(node);
-    if (!same(type, "word") && !same(type, "raw_string") && !same(type, "string")) return false;
+    /* The grammar splits a word at a bracket; the lookup drops the ones that need expanding. */
+    if (!same(type, "word") && !same(type, "raw_string") && !same(type, "string") && !same(type, "concatenation"))
+        return false;
     if (same(type, "string") && ts_node_named_child_count(node) > 1) return false;
     return ts_node_start_byte(node) < ts_node_end_byte(node);
 }
